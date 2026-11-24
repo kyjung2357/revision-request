@@ -2,7 +2,7 @@
 !package.json
 !README.md
 !dist/extension.js
-!media/**
+!media/*.{css,gif,js,png,svg,tex}
 !schemas/**
 !docs/**
 !language-configuration.json
@@ -11,6 +11,7 @@
 !dist/pdf-review-worker.cjs
 !dist/pdfjs/**
 !dist/review-highlight.js
+!dist/notebook-markdown.js
 !LICENSE
 !THIRD_PARTY_NOTICES.txt
 !bundled-dependencies.json

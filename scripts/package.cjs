@@ -42,7 +42,7 @@ async function main() {
   }
   // Keep the README GIF for both GitHub and the Marketplace.
   await fs.access(path.join(stage, 'media', 'intro.gif'));
-  for (const name of ['extension.js', 'mcp-server.cjs', 'pdf-review-worker.cjs', 'review-highlight.js']) {
+  for (const name of ['extension.js', 'mcp-server.cjs', 'pdf-review-worker.cjs', 'review-highlight.js', 'notebook-markdown.js']) {
     await fs.copyFile(path.join(root, '.codex-build', name), path.join(stage, 'dist', name));
   }
   await fs.cp(path.join(root, '.codex-build', 'pdfjs'), path.join(stage, 'dist', 'pdfjs'), {recursive:true});

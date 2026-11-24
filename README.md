@@ -24,16 +24,18 @@ Each `.rr` file contains a revision request for one existing UTF-8 text file (fo
 
 Try the [example requests](examples/README.md) for replacements, added and deleted lines, an empty starting file, and clearing all content.
 
+For a `.ipynb.rr` request, the preview shows notebook cells in either comparison layout, with rendered Markdown and math, code, saved text output, and saved graphs. Independently reviewable changed source lines have **Accept**, **Ignore**, and **Undo** controls. **Accept all in this cell** and **Ignore all in this cell** decide only the remaining pending changes, preserving earlier decisions. Structural cell additions/deletions and inseparable JSON changes remain atomic. The preview uses saved output and labels unchanged output from edited code; it does not run cells. See [notebook review](docs/REVIEW_ACTIONS.md#notebook-review).
+
 Accepting changes requires workspace trust and a saved original. During a tracked review, saved edits outside pending blocks are preserved automatically, including line additions and deletions. Edits inside a pending block mark that item as conflicting; other items remain reviewable. Editing an already accepted or ignored area preserves its decision but disables its Undo. See [editing the original during review](docs/REVIEW_ACTIONS.md#edit-the-original-during-review).
 
 ### Buttons
 
 - **Accept**: Apply and save the selected change to the original file.
 - **Ignore**: Record the decision without changing the original.
-- **Quick Review**: Use the button in the preview action row, or the sidebar lightning icon. Either Left or Right arrow switches between Accept and Ignore; Tab applies the choice and moves to the next pending change. Escape exits. See [keyboard review](docs/REVIEW_ACTIONS.md#quick-review).
+- **Quick Review**: Use the button in the preview action row, or the sidebar lightning icon. Either Left or Right arrow switches between Accept and Ignore; Tab applies the choice and moves to the next pending change. Clicking elsewhere in the preview or pressing Escape exits the mode. See [keyboard review](docs/REVIEW_ACTIONS.md#quick-review).
 - **Accept all / Ignore all**: Decide all remaining pending changes in the request. Accept all is unavailable while a pending conflict remains; Ignore all keeps your current source and discards the proposals.
 - **Undo**: Return an accepted or ignored change to pending. Undoing Accept restores that change's original text while preserving other accepted changes. Undo remains available while the `.rr` exists and that entry has not been changed by a later manual source edit.
-- **Edit proposed code**: Click the code to edit it. Click a line number, row margin, or another row to save the proposal and return to review; **Accept** is still required to change the original.
+- **Click proposed text to edit it.** Click another pending proposal to continue typing there, or click a line number or row margin to return to review. Edits are saved to the `.rr` file. Choose **Accept** to apply a proposal to the original.
 - **Change menu (⋯)**: **Accept all up to here** accepts every pending change above and including the selected block. The menu also offers **Show change explanation** and **Keep original as comments**. The latter preserves the original complete lines as comments before the active proposed text. Unsupported contexts and pure insertions disable it. It edits the pending draft only; **Accept** saves it to the original. Escape discards the draft, and the editor undo shortcut reverses the transformation. See [language actions](docs/REVIEW_ACTIONS.md).
 - **File link**: Click the filename beneath **FILE** (unified) or **ORIGINAL** (side-by-side) to open the editable target file.
 - **Toggle Comparison Layout**: Use the preview title-bar button to switch between side-by-side columns and a unified view with removed text followed by added text. Unified is the default; choose another default in Settings. The preview remembers your choice.
@@ -88,7 +90,7 @@ Saved-file and CLI comparisons preserve line endings and the UTF-8 BOM. Git comp
 
 ## Other functions
 
-- **Navigate changes**: Opening or reopening a preview moves to its first pending change, or the top when none remain. The 15px scrollbar marks pending changes in red/green; click a marker to jump or drag the thumb to scroll. It sits between side-by-side columns or at the right edge in unified view. Accept, Ignore, Undo, and ordinary refreshes preserve your place; Quick Review advances after each decision.
+- **Navigate changes**: Opening or reopening a preview moves to its first pending change, or the top when none remain. The 15px scrollbar marks pending changes in red and green. Accepted changes keep a green marker and ignored changes keep a red one. Click a marker to jump to its change or drag the thumb to scroll. It sits between side-by-side columns or at the right edge in unified view. Accept, Ignore, Undo, and ordinary refreshes preserve your place; Quick Review advances after each decision.
 
 - **TeX / PDF**: On a pending change's red row, **TeX** opens the current original at that line; **PDF** locates it in the compiled PDF using LaTeX Workshop SyncTeX. Earlier accepted changes and tracked manual line additions and deletions are accounted for. Other file types show **Source**, with PDF navigation disabled.
 

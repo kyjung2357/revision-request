@@ -37,6 +37,21 @@ async function workspace(t: TestContext) {
 }
 function deferred<T>() {let resolve!: (value: T) => void;const promise = new Promise<T>(done => {resolve = done;});return {promise, resolve};}
 
+test('watcher reloads use verified bytes even when size and modification time match', async t => {
+  const {filename, store} = await workspace(t), bytes = await fs.readFile(filename);
+  const time = new Date('2026-01-01T00:00:00Z');
+  await fs.writeFile(filename, Buffer.concat([bytes, Buffer.from('\n')]));
+  await fs.utimes(filename, time, time);
+  const first = await store.load(filename);
+  assert.equal(await store.load(filename, first.review.pdfHash), undefined);
+  await fs.writeFile(filename, Buffer.concat([bytes, Buffer.from('\r')]));
+  await fs.utimes(filename, time, time);
+  const changed = await store.load(filename, first.review.pdfHash);
+  assert.ok(changed);
+  assert.notEqual(changed.review.pdfHash, first.review.pdfHash);
+  assert.equal(changed.review.pdfHash, hash(await fs.readFile(filename)));
+});
+
 test('PDF decisions persist immediately, retain exact appearances and are readable after reopening', async t => {
   const {folder, filename, store} = await workspace(t), first = await store.load(filename);
   const saved = await store.saveDecision(filename, first.review.pdfHash, 'change-0', 'accepted');
@@ -126,6 +141,17 @@ test('replacement during PDF parsing is detected before committing any bytes', a
   release.resolve(); await rejected;
   assert.equal(hash(await fs.readFile(filename)), original.review.pdfHash);
   assert.deepEqual((await readPortableReviewPdf(await fs.readFile(filename))).decisions, original.review.decisions);
+});
+
+test('a filesystem without hard links keeps the original PDF at its live path', async t => {
+  const {filename, folder, store} = await workspace(t), original = await store.load(filename);
+  const mutable = require('node:fs/promises') as typeof fs, originalLink = mutable.link;
+  mutable.link = async () => {throw new Error('Hard links unavailable');};
+  try {
+    await assert.rejects(store.saveDecision(filename, original.review.pdfHash, 'change-0', 'accepted'), /existing PDF is still in place/);
+  } finally {mutable.link = originalLink;}
+  assert.deepEqual(await fs.readFile(filename), Buffer.from(original.bytes));
+  assert.deepEqual(await fs.readdir(folder), [path.basename(filename)]);
 });
 
 test('a PDF arriving at the commit gap is retained and the displaced original is recoverable', async t => {

@@ -4,6 +4,10 @@
 
 Each `.rr` file describes revisions to one existing UTF-8 text file. Name it by appending `.rr` to the complete original filename, including its extension: `main.py.rr`, `manuscript.tex.rr`, or `notes.md.rr`.
 
+Keep one `.rr` per original file in a workspace. Before proposing changes, check the original's `existingRequestPaths` from `rr_read_target`. When writing directly, check the intended output and the `path` field of existing workspace requests, including requests in other folders or with different filenames. A completed request still counts while its file exists.
+
+If a request already exists, tell the user its path and ask whether to keep it or revise that same request. Wait for their answer before changing anything. If several already exist, list their paths and ask which one to keep. Creating a numbered copy, moving the request aside, overwriting it, or deleting it on your own bypasses this rule.
+
 ## Structure
 
 ```json
@@ -56,7 +60,7 @@ Keep prose, display math, and neighboring LaTeX environments separate. In an exi
 
 A completely inserted or deleted block may stay together because every included line is added or removed. Keep the delimiters and required nested environments of such a block together. This does not authorize combining separated edits inside an existing environment.
 
-These are authoring rules for reviewable grouping. The reader preserves the entry boundaries supplied in a request. Each entry remains one decision in either preview layout; language-aware highlighting does not change the exact matching rules or split an entry.
+These are authoring rules for reviewable grouping. The reader preserves the entry boundaries supplied in a request, except for the safe notebook source-line split on an explicit review action described below. Language-aware highlighting alone does not change the exact matching rules or split an entry.
 
 For example, one decision can replace two adjacent changed lines without a reason:
 
@@ -67,6 +71,14 @@ For example, one decision can replace two adjacent changed lines without a reaso
 Generated files use the property order shown above; JSON property order has no effect.
 
 Accept, Ignore, and Undo save each entry's `status` in the `.rr` JSON. New entries start as `pending`. **Changing `status` by hand does not apply or undo changes to the original file.** Agents must not mark entries accepted or ignored to claim human review.
+
+For `.ipynb` targets, both snapshots must be valid Jupyter notebooks (nbformat 4). The `.rr` schema is unchanged: `line` refers to a physical line in the original notebook JSON, not a decoded cell-source line. To support individual source-line decisions, agents should create one entry per changed source JSON line whenever it can be applied independently. In a multiline `source` array, keep separately changed string-element lines in separate entries when possible, preserving their exact JSON escaping and punctuation. Keep unrelated cell edits separate.
+
+Keep whole structural cell additions and deletions atomic, including the JSON punctuation needed to leave a valid notebook. A multiline JSON chunk may remain one block when it cannot be split safely. Multiple decoded source lines stored in one JSON string on a single physical line may also remain one block; the preview does not imply arbitrary semantic splitting.
+
+Accepting, ignoring, or undoing an individual source change may split an eligible multiline replacement into separate stored entries when its physical JSON source-string lines are independently applicable. The split and decision are saved together, preserving the raw proposed result and all other statuses. Opening the preview never splits entries.
+
+Independently mapped source-line entries have their own **Accept**, **Ignore**, and **Undo** controls. **Accept all in this cell** and **Ignore all in this cell** decide only that cell's remaining pending changes; accepted and ignored decisions remain unchanged. Inseparable entries spanning multiple changed cells link their decisions. See [notebook review](REVIEW_ACTIONS.md#notebook-review).
 
 Before writing, the extension checks the latest verified source and the selected entry. In an existing local review, saved manual edits outside pending blocks are preserved, and current positions are tracked separately: the original `line`, `before`, and `after` fields are not rewritten to follow those edits. A conflicting pending entry cannot be accepted; a manually changed resolved entry cannot be undone. These local conflict and position records are not new JSON fields. See [external edits during review](REVIEW_ACTIONS.md#edit-the-original-during-review).
 

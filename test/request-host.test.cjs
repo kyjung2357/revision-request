@@ -11,6 +11,8 @@ const {test, before} = require('node:test');
 const root = path.resolve(__dirname, '..');
 let scratch;
 const documents = new Map();
+const notebookDocuments = [];
+const notebookNavigations = [];
 const sourceWrites = [];
 const sourceNavigations = [];
 const pdfCommands = [];
@@ -25,7 +27,9 @@ class Uri {
   static joinPath(uri, ...parts) { return new Uri(path.join(uri.fsPath, ...parts)); }
 }
 const vscode = {
+  RelativePattern: class {constructor(base, pattern) {this.base = base; this.pattern = pattern;}},
   Uri, ViewColumn: {Active: -1}, TextEditorRevealType: {InCenter: 1},
+  RelativePattern: class {constructor(base, pattern) {this.base = base; this.pattern = pattern;}},
   Position: class {constructor(line, character) {this.line = line; this.character = character;}},
   Range: class {constructor(start, end) {this.start = start; this.end = end;}},
   ConfigurationTarget: {Global: 1, Workspace: 2, WorkspaceFolder: 3},
@@ -40,8 +44,15 @@ const vscode = {
   TabInputWebview: class {constructor(viewType){this.viewType=viewType;}},
   workspace: {
     isTrusted: true,
+    findFiles: async () => [],
     get workspaceFolders() { return scratch ? [{uri: Uri.file(scratch), name: 'request-test'}] : []; },
     get textDocuments() { return [...documents.values()]; },
+    get notebookDocuments() { return notebookDocuments; },
+    async openNotebookDocument(uri) {
+      let document = notebookDocuments.find(document => document.uri.toString() === uri.toString());
+      if (!document) {document = {uri, isDirty: false}; notebookDocuments.push(document);}
+      return document;
+    },
     getWorkspaceFolder(uri) { return scratch && !path.relative(scratch, uri.fsPath).startsWith('..') ? {uri: Uri.file(scratch), name: 'request-test'} : undefined; },
     getConfiguration() { return {
       get: (key, fallback) => settings.has(key) ? settings.get(key) : fallback,
@@ -94,6 +105,9 @@ const vscode = {
     }
   }},
   window: {tabGroups: {all: [], close: async () => true}, showWarningMessage: (_message, _options, action) => action === 'Build PDF' ? action : undefined,
+    async showNotebookDocument(document, options) {
+      const editor = {notebook: document, options}; notebookNavigations.push(editor); return editor;
+    },
     async showTextDocument(document, options) {
       const navigation = {document, options}; sourceNavigations.push(navigation);
       const editor = {document, viewColumn: options.viewColumn === -1 ? 2 : options.viewColumn, selection: options.selection, revealRange: (range, type) => {navigation.reveal = {range, type};}};
@@ -109,6 +123,7 @@ Module._load = function(name, parent, main) { return name === 'vscode' ? vscode 
 require('tsx/cjs');
 const {ReviewService} = require('../src/extension.ts');
 const {McpHost} = require('../src/mcpHost.ts');
+const {findDirtyFile, findRevisionRequests} = require('../src/workspaceFiles.ts');
 Module._load = load;
 function context() {
   const values = new Map();
@@ -423,6 +438,75 @@ test('insertion and replacement at one original row retain independent buttons a
 });
 
 
+function listMcpFixture(t, item, created) {
+  const host = new McpHost(created.state, created.api, async () => {}, () => settings.get('mcp.allowAgentDecisions') === true);
+  const oldFind = vscode.workspace.findFiles;
+  vscode.workspace.findFiles = async () => [item.request];
+  t.after(() => {vscode.workspace.findFiles = oldFind;});
+  return (method, args = {}) => host.handler(method, args, Uri.file(scratch).toString());
+}
+
+test('MCP discovery and polling preserve saved files, even with missing time or an outstanding transaction', async t => {
+  const item = await fixture(undefined, undefined, false);
+  const failure = {remaining: 0, when: 'before'};
+  const created = service(undefined, failure);
+  const call = listMcpFixture(t, item, created);
+  const original = await read(item.request);
+  const listed = (await call('list_requests')).requests[0];
+  assert.equal(listed.pending, 2);
+  await call('get_request_status', {requestId: listed.requestId});
+  assert.equal(await read(item.request), original);
+  assert.equal(await read(item.target), item.before);
+
+  const state = await ready(created.api, item);
+  failure.remaining = Infinity;
+  await assert.rejects(created.api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision), /Injected/);
+  failure.remaining = 0;
+  const interrupted = [await read(item.target), await read(item.request)];
+  assert.equal(journals(created.state).length, 1);
+  const stalled = await call('get_request_status', {requestId: listed.requestId});
+  assert.ok(['stale', 'unavailable'].includes(stalled.status));
+  await call('list_requests');
+  assert.deepEqual([await read(item.target), await read(item.request)], interrupted);
+  assert.equal(journals(created.state).length, 1);
+  await ready(created.api, item);
+  assert.equal(journals(created.state).length, 0);
+});
+
+test('deleting a review edited back to the original records only its own zero-decision outcome', async t => {
+  const item = await fixture('old\n', [{line: 1, before: 'old', after: 'new', status: 'pending'}]);
+  const created = service(), call = listMcpFixture(t, item, created);
+  const initial = (await call('list_requests')).requests[0];
+  const hunk = initial.hunks[0].id;
+  const {completionPrompt} = await created.api.decide(item.request, item.relative, hunk, 'accepted', initial.revision);
+  await created.api.resolveCompletion(item.request, completionPrompt.completionId, completionPrompt.revision, false, false);
+  await created.api.undo(item.request, item.relative, hunk, completionPrompt.revision);
+  assert.equal(created.state.workspaceState.get('mcp.requestRegistry.v1').find(r => r.requestId === initial.requestId).receipt, undefined);
+  const reopened = await call('get_request_status', {requestId: initial.requestId});
+  const {completionPrompt: final} = await created.api.editAndAccept(item.request, item.relative, hunk, 'old', reopened.revision);
+  const edited = (await call('list_requests')).requests[0];
+  assert.notEqual(edited.requestId, initial.requestId);
+  assert.equal(edited.status, 'completed');
+  await created.api.resolveCompletion(item.request, final.completionId, final.revision, true, false);
+  assert.equal((await call('get_request_status', {requestId: initial.requestId})).status, 'unavailable');
+  const receipt = await call('get_request_status', {requestId: edited.requestId});
+  assert.deepEqual([receipt.status, receipt.cleanup, receipt.accepted, receipt.ignored, receipt.pending], ['completed', 'deleted', 0, 0, 0]);
+  assert.equal(await read(item.target), 'old\n');
+});
+
+test('authorized MCP decisions can use the observed revision of a request without a timestamp', async t => {
+  const item = await fixture(undefined, undefined, false);
+  const call = listMcpFixture(t, item, service());
+  settings.set('mcp.allowAgentDecisions', true);
+  t.after(() => {settings.delete('mcp.allowAgentDecisions');});
+  const initial = (await call('list_requests')).requests[0], hunkId = initial.hunks[0].id;
+  const accepted = await call('decide', {requestId: initial.requestId, hunkId, revision: initial.revision, decision: 'accepted'});
+  assert.deepEqual([accepted.accepted, accepted.pending], [1, 1]);
+  const undone = await call('undo', {requestId: initial.requestId, hunkId, revision: accepted.revision});
+  assert.equal(undone.pending, 2);
+  assert.equal(await read(item.target), item.before);
+});
+
 test('real MCP host persists omitted reasons without changing legacy empty-reason retry hashes', async () => {
   const folder = 'mcp-case-' + (++serial); await fs.mkdir(path.join(scratch, folder));
   const relative = folder + '/source.txt', target = Uri.file(path.join(scratch, relative));
@@ -489,6 +573,32 @@ async function comparisonFixture(options = {}) {
 }
 const codeIs=code=>error=>error.code===code;
 async function noComparisonOutput(item) { await assert.rejects(fs.stat(item.output),{code:'ENOENT'}); }
+
+test('MCP reports retained and renamed requests for the same original and both creation tools preserve them', async t => {
+  const item = await comparisonFixture({before: 'old\n', after: 'new\n'});
+  const call = (method, args) => item.host.handler(method, args, item.workspace);
+  const originals = await call('read_target', {path: item.args.path});
+  assert.deepEqual(originals.existingRequestPaths, []);
+  const moved = path.dirname(item.args.path) + '/review/' + path.basename(item.output);
+  const renamed = path.dirname(moved) + '/round-two.rr';
+  const other = path.dirname(moved) + '/other.rr';
+  await fs.mkdir(path.join(scratch, path.dirname(moved)));
+  const retained = JSON.stringify({path: item.args.path, request: [{line: 1, before: 'old', after: 'new', status: 'ignored'}]});
+  for (const name of [moved, renamed]) await fs.writeFile(path.join(scratch, name), retained);
+  await fs.writeFile(path.join(scratch, other), JSON.stringify({path: 'unrelated.txt', request: []}));
+  const find = vscode.workspace.findFiles;
+  vscode.workspace.findFiles = async () => [other, moved, renamed].map(name => Uri.file(path.join(scratch, name)));
+  t.after(() => {vscode.workspace.findFiles = find;});
+  const existing = [moved, renamed].sort();
+  assert.deepEqual((await call('read_target', {path: item.args.path})).existingRequestPaths, existing);
+  assert.deepEqual((await call('read_target', {path: item.args.proposedPath})).existingRequestPaths, []);
+  const conflict = error => error.code === 'REQUEST_EXISTS' && existing.every(name => error.message.includes(name)) && /ask/i.test(error.message);
+  await assert.rejects(call('create_request_from_files', item.args), conflict);
+  await assert.rejects(call('create_request', {path: item.args.path, expectedHash: originals.hash, clientRequestId: 'second',
+    request: [{line: 1, before: 'old', after: 'second'}]}), conflict);
+  await noComparisonOutput(item);
+  for (const name of existing) assert.equal(await fs.readFile(path.join(scratch, name), 'utf8'), retained);
+});
 
 test('MCP compares two saved files into grouped pending requests and keeps both input bytes unchanged',async()=>{
   const item=await comparisonFixture(), writesBefore=sourceWrites.length;
@@ -1044,6 +1154,114 @@ test('external pending overlap blocks only that Accept while unrelated decisions
   await api.undo(item.request,item.relative,ids[1],state.revision);assert.equal(await read(item.target),manual);
 });
 
+test('refresh original updates only the selected .rr entry and Undo restores the saved manual source', async () => {
+  const proposed = 'const rate = 2;';
+  const item = await fixture('header\nkeep\nconst rate = 1;\ncontext\nthree\nlast\n', [
+    {line: 3, before: '1', after: '2', reason: 'Update the rate.', status: 'pending'},
+    {line: 5, before: 'three', after: 'THREE', status: 'pending'},
+  ]);
+  const created = service();
+  let state = await ready(created.api, item);
+  await created.api.decide(item.request, item.relative, state.files[0].hunks[1].id, 'accepted', state.revision);
+  state = await ready(created.api, item);
+  const oldRaw = state.rawRevision, pendingId = state.files[0].hunks[0].id;
+  const before = JSON.parse(await read(item.request));
+  const manual = 'header edited\nkeep\nconst rate = 10;\ncontext\nTHREE\nlast\n';
+  await fs.writeFile(item.target.fsPath, manual);
+  const writes = sourceWrites.length;
+
+  // The source changed since the preview was painted. The .rr token still
+  // identifies the same proposal and the refresh uses the latest saved source.
+  await created.api.refreshOriginal(item.request, item.relative, pendingId, oldRaw);
+  assert.equal(await read(item.target), manual);
+  assert.equal(sourceWrites.length, writes);
+  assert.equal(journals(created.state).length, 0);
+  const refreshed = JSON.parse(await read(item.request));
+  assert.deepEqual(refreshed.request[1], before.request[1]);
+  assert.equal(refreshed.request[0].reason, before.request[0].reason);
+  assert.equal(refreshed.request[0].status, 'pending');
+  assert.equal(refreshed.request[0].before, 'const rate = 10;');
+
+  const restarted = service(created.state).api;
+  state = await ready(restarted, item);
+  assert.notEqual(state.rawRevision, oldRaw);
+  const [pending, approved] = state.files[0].hunks;
+  assert.equal(pending.before, 'const rate = 10;\n');
+  assert.equal(pending.after, proposed + '\n');
+  assert.equal(pending.conflict, undefined);
+  assert.equal(approved.decision, 'accepted');
+  assert.equal(approved.undoBlocked, undefined);
+
+  await restarted.decide(item.request, item.relative, pending.id, 'accepted', state.revision);
+  assert.equal(await read(item.target), manual.replace('const rate = 10;', proposed));
+  state = await ready(restarted, item);
+  await restarted.undo(item.request, item.relative, state.files[0].hunks[0].id, state.revision);
+  assert.equal(await read(item.target), manual);
+  state = await ready(restarted, item);
+  await restarted.undo(item.request, item.relative, state.files[0].hunks[1].id, state.revision);
+  assert.equal(await read(item.target), manual.replace('THREE', 'three'));
+});
+
+test('refresh original is a no-op for unchanged source and refuses stale, dirty, untrusted or resolved changes', async t => {
+  const item = await fixture(), created = service();
+  let state = await ready(created.api, item);
+  let first = state.files[0].hunks[0];
+  const originalRequest = await read(item.request), writeCount = sourceWrites.length;
+  created.requestFault.remaining = 1; // An unchanged refresh must not even attempt to write.
+  await created.api.refreshOriginal(item.request, item.relative, first.id, state.rawRevision);
+  assert.equal(created.requestFault.remaining, 1);
+  await assert.rejects(created.api.refreshOriginal(item.request, item.relative, first.id, '0'.repeat(64)), /request changed|stale/i);
+  created.requestFault.remaining = 0;
+
+  const target = await vscode.workspace.openTextDocument(item.target);
+  target.isDirty = true;
+  t.after(() => {target.isDirty = false; vscode.workspace.isTrusted = true;});
+  await assert.rejects(created.api.refreshOriginal(item.request, item.relative, first.id, state.rawRevision), /unsaved|save/i);
+  target.isDirty = false;
+  vscode.workspace.isTrusted = false;
+  await assert.rejects(created.api.refreshOriginal(item.request, item.relative, first.id, state.rawRevision), /trust/i);
+  vscode.workspace.isTrusted = true;
+  assert.equal(await read(item.request), originalRequest);
+  assert.equal(await read(item.target), item.before);
+  assert.equal(sourceWrites.length, writeCount);
+
+  await created.api.decide(item.request, item.relative, first.id, 'ignored', state.revision);
+  state = await ready(created.api, item);
+  first = state.files[0].hunks[0];
+  const reviewedRequest = await read(item.request);
+  await assert.rejects(created.api.refreshOriginal(item.request, item.relative, first.id, state.rawRevision), /pending/i);
+  assert.equal(await read(item.request), reviewedRequest);
+  assert.equal(sourceWrites.length, writeCount);
+});
+
+test('refresh original recovers cleanly when .rr saving fails before or after committing its new baseline', async () => {
+  const item = await fixture(), created = service();
+  let state = await ready(created.api, item);
+  const manual = 'manual saved value\ncontext\nthree\n';
+  await fs.writeFile(item.target.fsPath, manual);
+  const writes = sourceWrites.length, raw = await read(item.request), id = state.files[0].hunks[0].id;
+  created.requestFault.remaining = 1;
+  await assert.rejects(created.api.refreshOriginal(item.request, item.relative, id, state.rawRevision), /Injected RR failure/);
+  assert.equal(await read(item.request), raw);
+  assert.equal(await read(item.target), manual);
+  assert.equal(journals(created.state).length, 0);
+
+  state = await ready(service(created.state).api, item);
+  assert.ok(state.files[0].hunks[0].conflict);
+  created.requestFault.remaining = 1;
+  created.requestFault.when = 'after';
+  await created.api.refreshOriginal(item.request, item.relative, id, state.rawRevision);
+  assert.equal(created.requestFault.remaining, 0);
+  assert.equal(journals(created.state).length, 0);
+  state = await ready(service(created.state).api, item);
+  assert.equal(state.files[0].hunks[0].before, 'manual saved value\n');
+  assert.equal(state.files[0].hunks[0].after, 'ONE\n');
+  assert.equal(state.files[0].hunks[0].conflict, undefined);
+  assert.deepEqual(await statuses(item), ['pending', 'pending']);
+  assert.equal(await read(item.target), manual);
+  assert.equal(sourceWrites.length, writes);
+});
+
 test('external edits to decided gray text retain statuses and block only affected Undo', async () => {
   for(const decision of ['accepted','ignored']) {
     const item=await fixture(),created=service();let state=await ready(created.api,item);const ids=state.files[0].hunks.map(h=>h.id);
@@ -1068,6 +1286,92 @@ test('external gray edits survive editing a proposal and removing a no-op withou
   assert.equal(await read(item.target),'heading\none\ncontext changed\nthree\n');
   await api.editAndAccept(item.request,item.relative,state.files[0].hunks[0].id,'final third',state.revision);
   assert.equal(await read(item.target),'heading\none\ncontext changed\nfinal third\n');
+});
+
+test('workspace-wide and folder-scoped discovery exclude temporary revision requests', async t => {
+  const folder = vscode.workspace.workspaceFolders[0];
+  const calls = [];
+  const oldFind = vscode.workspace.findFiles;
+  vscode.workspace.findFiles = async (include, exclude, limit) => {calls.push({include, exclude, limit}); return [];};
+  t.after(() => {vscode.workspace.findFiles = oldFind;});
+  await findRevisionRequests(1000);
+  await findRevisionRequests(1000, folder);
+  assert.equal(calls[0].include, '**/*.rr');
+  assert.equal(calls[1].include.base, folder);
+  assert.equal(calls[1].include.pattern, calls[0].include);
+  for (const {exclude, limit} of calls) {
+    assert.equal(limit, 1000);
+    assert.equal(path.matchesGlob('drafts/.codex-examples/proof.tex.rr', exclude), true);
+    assert.equal(path.matchesGlob('.codex-performance/example.md.rr', exclude), true);
+    assert.equal(path.matchesGlob('drafts/proof.tex.rr', exclude), false);
+  }
+});
+
+async function openOriginalAlias(item, t) {
+  const aliasFolder = path.join(scratch, 'alias-' + serial);
+  await fs.symlink(path.dirname(item.target.fsPath), aliasFolder, process.platform === 'win32' ? 'junction' : 'dir');
+  const alias = Uri.file(path.join(aliasFolder, path.basename(item.target.fsPath)));
+  t.after(() => {documents.delete(alias.toString());});
+  return vscode.workspace.openTextDocument(alias);
+}
+
+test('a dirty original opened through a directory alias blocks Accept and preserves both saved files', async t => {
+  const item = await fixture(), {api} = service();
+  const state = await ready(api, item), requestBefore = await read(item.request);
+  const document = await openOriginalAlias(item, t);
+  // A save also needs to refresh when the alias was already dirty at activation.
+  assert.equal(await api.shouldRefreshAlias(document, true), true);
+  document.isDirty = true;
+  assert.equal(await api.shouldRefreshAlias(document), true);
+  assert.equal(await api.shouldRefreshAlias(document), false, 'Typing again does not resolve the same alias.');
+  assert.match((await api.getState(item.request)).verificationIssue, /unsaved/i);
+  await assert.rejects(api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision), /unsaved/i);
+  assert.equal(await read(item.target), item.before);
+  assert.equal(await read(item.request), requestBefore);
+  document.isDirty = false;
+  assert.equal(await api.shouldRefreshAlias(document), true);
+  assert.equal((await ready(api, item)).revision, state.revision);
+});
+
+test('a directory alias becoming dirty during the final identity checks preserves previous source edits through recovery', async t => {
+  const item = await fixture(), {api, state: storage} = service();
+  await ready(api, item);
+  const saved = 'manual heading\n' + item.before;
+  await fs.writeFile(item.target.fsPath, saved);
+  const view = await ready(api, item), raw = await read(item.request);
+  const alias = await openOriginalAlias(item, t);
+  const update = storage.workspaceState.update;
+  storage.workspaceState.update = async (key, value) => {
+    await update(key, value);
+    if (key.endsWith('.transaction') && value) alias.isDirty = true;
+  };
+  const id = view.files[0].hunks[0].id;
+  await assert.rejects(api.decide(item.request, item.relative, id, 'accepted', view.revision), /original changed/i);
+  assert.equal((await api.getState(item.request)).verified, false);
+  assert.equal(await read(item.target), saved);
+  assert.equal(await read(item.request), raw);
+  alias.isDirty = false;
+  storage.workspaceState.update = update;
+  api.changed(true);
+  const recovered = await ready(api, item);
+  assert.equal(journals(storage).length, 0);
+  assert.equal(await read(item.target), saved);
+  assert.equal(await read(item.request), raw);
+  await api.decide(item.request, item.relative, id, 'accepted', recovered.revision);
+  assert.equal(await read(item.target), saved.replace('one\n', 'ONE\n'));
+});
+
+test('the file identity check observes an alias dirtied while an unrelated editor is being checked', async t => {
+  const item = await fixture(), alias = await openOriginalAlias(item, t);
+  const other = await vscode.workspace.openTextDocument(item.request);
+  other.isDirty = true;
+  const realpath = fs.realpath;
+  t.after(() => {fs.realpath = realpath; other.isDirty = false;});
+  fs.realpath = async (name, ...args) => {
+    if (name === other.uri.fsPath) alias.isDirty = true;
+    return realpath(name, ...args);
+  };
+  assert.equal(await findDirtyFile(item.target.fsPath), alias);
 });
 
 test('external dirty original pauses synchronization until save and unknown imports never relocate themselves', async () => {
@@ -1476,22 +1780,23 @@ test('foreign and flattened PDFs fail only PDF review; source previews remain us
   await assert.rejects(unrelated.readPdfReview(item.request, state.revision), /does not match/, 'PDF embedded claims are not local export authority');
 });
 
-test('explicit regeneration confirms replacement, cancellation keeps prior file, and compilation failure preserves it', async () => {
+test('Generate rebuilds an existing companion at the same path and preserves the old review on cancellation or failure', async () => {
   let fail = false; const item = await pdfFixture({compile: () => {if (fail) throw Error('Compile failure');}});
   await setPdfDecisions(item, ['accepted', 'ignored']); let state = await ready(item.api, item);
   const bytes = await fs.readFile(item.request.fsPath + '.pdf'), warning = vscode.window.showWarningMessage;
-  await assert.rejects(item.api.generateReviewPdf(item.request, state.revision), /already exists/);
   const prompts = []; vscode.window.showWarningMessage = async (...args) => {prompts.push(args); return undefined;};
   try {
-    await item.api.generateReviewPdf(item.request, state.revision, true);
+    await item.api.generateReviewPdf(item.request, state.revision);
     assert.deepEqual(await fs.readFile(item.request.fsPath + '.pdf'), bytes); assert.equal(item.calls.compile.length, 1);
     assert.equal(prompts[0][1].modal, true); assert.equal(prompts[0][2], 'Build PDF');
     assert.match(prompts[0][1].detail, /saved review decisions discarded/);
     vscode.window.showWarningMessage = async () => 'Build PDF'; fail = true;
-    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision, true), /Compile failure/);
+    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision), /Compile failure/);
     assert.deepEqual(await fs.readFile(item.request.fsPath + '.pdf'), bytes);
     state = await ready(item.api, item); assert.equal(state.pdfReview.canApply, true);
-    fail = false; await item.api.generateReviewPdf(item.request, state.revision, true);
+    fail = false; await item.api.generateReviewPdf(item.request, state.revision);
+    assert.equal(item.calls.compile.length, 3);
+    assert.notDeepEqual(await fs.readFile(item.request.fsPath + '.pdf'), bytes);
     state = await ready(item.api, item); assert.equal(state.pdfReview.imported, false);
     state = await readReady(item.api, item); assert.equal(state.pdfReview.pending, 2); assert.equal(state.pdfReview.accepted, 0);
   } finally {vscode.window.showWarningMessage = warning;}
@@ -1564,7 +1869,7 @@ test('hard-linked companion PDF cannot be read as authority or overwritten', asy
   const victim = path.join(scratch, 'do-not-overwrite-' + serial + '.pdf'); await fs.writeFile(victim, 'precious PDF');
   await fs.link(victim, item.request.fsPath + '.pdf'); const state = await ready(api, item);
   assert.match(state.pdfReview.error, /regular, unlinked/);
-  await assert.rejects(api.generateReviewPdf(item.request, state.revision, true), /regular, unlinked/);
+  await assert.rejects(api.generateReviewPdf(item.request, state.revision), /regular, unlinked/);
   assert.equal(await fs.readFile(victim, 'utf8'), 'precious PDF');
 });
 
@@ -1595,7 +1900,7 @@ test('PDF export metadata and late-file failures preserve the previous companion
   const warning = vscode.window.showWarningMessage; vscode.window.showWarningMessage = async () => 'Build PDF';
   try {
     item.state.workspaceState.update = async (key, value) => {if (key.endsWith('pdf-export')) throw Error('Export metadata unavailable'); return update(key, value);};
-    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision, true), /metadata unavailable/);
+    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision), /metadata unavailable/);
     assert.deepEqual(await fs.readFile(filename), previous);
     item.state.workspaceState.update = update;
     state = await ready(item.api, item); assert.equal(state.pdfReview.canApply, true, state.pdfReview.error);
@@ -1604,7 +1909,7 @@ test('PDF export metadata and late-file failures preserve the previous companion
       await update(key, value);
       if (key.endsWith('pdf-export') && !replaced) {replaced = true; await fs.writeFile(filename, 'new externally returned review');}
     };
-    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision, true), /companion PDF.*changed/);
+    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision), /companion PDF.*changed/);
     assert.equal(await fs.readFile(filename, 'utf8'), 'new externally returned review');
     item.state.workspaceState.update = update;
     await fs.writeFile(filename, previous); state = await readReady(item.api, item); assert.equal(state.pdfReview.canApply, true, state.pdfReview.error);
@@ -1675,6 +1980,18 @@ test('real compiler, portable PDF, reopen import and host Apply round-trip a gro
 });
 
 
+test('regeneration on a filesystem without hard links leaves the original companion at its live path', async () => {
+  const item = await pdfFixture(), state = await ready(item.api, item), filename = item.request.fsPath + '.pdf';
+  const previous = await fs.readFile(filename), originalLink = fs.link, warning = vscode.window.showWarningMessage;
+  vscode.window.showWarningMessage = async () => 'Build PDF';
+  fs.link = async () => {throw new Error('Hard links unavailable');};
+  try {
+    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision), /existing PDF is still in place/);
+  } finally {fs.link = originalLink; vscode.window.showWarningMessage = warning;}
+  assert.deepEqual(await fs.readFile(filename), previous);
+  assert.equal((await fs.readdir(path.dirname(filename))).some(name => name.startsWith('.codex-pdf-review-')), false);
+});
+
 test('regeneration preserves a PDF replaced after the final check instead of installing over it', async () => {
   const item = await pdfFixture(), state = await ready(item.api, item), filename = item.request.fsPath + '.pdf';
   const originalRename = fs.rename, warning = vscode.window.showWarningMessage;
@@ -1684,7 +2001,7 @@ test('regeneration preserves a PDF replaced after the final check instead of ins
     return originalRename.call(fs, from, to);
   };
   try {
-    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision, true), /replaced during export/);
+    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision), /replaced during export/);
     assert.equal(await fs.readFile(filename, 'utf8'), 'returned review at final rename');
     assert.equal((await fs.readdir(path.dirname(filename))).some(name => name.startsWith('.codex-pdf-review-')), false, 'restored displaced PDF needs no retained backup');
   } finally {fs.rename = originalRename; vscode.window.showWarningMessage = warning;}
@@ -1699,7 +2016,7 @@ test('regeneration keeps both PDFs if another returned file arrives after old-fi
     return originalLink.call(fs, from, to);
   };
   try {
-    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision, true), /displaced PDF was kept at/);
+    await assert.rejects(item.api.generateReviewPdf(item.request, state.revision), /displaced PDF was kept at/);
     assert.equal(await fs.readFile(filename, 'utf8'), 'new returned review after displacement');
     const directories = (await fs.readdir(path.dirname(filename))).filter(name => name.startsWith('.codex-pdf-review-'));
     assert.equal(directories.length, 1);
@@ -1804,7 +2121,7 @@ test('every PDF export requires explicit local compiler consent and cancellation
     await assert.rejects(fs.access(item.request.fsPath + '.pdf'), {code: 'ENOENT'});
     vscode.window.showWarningMessage = async (...args) => {prompts.push(args); return 'Build PDF';};
     await created.api.generateReviewPdf(item.request, state.revision);
-    await created.api.generateReviewPdf(item.request, state.revision, true);
+    await created.api.generateReviewPdf(item.request, state.revision);
     assert.equal(prompts.length, 3, 'confirmation is never remembered'); assert.equal(fake.calls.compile.length, 2);
     assert.match(prompts[2][1].detail, /decisions discarded/);
   } finally {vscode.window.showWarningMessage = warning;}
@@ -1863,7 +2180,7 @@ test('a newer RR can generate a replacement PDF without importing stale PDF choi
   await item.api.editPending(item.request, item.relative, state.files[0].hunks[0].id, 'NEW PROPOSAL', state.revision);
   state = await ready(item.api, item); assert.equal(state.pdfReview.imported, false); assert.equal(state.pdfReview.canApply, false);
   const raw = await read(item.request), reads = item.calls.read;
-  await item.api.generateReviewPdf(item.request, state.revision, true);
+  await item.api.generateReviewPdf(item.request, state.revision);
   state = await ready(item.api, item);
   assert.equal(state.pdfReview.available, true); assert.equal(state.pdfReview.imported, false); assert.equal(state.pdfReview.accepted, undefined);
   assert.equal(item.calls.read, reads, 'generation never imports the previous or newly generated form');
@@ -2084,6 +2401,7 @@ test('PDF progress spans confirmation and deferred compiler passes with one stab
     assert.ok(events.filter(event => event.progress).every(event => event.uri.toString() === item.request.toString() && event.progress.startedAt === first.startedAt));
     assert.deepEqual(events.filter(event => event.progress).slice(-2).map(event => event.progress.stage), ['annotating', 'saving']);
     assert.equal(events.at(-2).progress, null); assert.equal(events.at(-1).outcome, 'created');
+    assert.deepEqual(events.at(-1).warnings, ['Host test compiler']);
     assert.equal(await read(item.target), item.before);
   } finally {consent.resolve('Build PDF'); finishCompile.resolve(); vscode.window.showWarningMessage = warning;}
 });
@@ -2226,4 +2544,287 @@ test('failed automatic Import can retry source application without losing the sa
   assert.equal(await read(item.target), item.before); assert.deepEqual(await statuses(item), ['pending', 'pending']);
   state = await ready(item.api, item); await item.api.importPdfReview(item.request, state.revision);
   assert.equal(await read(item.target), 'ONE\ncontext\nthree\n'); assert.deepEqual(await statuses(item), ['accepted', 'ignored']);
+});
+
+function notebookSource() {
+  const code = (id, source) => ({cell_type: 'code', execution_count: null, id, metadata: {}, outputs: [], source});
+  return {cells: [code('first', ['x = 1\n', 'middle = 0\n', 'print(x)\n']), code('second', ['y = 2\n']),
+    {cell_type: 'markdown', id: 'gray', metadata: {}, source: ['Untouched note\n']}],
+    metadata: {}, nbformat: 4, nbformat_minor: 5};
+}
+const notebookText = value => JSON.stringify(value, null, 2) + '\n';
+async function notebookFixture() {
+  const original = notebookSource(), proposed = structuredClone(original);
+  proposed.cells[0].source[0] = 'x = 10\n'; proposed.cells[0].source[2] = 'print(x + 1)\n';
+  proposed.cells[1].source[0] = 'y = 20\n';
+  const before = notebookText(original), after = notebookText(proposed);
+  const {createRequestFromSnapshots} = require('../src/createRequest.ts');
+  const entries = createRequestFromSnapshots('source.ipynb', before, after).request;
+  return {...await fixture(before, entries, true, 'ipynb'), original, proposed, after};
+}
+function notebookGroup(state, source) {
+  const notebook = state.files[0].notebook;
+  assert.equal(notebook.issue, undefined, notebook.issue);
+  const row = notebook.cells.find(cell => cell.before?.source === source || cell.after?.source === source);
+  assert.ok(row?.groupId, 'Expected a notebook cell review group');
+  return notebook.groups.find(group => group.id === row.groupId);
+}
+
+test('notebook cell decisions group separated JSON fragments and preserve other cell choices through Undo', async () => {
+  const item = await notebookFixture(), {api} = service(); let state = await ready(api, item);
+  const first = notebookGroup(state, item.original.cells[0].source.join(''));
+  const second = notebookGroup(state, item.original.cells[1].source.join(''));
+  assert.equal(state.files[0].notebook.groups.length, 2); assert.equal(first.hunkIds.length, 2);
+  assert.ok(state.files[0].hunks.every(hunk => hunk.inlineChanges === undefined));
+  const count = sourceWrites.length;
+  assert.equal(await api.decideNotebookCell(item.request, item.relative, first.id, 'accepted', state.revision), undefined);
+  assert.equal(sourceWrites.length, count + 1); assert.deepEqual(await statuses(item), ['accepted', 'accepted', 'pending']);
+  const partial = structuredClone(item.original); partial.cells[0] = item.proposed.cells[0];
+  assert.deepEqual(JSON.parse(await read(item.target)), partial);
+  state = await ready(api, item);
+  assert.equal(notebookGroup(state, item.original.cells[0].source.join('')).decision, 'accepted');
+  const completed = await api.decideNotebookCell(item.request, item.relative, second.id, 'accepted', state.revision);
+  assert.ok(completed.completionPrompt); assert.equal(await read(item.target), item.after);
+  state = await ready(api, item);
+  await api.decideNotebookCell(item.request, item.relative, first.id, 'pending', state.revision);
+  const undone = structuredClone(item.original); undone.cells[1] = item.proposed.cells[1];
+  assert.deepEqual(JSON.parse(await read(item.target)), undone);
+  assert.deepEqual(await statuses(item), ['pending', 'pending', 'accepted']);
+  state = await ready(api, item); assert.equal(state.closed, false);
+  assert.equal(notebookGroup(state, item.original.cells[0].source.join('')).decision, 'pending');
+});
+
+test('notebook structural cell insertion commits atomically and all raw decisions reject invalid JSON intermediates', async () => {
+  const original = notebookSource(); original.cells = [original.cells[0]];
+  const before = notebookText(original), lines = before.split('\n');
+  const closing = lines.indexOf('    }'); assert.ok(closing > 0);
+  const added = {cell_type: 'markdown', id: 'new-cell', metadata: {}, source: ['Added cell\n']};
+  const block = JSON.stringify(added, null, 2).split('\n').map(line => '    ' + line).join('\n');
+  const item = await fixture(before, [
+    {line: closing + 1, before: '}', after: '},', status: 'pending'},
+    {line: closing + 2, before: null, after: block, status: 'pending'}
+  ], true, 'ipynb');
+  const created = service(); let state = await ready(created.api, item);
+  const notebook = state.files[0].notebook;
+  assert.equal(notebook.issue, undefined, notebook.issue); assert.equal(notebook.groups.length, 1);
+  assert.equal(notebook.groups[0].hunkIds.length, 2);
+  const raw = await read(item.request), count = sourceWrites.length;
+  await assert.rejects(created.api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision), /valid Jupyter notebooks/);
+  assert.equal(await read(item.target), before); assert.equal(await read(item.request), raw); assert.equal(sourceWrites.length, count);
+  assert.equal(journals(created.state).length, 0);
+  await created.api.decideNotebookCell(item.request, item.relative, notebook.groups[0].id, 'accepted', state.revision);
+  assert.equal(sourceWrites.length, count + 1); assert.deepEqual(JSON.parse(await read(item.target)).cells, [...original.cells, added]);
+  state = await ready(created.api, item); const acceptedRequest = await read(item.request);
+  await assert.rejects(created.api.undo(item.request, item.relative, state.files[0].hunks[0].id, state.revision), /valid Jupyter notebooks/);
+  assert.equal(await read(item.request), acceptedRequest); assert.equal(sourceWrites.length, count + 1);
+  await created.api.decideNotebookCell(item.request, item.relative, notebook.groups[0].id, 'pending', state.revision);
+  assert.equal(await read(item.target), before); assert.deepEqual(await statuses(item), ['pending', 'pending']);
+});
+
+test('notebook dirty native editor blocks cell review and raw source writes without a dirty text document', async () => {
+  const item = await notebookFixture(), {api} = service(); const state = await ready(api, item);
+  const group = notebookGroup(state, item.original.cells[0].source.join(''));
+  const native = await vscode.workspace.openNotebookDocument(item.target); native.isDirty = true;
+  const raw = await read(item.request), count = sourceWrites.length;
+  try {
+    assert.equal(await findDirtyFile(item.target.fsPath), native);
+    await assert.rejects(api.decideNotebookCell(item.request, item.relative, group.id, 'accepted', state.revision), /unsaved/);
+    await assert.rejects(api.decide(item.request, item.relative, undefined, 'accepted', state.revision), /unsaved/);
+    assert.equal(await read(item.target), item.before); assert.equal(await read(item.request), raw);
+    assert.equal(sourceWrites.length, count);
+  } finally {native.isDirty = false;}
+});
+
+test('notebook current untouched cells remain current after gray rebase and survive cell Accept and Undo', async () => {
+  const item = await notebookFixture(), {api} = service(); let state = await ready(api, item);
+  const group = notebookGroup(state, item.original.cells[0].source.join(''));
+  const changed = structuredClone(item.original); changed.cells[2].source = ['User edited this note\n'];
+  await fs.writeFile(item.target.fsPath, notebookText(changed));
+  state = await ready(api, item);
+  const untouched = state.files[0].notebook.cells.find(cell => cell.before?.source === 'User edited this note\n');
+  assert.ok(untouched); assert.equal(untouched.after.source, untouched.before.source); assert.equal(untouched.groupId, undefined);
+  assert.equal(notebookGroup(state, item.original.cells[0].source.join('')).id, group.id);
+  await api.decideNotebookCell(item.request, item.relative, group.id, 'accepted', state.revision);
+  state = await ready(api, item);
+  assert.equal(JSON.parse(await read(item.target)).cells[2].source[0], 'User edited this note\n');
+  await api.decideNotebookCell(item.request, item.relative, group.id, 'pending', state.revision);
+  assert.equal(await read(item.target), notebookText(changed));
+});
+
+test('notebook cell guards reject unknown stale untrusted actions and bulk review preserves mixed choices', async () => {
+  const item = await notebookFixture(), {api} = service(); let state = await ready(api, item);
+  const group = notebookGroup(state, item.original.cells[0].source.join(''));
+  const raw = await read(item.request), count = sourceWrites.length;
+  await assert.rejects(api.decideNotebookCell(item.request, item.relative, 'unknown-cell', 'accepted', state.revision), /Unknown notebook/);
+  await assert.rejects(api.decideNotebookCell(item.request, item.relative, group.id, 'pending', state.revision), /still pending/);
+  vscode.workspace.isTrusted = false;
+  try {await assert.rejects(api.decideNotebookCell(item.request, item.relative, group.id, 'accepted', state.revision), /Trust/);}
+  finally {vscode.workspace.isTrusted = true;}
+  assert.equal(await read(item.request), raw); assert.equal(sourceWrites.length, count);
+  const stale = state.revision;
+  await api.decide(item.request, item.relative, group.hunkIds[0], 'ignored', state.revision);
+  state = await ready(api, item);
+  assert.equal(notebookGroup(state, item.original.cells[0].source.join('')).decision, 'mixed');
+  await assert.rejects(api.decideNotebookCell(item.request, item.relative, group.id, 'accepted', stale), /request changed/);
+  await api.decideNotebookCell(item.request, item.relative, group.id, 'accepted', state.revision);
+  assert.deepEqual(await statuses(item), ['ignored', 'accepted', 'pending']);
+  state = await ready(api, item);
+  await api.decideNotebookCell(item.request, item.relative, group.id, 'pending', state.revision);
+  assert.deepEqual(await statuses(item), ['pending', 'pending', 'pending']); assert.equal(await read(item.target), item.before);
+});
+
+test('notebook cell Accept aborts on selected conflicts while Ignore preserves manual source', async () => {
+  const item = await notebookFixture(), {api} = service(); let state = await ready(api, item);
+  const group = notebookGroup(state, item.original.cells[0].source.join(''));
+  const changed = structuredClone(item.original); changed.cells[0].source[0] = 'x = 100\n';
+  await fs.writeFile(item.target.fsPath, notebookText(changed));
+  state = await ready(api, item); const raw = await read(item.request), count = sourceWrites.length;
+  assert.ok(notebookGroup(state, item.original.cells[0].source.join('')).conflict);
+  await assert.rejects(api.decideNotebookCell(item.request, item.relative, group.id, 'accepted', state.revision), /changed inside/);
+  assert.equal(await read(item.request), raw); assert.equal(sourceWrites.length, count);
+  await api.decideNotebookCell(item.request, item.relative, group.id, 'ignored', state.revision);
+  assert.equal(await read(item.target), notebookText(changed)); assert.deepEqual(await statuses(item), ['ignored', 'ignored', 'pending']);
+  state = await ready(api, item);
+  await assert.rejects(api.decideNotebookCell(item.request, item.relative, group.id, 'pending', state.revision), /Undo is unavailable/);
+});
+
+test('notebook original filename opens the native notebook editor', async () => {
+  const item = await notebookFixture(), {api} = service(); await ready(api, item);
+  const count = sourceNavigations.length, opened = notebookNavigations.length;
+  const editor = await api.openTarget(item.request, item.relative, {preserveFocus: false});
+  assert.equal(sourceNavigations.length, count); assert.equal(notebookNavigations.length, opened + 1);
+  assert.equal(editor.notebook.uri.toString(), item.target.toString());
+  assert.equal(editor.options.preserveFocus, false); assert.equal(editor.options.preview, false);
+});
+
+function notebookLine(state, originalLine) {
+  const notebook = state.files[0].notebook; assert.equal(notebook.issue, undefined, notebook.issue);
+  for (const cell of notebook.cells) {
+    const row = cell.sourceRows?.find(row => row.before === originalLine);
+    if (row?.actionId) {
+      const action = cell.sourceActions.find(action => action.id === row.actionId);
+      assert.ok(action); return {groupId: cell.groupId, actionId: action.id, action};
+    }
+  }
+  assert.fail('Expected a notebook source action for ' + originalLine);
+}
+async function multilineNotebookFixture(crlf = false) {
+  const original = notebookSource(), proposed = structuredClone(original);
+  proposed.cells[0].source = ['x = 10000\n', 'middle = 20\n', 'print(x + middle)\n'];
+  proposed.cells[1].source[0] = 'y = 200\n';
+  const before = (crlf ? '\uFEFF' : '') + notebookText(original).replace(/\n/g, crlf ? '\r\n' : '\n');
+  const after = (crlf ? '\uFEFF' : '') + notebookText(proposed).replace(/\n/g, crlf ? '\r\n' : '\n');
+  const {createRequestFromSnapshots} = require('../src/createRequest.ts');
+  const entries = createRequestFromSnapshots('source.ipynb', before, after).request;
+  assert.equal(entries.length, 2); assert.ok(entries[0].before.includes('\n'));
+  const item = await fixture(before, entries, true, 'ipynb');
+  const raw = JSON.parse(await read(item.request)); raw.request[0].reason = 'Review these source lines.'; raw.request[0].customNote = 'preserve this field';
+  await fs.writeFile(item.request.fsPath, JSON.stringify(raw, null, 2) + '\n');
+  return {...item, after, original, proposed};
+}
+
+test('notebook source lines decide separately and cell bulk touches only remaining pending entries', async () => {
+  const item = await notebookFixture(), {api} = service(); let state = await ready(api, item);
+  let line = notebookLine(state, 'x = 1');
+  await api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'ignored', state.revision);
+  state = await ready(api, item); line = notebookLine(state, 'print(x)');
+  const count = sourceWrites.length;
+  await api.decideNotebookCell(item.request, item.relative, line.groupId, 'accepted', state.revision);
+  assert.equal(sourceWrites.length, count + 1); assert.deepEqual(await statuses(item), ['ignored', 'accepted', 'pending']);
+  const expected = structuredClone(item.original); expected.cells[0].source[2] = item.proposed.cells[0].source[2];
+  assert.equal(await read(item.target), notebookText(expected));
+  state = await ready(api, item); line = notebookLine(state, 'print(x)');
+  await api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'pending', state.revision);
+  assert.equal(await read(item.target), item.before); assert.deepEqual(await statuses(item), ['ignored', 'pending', 'pending']);
+});
+
+test('notebook virtual line Accept splits one multiline RR entry in one transaction and preserves exact proposal and Undo', async () => {
+  const item = await multilineNotebookFixture(true), storage = context(), writes = [];
+  const api = new ReviewService(storage, async (uri, bytes) => {writes.push(bytes.toString('utf8')); await fs.writeFile(uri.fsPath, bytes);});
+  let state = await ready(api, item), line = notebookLine(state, 'middle = 0');
+  assert.ok(line.action.split); assert.equal(line.action.kind, 'line');
+  const count = sourceWrites.length;
+  await api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'accepted', state.revision);
+  assert.equal(sourceWrites.length, count + 1); assert.equal(writes.length, 1);
+  assert.deepEqual(await statuses(item), ['pending', 'accepted', 'pending', 'pending']);
+  const expected = item.before.replace(JSON.stringify('middle = 0\n'), JSON.stringify('middle = 20\n'));
+  assert.equal(await read(item.target), expected);
+  const saved = JSON.parse(await read(item.request));
+  assert.ok(saved.request.slice(0, 3).every(entry => entry.customNote === 'preserve this field' && entry.reason === 'Review these source lines.'));
+  const {parseRequestDocument, resolveRequest} = require('../src/request.ts');
+  assert.equal(resolveRequest(parseRequestDocument(await read(item.request)), '', item.before).file.after, item.after);
+  const restarted = service(storage).api; state = await ready(restarted, item); line = notebookLine(state, 'middle = 0');
+  assert.equal(line.action.split, undefined); assert.equal(line.action.decision, 'accepted');
+  await restarted.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'pending', state.revision);
+  assert.equal(await read(item.target), item.before); assert.deepEqual(await statuses(item), ['pending', 'pending', 'pending', 'pending']);
+});
+
+test('notebook virtual line Ignore persists independent statuses without writing the source and preserves gray edits', async () => {
+  const item = await multilineNotebookFixture(), {api} = service(); let state = await ready(api, item);
+  const original = JSON.parse(item.before); original.cells[2].source = ['Manually updated context\n'];
+  await fs.writeFile(item.target.fsPath, notebookText(original));
+  state = await ready(api, item); let line = notebookLine(state, 'middle = 0'); const count = sourceWrites.length;
+  await api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'ignored', state.revision);
+  assert.equal(sourceWrites.length, count); assert.equal(await read(item.target), notebookText(original));
+  assert.deepEqual(await statuses(item), ['pending', 'ignored', 'pending', 'pending']);
+  state = await ready(api, item); line = notebookLine(state, 'x = 1');
+  await api.decideNotebookCell(item.request, item.relative, line.groupId, 'accepted', state.revision);
+  const expected = structuredClone(original); expected.cells[0].source[0] = item.proposed.cells[0].source[0]; expected.cells[0].source[2] = item.proposed.cells[0].source[2];
+  assert.equal(await read(item.target), notebookText(expected));
+  assert.deepEqual(await statuses(item), ['accepted', 'ignored', 'accepted', 'pending']);
+});
+
+test('notebook source line Undo splits a globally accepted multiline parent using accepted row offsets', async () => {
+  const item = await multilineNotebookFixture(), {api} = service(); let state = await ready(api, item);
+  await api.decide(item.request, item.relative, undefined, 'accepted', state.revision);
+  state = await ready(api, item); const line = notebookLine(state, 'print(x)');
+  assert.ok(line.action.split); assert.equal(line.action.decision, 'accepted');
+  const count = sourceWrites.length;
+  await api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'pending', state.revision);
+  const expected = structuredClone(item.proposed); expected.cells[0].source[2] = item.original.cells[0].source[2];
+  assert.equal(await read(item.target), notebookText(expected)); assert.equal(sourceWrites.length, count + 1);
+  assert.deepEqual(await statuses(item), ['accepted', 'accepted', 'pending', 'accepted']);
+});
+
+test('notebook virtual line failures preserve unsplit source and request and recover a committed split without replaying writes', async () => {
+  const item = await multilineNotebookFixture(), created = service(); let state = await ready(created.api, item);
+  let line = notebookLine(state, 'middle = 0'); const raw = await read(item.request), count = sourceWrites.length;
+  sourceFault = {path: item.target.fsPath, when: 'before'};
+  await assert.rejects(created.api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'accepted', state.revision), /Injected source failure/);
+  assert.equal(await read(item.target), item.before); assert.equal(await read(item.request), raw); assert.equal(journals(created.state).length, 0);
+  state = await ready(created.api, item); line = notebookLine(state, 'middle = 0');
+  created.requestFault.remaining = 2;
+  await assert.rejects(created.api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'accepted', state.revision), /Injected RR failure/);
+  assert.equal(sourceWrites.length, count + 1); assert.equal(await read(item.request), raw); assert.equal(journals(created.state).length, 1);
+  state = await ready(service(created.state).api, item);
+  assert.equal(sourceWrites.length, count + 1); assert.deepEqual(await statuses(item), ['pending', 'accepted', 'pending', 'pending']);
+  assert.equal(notebookLine(state, 'middle = 0').action.decision, 'accepted');
+});
+
+test('notebook source line guards reject wrong cell stale dirty and untrusted actions before splitting', async () => {
+  const item = await multilineNotebookFixture(), {api} = service(); const state = await ready(api, item), line = notebookLine(state, 'middle = 0');
+  const other = notebookLine(state, 'y = 2'), raw = await read(item.request), count = sourceWrites.length;
+  await assert.rejects(api.decideNotebookLine(item.request, item.relative, other.groupId, line.actionId, 'accepted', state.revision), /Unknown notebook source/);
+  await assert.rejects(api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'accepted', 'stale'), /request changed/);
+  await assert.rejects(api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'pending', state.revision), /still pending/);
+  const native = await vscode.workspace.openNotebookDocument(item.target); native.isDirty = true;
+  try {await assert.rejects(api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'accepted', state.revision), /unsaved/);}
+  finally {native.isDirty = false;}
+  vscode.workspace.isTrusted = false;
+  try {await assert.rejects(api.decideNotebookLine(item.request, item.relative, line.groupId, line.actionId, 'accepted', state.revision), /Trust/);}
+  finally {vscode.workspace.isTrusted = true;}
+  assert.equal(await read(item.request), raw); assert.equal(await read(item.target), item.before); assert.equal(sourceWrites.length, count);
+});
+
+test('notebook compact source strings expose one real block decision instead of fictitious independent lines', async () => {
+  const original = notebookSource(), proposed = structuredClone(original);
+  original.cells[0].source = 'x = 1\ny = 2\n'; proposed.cells[0].source = 'x = 10\ny = 20\n';
+  const before = notebookText(original), after = notebookText(proposed);
+  const {createRequestFromSnapshots} = require('../src/createRequest.ts');
+  const item = await fixture(before, createRequestFromSnapshots('source.ipynb', before, after).request, true, 'ipynb');
+  const {api} = service(); let state = await ready(api, item); const first = notebookLine(state, 'x = 1'), second = notebookLine(state, 'y = 2');
+  assert.equal(first.actionId, second.actionId); assert.equal(first.action.kind, 'block'); assert.equal(first.action.split, undefined);
+  const count = sourceWrites.length;
+  await api.decideNotebookLine(item.request, item.relative, first.groupId, first.actionId, 'accepted', state.revision);
+  assert.equal(await read(item.target), after); assert.equal(sourceWrites.length, count + 1); assert.deepEqual(await statuses(item), ['accepted']);
 });

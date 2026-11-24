@@ -23,6 +23,46 @@ function maskNonCode(value:string):string {
 }
 const hasDocument = (value: string) => /\\documentclass(?:\[[^\]]*\])?\s*\{/.test(maskNonCode(value));
 
+// Fine math markup can separate scripts from their braced arguments or close a
+// change between the two arguments of a fraction. Remove their insignificant
+// whitespace only inside marked math on the disposable comparison copies.
+function normalizeMathForDiff(source: string): string {
+  if (!/(?<!\\)[_^]\s+\{|\}\s+\{/.test(source)) return source;
+  const tokens = /\\(?:begin|end)\s*\{(?:math|displaymath|equation|align(?:at)?|flalign|gather|multline|eqnarray)\*?\}|\\[()[\]]|\$\$?|\\RRpdf(anchor|end)\{[A-Za-z0-9_-]+\}|\\([td]?frac)[ \t]*(?:\r?\n[ \t]*)?\{|\\[\s\S]|[_^][ \t]*(?:\r?\n[ \t]*)?(?=\{)|[{}]/g;
+  const code = maskNonCode(source);
+  const numeratorGroups: boolean[] = [];
+  const beforeDenominator = /[ \t]*(?:\r?\n[ \t]*)?(?=\{)/y;
+  let math = false, marked = false, copied = 0;
+  const output: string[] = [];
+  for (const token of code.matchAll(tokens)) {
+    const value = token[0];
+    if (token[1]) { marked = token[1] === 'anchor'; numeratorGroups.length = 0; }
+    else if (value.startsWith('\\begin') || value === '\\(' || value === '\\[') math = true;
+    else if (value.startsWith('\\end') || value === '\\)' || value === '\\]') math = false;
+    else if (value.startsWith('$')) math = !math;
+    else if (token[2] && ((math && marked) || numeratorGroups.length)) numeratorGroups.push(math && marked);
+    else if (value === '{' && numeratorGroups.length) numeratorGroups.push(false);
+    else if (value === '}' && numeratorGroups.pop()) {
+      const end = token.index! + 1;
+      beforeDenominator.lastIndex = end;
+      // Consult the original text so comments and paragraph breaks stay intact.
+      const gap = beforeDenominator.exec(source)?.[0];
+      if (gap) {
+        output.push(source.slice(copied, end));
+        copied = end + gap.length;
+      }
+    }
+    else if (math && marked && value.length > 1 && (value[0] === '_' || value[0] === '^') && source.startsWith(value, token.index)) {
+      // The original must also contain only whitespace, since comments are masked.
+      output.push(source.slice(copied, token.index! + 1));
+      copied = token.index! + value.length;
+    }
+  }
+  if (!output.length) return source;
+  output.push(source.slice(copied));
+  return output.join('');
+}
+
 
 // Defense in depth, not a TeX sandbox. Existing project macros are executable
 // code, and can expose capabilities under arbitrary names. The host must ask
@@ -96,9 +136,9 @@ export function prepareReviewSources(source: string, entries: PdfReviewSourceEnt
   return {before:before+source.slice(position),after:after+source.slice(position)};
 }
 
-async function run(command: string,args: string[],cwd: string,timeout=120000):Promise<{stdout:string;stderr:string}> {
+async function run(command: string,args: string[],cwd: string,timeout=120000,env=toolEnvironment()):Promise<{stdout:string;stderr:string}> {
   return new Promise((resolve,reject)=>{
-    const child=spawn(command,args,{cwd,windowsHide:true,shell:false,detached:process.platform!=='win32',env:toolEnvironment(),stdio:['ignore','pipe','pipe']});
+    const child=spawn(command,args,{cwd,windowsHide:true,shell:false,detached:process.platform!=='win32',env,stdio:['ignore','pipe','pipe']});
     let stdout='',stderr='',size=0,settled=false,stopping:Error|undefined;
     const finish=(error?:Error)=>{if(settled)return;settled=true;clearTimeout(timer);error?reject(error):resolve({stdout,stderr});};
     const stop=(error:Error)=>{
@@ -190,6 +230,151 @@ export async function readReviewAnchors(bytes:Uint8Array,ids:string[]):Promise<P
   return readPortableReviewAnchors(bytes,ids);
 }
 
+function misplacedReviewBoundary(body: string, entries: PdfReviewSourceEntry[]): PdfReviewSourceEntry | undefined {
+  const markers = body.matchAll(/\\RRpdf(anchor|end)(?![A-Za-z])(?:\{([A-Za-z0-9_-]{1,100})\})?/g);
+  for (const entry of entries) {
+    for (const kind of ['anchor', 'end']) {
+      const marker = markers.next().value;
+      if (!marker || marker[1] !== kind || marker[2] !== entry.id) return entry;
+    }
+  }
+  return markers.next().done ? undefined : entries[entries.length - 1];
+}
+
+function attachProseAnchors(tex: string, code: string): string {
+  // Only defer a destination when literal prose immediately follows. A display,
+  // heading or other TeX command must keep its own original position.
+  const prose = /\\RRpdfanchor\{[A-Za-z0-9_-]+\}(?=[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\DIF(?:add|del)\{)?\p{L}{2})/gu;
+  const pieces: string[] = [];
+  let start = 0;
+  for (const match of code.matchAll(prose)) {
+    pieces.push(tex.slice(start, match.index), '\\RRpdfwithtext{' + match[0] + '}');
+    start = match.index + match[0].length;
+  }
+  return pieces.join('') + tex.slice(start);
+}
+
+// Fine markup can close \DIFadd or \DIFdel after a numerator and leave the
+// denominator outside. Inspect the generated groups before choosing that markup.
+function hasSplitFraction(body: string): boolean {
+  const groups: ('other' | 'markup' | 'numerator')[] = [];
+  const tokens = /\\(DIFadd|DIFdel|[dt]?frac)(?![A-Za-z@])\s*\{|\\(?:[A-Za-z@]+|[\s\S])|[{}]/g;
+  const closesGroup = /\s*\}/y;
+  for (const token of body.matchAll(tokens)) {
+    if (token[1]) groups.push(token[1].startsWith('DIF') ? 'markup' : 'numerator');
+    else if (token[0] === '{') groups.push('other');
+    else if (token[0] === '}' && groups.pop() === 'numerator' && groups.at(-1) === 'markup') {
+      closesGroup.lastIndex = token.index! + 1;
+      if (closesGroup.test(body)) return true;
+    }
+  }
+  return false;
+}
+
+// latexdiff-fast delegates its long sequences to the native diff tool. Use the
+// variant from the same TeX installation, and keep its PATH local to this child.
+export async function findFastLatexdiff(env: NodeJS.ProcessEnv): Promise<{command: string; env: NodeJS.ProcessEnv} | undefined> {
+  const windows = process.platform === 'win32';
+  const key = Object.keys(env).find(name => windows ? name.toLowerCase() === 'path' : name === 'PATH');
+  if (!key) return;
+  const dirs = (env[key] ?? '').split(path.delimiter).map(dir => dir.replace(/^"(.*)"$/, '$1')).filter(dir => path.isAbsolute(dir));
+  const suffix = windows ? '.exe' : '';
+  async function locate(name: string, locations: string[]) {
+    for (const dir of locations) {
+      const candidate = path.join(dir, name + suffix);
+      try {
+        await fs.access(candidate, constants.X_OK);
+        if ((await fs.stat(candidate)).isFile()) return candidate;
+      } catch { /* Continue searching the configured tool path. */ }
+    }
+  }
+  const standard = await locate('latexdiff', dirs);
+  const command = standard && await locate('latexdiff-fast', [path.dirname(standard)]);
+  if (!command) return;
+  if (!await locate('diff', dirs)) {
+    if (!windows) return;
+    const git = await locate('git', dirs);
+    if (!git) return;
+    const usrBin = path.resolve(path.dirname(git), '..', 'usr', 'bin');
+    if (!await locate('diff', [usrBin])) return;
+    dirs.push(usrBin); // Keep the configured Perl ahead of Git's bundled programs.
+  }
+  return {command, env: {...env, [key]: dirs.join(path.delimiter)}};
+}
+
+async function reviewComparison(before: string, after: string, output: string, preamble: string,
+  input: LatexReviewPdfInput, onProgress: PdfCompilationProgressReporter | undefined,
+  command: string, env: NodeJS.ProcessEnv): Promise<string> {
+  // Fine markup can match fragments of separate deleted and retained displays.
+  // Coarse markup compares each display as a unit before diffing its contents.
+  for (const mode of ['fine', 'coarse']) {
+    onProgress?.({stage: 'diffing', message: mode === 'fine' ? 'Generating the marked-up LaTeX comparison…' :
+      'Comparing equations separately to preserve their structure and review positions…'});
+    const {stdout} = await run(command, ['--encoding=utf8', '--no-label', '--flatten', '--math-markup=' + mode,
+      '--graphics-markup=both', '--exclude-safecmd=RRpdfanchor,RRpdfend', '--append-context2cmd=RRpdfanchor,RRpdfend',
+      '--config=MINWORDSBLOCK=0', before, after], output, 120000, env);
+    const code = maskNonCode(stdout);
+    const bodyStart = code.search(/\\begin\s*\{document\}/);
+    if (bodyStart < 0) throw new Error('latexdiff did not produce a complete LaTeX document.');
+    const body = code.slice(bodyStart);
+    const misplaced = misplacedReviewBoundary(body, input.entries);
+    if (mode === 'fine' && !misplaced && hasSplitFraction(body)) continue;
+    if (!misplaced) {
+      const marked = attachProseAnchors(stdout.slice(bodyStart), body);
+      return stdout.slice(0, bodyStart) + preamble + '\n' + marked;
+    }
+    if (mode === 'coarse') {
+      const line = input.source.slice(0, misplaced.start).split('\n').length;
+      throw new Error('latexdiff could not preserve the review boundaries for change ' + (misplaced.index + 1) +
+        ' at source line ' + line + '. Review this change in the source preview.');
+    }
+  }
+  throw new Error('latexdiff could not produce a valid review comparison.');
+}
+
+async function writeReviewComparison(before: string, after: string, output: string, preamble: string,
+  input: LatexReviewPdfInput, onProgress?: PdfCompilationProgressReporter): Promise<void> {
+  const env = toolEnvironment();
+  const fast = await findFastLatexdiff(env);
+  let tex: string | undefined;
+  if (fast) {
+    try { tex = await reviewComparison(before, after, output, preamble, input, onProgress, fast.command, fast.env); }
+    catch { /* Older fast variants and incompatible system diff tools can fail. Retry the standard comparison. */ }
+  }
+  tex ??= await reviewComparison(before, after, output, preamble, input, onProgress, 'latexdiff', env);
+  await fs.writeFile(path.join(output, 'review.tex'), tex, 'utf8');
+}
+
+// Compare the files TeX writes for later passes, including package-defined
+// extensions. An unavailable or oversized recorder falls back to all three passes.
+async function feedbackDigest(output: string): Promise<string | undefined> {
+  try {
+    const records = (await readBounded(path.join(output, 'review.fls'), MAX_OUTPUT, 'LaTeX recorder')).toString('utf8');
+    const files = new Set<string>();
+    let recordedOutput = false;
+    for (const match of records.matchAll(/^OUTPUT (.+)$/gm)) {
+      const filename = path.resolve(output, match[1]!.trimEnd());
+      if (path.dirname(filename) !== output) return undefined;
+      const name = path.basename(filename);
+      if (name === 'review.pdf' || name === 'review.xdv') { recordedOutput = true; continue; }
+      if (['review.log', 'review.fls', 'review.synctex', 'review.synctex.gz'].includes(name)) continue;
+      files.add(filename);
+      if (files.size > MAX_FILES) return undefined;
+    }
+    if (!recordedOutput) return undefined;
+    const digest = createHash('sha256');
+    let remaining = MAX_OUTPUT;
+    for (const filename of [...files].sort()) {
+      const info = await fs.lstat(filename);
+      if (!info.isFile() || info.nlink !== 1 || info.size > remaining) return undefined;
+      const bytes = await readBounded(filename, remaining, 'LaTeX auxiliary file');
+      remaining -= bytes.length;
+      digest.update(path.basename(filename) + '\0' + bytes.length + '\0').update(bytes);
+    }
+    return digest.digest('hex');
+  } catch { return undefined; }
+}
+
 /** Build a disposable project. Never write to the target, request, or their dependencies. */
 export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgress?:PdfCompilationProgressReporter):Promise<CompiledReviewPdf>{
   onProgress?.({stage: 'preparing', message: 'Copying LaTeX sources and dependencies…'});
@@ -203,33 +388,43 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const frozenInputs=new Map<string,Buffer>([[root,rootBytes]]);
   const rootText=rootBytes.toString('utf8');
   if(/\\(?:newcommand|renewcommand|providecommand)\s*\{?\\DIF(?:add|del)/.test(rootText))throw new Error('An existing latexdiff document cannot be used as a fresh review source.');
-  const before=await makeSnapshot(root,normalized,marked.before,path.join(output,'before'),path.join(output,'assets'),frozenInputs);
-  const after=await makeSnapshot(root,normalized,marked.after,path.join(output,'after'),path.join(output,'assets'),frozenInputs,new Set([target,...frozenInputs.keys()]));
+  const before=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.before),path.join(output,'before'),path.join(output,'assets'),frozenInputs);
+  const after=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.after),path.join(output,'after'),path.join(output,'assets'),frozenInputs,new Set([target,...frozenInputs.keys()]));
   const preamble=await fs.readFile(path.join(__dirname,'..','media','review-preamble.tex'),'utf8');
-  onProgress?.({stage: 'diffing', message: 'Generating the marked-up LaTeX comparison…'});
-  const result=await run('latexdiff',['--encoding=utf8','--no-label','--flatten','--math-markup=fine','--graphics-markup=both','--exclude-safecmd=RRpdfanchor,RRpdfend','--append-context2cmd=RRpdfanchor,RRpdfend','--config=MINWORDSBLOCK=0',before,after],output);
-  const bodyStart=result.stdout.replace(/(?<!\\)%[^\r\n]*/g,text=>' '.repeat(text.length)).search(/\\begin\s*\{document\}/);
-  if(bodyStart<0)throw new Error('latexdiff did not produce a complete LaTeX document.');
-  result.stdout=result.stdout.slice(0,bodyStart)+preamble+'\n'+result.stdout.slice(bodyStart);
-  const document=path.join(output,'review.tex');await fs.writeFile(document,result.stdout,'utf8');
-  for(const entry of input.entries)if(withoutComments(result.stdout).split('\\RRpdfanchor{'+entry.id+'}').length!==2)throw new Error('latexdiff could not uniquely preserve the review marker for change '+entry.id+'.');
+  await writeReviewComparison(before, after, output, preamble, input, onProgress);
   const program=/^\s*%\s*!TEX\s+(?:program|TS-program)\s*=\s*([\w-]+)/im.exec(rootText)?.[1]?.toLowerCase()??'pdflatex';
   const engine=program==='xelatex'||program==='lualatex'?program:program==='pdflatex'||program==='latexmk'?'pdflatex':undefined;
   if(!engine)throw new Error('PDF review supports pdflatex, xelatex, or lualatex root directives.');
-  // Reuse a project's resolved bibliography, if present, without changing it.
-  const bbl=root.replace(/\.[^.]+$/,'.bbl');if(await exists(bbl))await fs.writeFile(path.join(output,'review.bbl'),await readBounded(bbl,MAX_TEXT,'Bibliography')); 
+  // A published manuscript may ship only its compiled bibliography. When the
+  // database is available, build from the review's own citations instead.
+  const bbl = root.replace(/\.[^.]+$/, '.bbl');
+  const hasDatabase = [...frozenInputs.keys()].some(file => /\.bib$/i.test(file));
+  const useExistingBibliography = !hasDatabase && await exists(bbl);
+  if (useExistingBibliography) {
+    await fs.writeFile(path.join(output, 'review.bbl'), await readBounded(bbl, MAX_TEXT, 'Bibliography'));
+  }
   onProgress?.({stage: 'compiling', message: 'Checking the LaTeX compiler…'});
   const version=await run(engine,['--version'],output,15000);
-  const options=[...(/MiKTeX/i.test(version.stdout+version.stderr)?['-disable-installer']:[]),'-no-shell-escape','-recorder','-interaction=nonstopmode','-halt-on-error','-file-line-error','-synctex=1','review.tex'];
-  let log='';for(let pass=0;pass<3;pass++){
-    onProgress?.({stage: 'compiling', message: 'Compiling PDF — pass '+(pass+1)+' of 3…'});
+  const options=[...(/MiKTeX/i.test(version.stdout+version.stderr)?['-disable-installer']:[]),'-no-shell-escape','-recorder','-interaction=nonstopmode','-halt-on-error','-file-line-error','-synctex=0','review.tex'];
+  let log = '', previousFeedback: string | undefined;
+  for (let pass = 1; pass <= 3; pass++) {
+    onProgress?.({stage: 'compiling', message: 'Compiling PDF — pass '+pass+'…'});
     const built=await run(engine,options,output);log=built.stdout+'\n'+built.stderr;
-    if(pass===0&&!(await exists(path.join(output,'review.bbl')))){
-      const bibliography=await exists(path.join(output,'review.bcf'))?'biber':/\\bibliography\s*\{/.test(result.stdout)?'bibtex':undefined;
+    if(pass===1 && !useExistingBibliography){
+      const aux = path.join(output, 'review.aux');
+      const bibliography = await exists(path.join(output, 'review.bcf')) ? 'biber' :
+        await exists(aux) && /^\\bibdata\{/m.test((await readBounded(aux,MAX_OUTPUT,'LaTeX bibliography metadata')).toString('utf8')) ? 'bibtex' : undefined;
       if(bibliography){
         onProgress?.({stage: 'compiling', message: 'Building the bibliography…'});
         await run(bibliography,['review'],output);
       }
+    }
+    if (pass < 3) {
+      const feedback = await feedbackDigest(output);
+      // TeX wraps package paths mid-word, including "rerunfilecheck.sty".
+      const rerunRequested = /(?:\bre-?run|\(re\)run)[ \t]+(?:to\b|for\b|(?:\(La\)|(?:pdf|xe|lua)?la)?tex\b)|\brun (?:La)?TeX again\b|undefined (?:references|citations)\b/i.test(log);
+      if (feedback !== undefined && feedback === previousFeedback && !rerunRequested) break;
+      previousFeedback = feedback;
     }
   }
   if(/(?:Label.*multiply defined|There were multiply-defined labels)/.test(log))throw new Error('The review PDF contains duplicate labels. Review these changes in the source preview.');
@@ -237,6 +432,9 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   onProgress?.({stage: 'annotating', message: 'Locating changes in the compiled PDF…'});
   const anchors=await readReviewAnchors(pdf,input.entries.map(entry=>entry.id));
   const warnings=[...new Set(log.split(/\r?\n/).filter(line=>/(?:LaTeX|Package).*Warning:|Overfull \\hbox/.test(line)))].slice(0,30);
-  if(/There were undefined references|Citation .* undefined/.test(log))warnings.push('Some references or citations are unresolved in the review PDF.');
+  if(useExistingBibliography) warnings.unshift('Used the existing bibliography because no local bibliography database was found.');
+  if(/(?:Citation|Reference)\b[^\r\n]*\bundefined\b|undefined (?:references|citations)\b/i.test(log)) {
+    warnings.unshift('Some references or citations are unresolved in the review PDF.');
+  }
   return {pdf,anchors,warnings};
 }

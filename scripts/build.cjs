@@ -1,13 +1,19 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const { build } = require('esbuild');
+const vm = require('node:vm');
+const { isBuiltin } = require('node:module');
 const { syncPlugin } = require('./sync-plugin.cjs');
 const { writeThirdPartyNotices } = require('./third-party-notices.cjs');
 
 async function buildAll() {
   const root = path.resolve(__dirname, '..');
   await syncPlugin({root});
-  const common = { absWorkingDir: root, bundle: true, platform: 'node', format: 'cjs', logLevel: 'info', metafile: true };
+  // jsonc-parser's UMD factory forwards require, which prevents bundling its
+  // relative imports. Its ESM entry makes every parser dependency explicit.
+  const jsoncEntry = path.join(path.dirname(require.resolve('jsonc-parser/package.json')), 'lib/esm/main.js');
+  const common = { absWorkingDir: root, bundle: true, platform: 'node', format: 'cjs', logLevel: 'info',
+    metafile: true, alias: {'jsonc-parser': jsoncEntry} };
   const results = await Promise.all([
     build({ ...common, entryPoints: [path.join(root, 'src/extension.ts')],
       outfile: path.join(root, '.codex-build/extension.js'), external: ['vscode'] }),
@@ -18,7 +24,27 @@ async function buildAll() {
     build({ ...common, platform: 'browser', format: 'iife', globalName: 'RRHighlight',
       entryPoints: [path.join(root, 'src/reviewHighlight.ts')],
       outfile: path.join(root, '.codex-build/review-highlight.js') }),
+    build({ ...common, platform: 'browser', format: 'iife', globalName: 'rrNotebookMarkdown', minify: true,
+      entryPoints: [path.join(root, 'src/notebookMarkdown.ts')],
+      outfile: path.join(root, '.codex-build/notebook-markdown.js') }),
   ]);
+  // Exercise the emitted entry point so forwarded/dynamic requires cannot pass
+  // a source-only test and then prevent every command from registering.
+  const entry = path.join(root, '.codex-build/extension.js');
+  const extensionModule = {exports: {}};
+  vm.runInNewContext(await fs.readFile(entry, 'utf8'), {
+    module: extensionModule, exports: extensionModule.exports,
+    __filename: entry, __dirname: path.dirname(entry),
+    Buffer, process, console, TextDecoder, TextEncoder, setTimeout, clearTimeout, setInterval, clearInterval,
+    require(id) {
+      if (id === 'vscode') return {};
+      if (isBuiltin(id)) return require(id);
+      throw new Error('Unbundled extension runtime import: ' + id);
+    },
+  }, {filename: entry, timeout: 5000});
+  if (typeof extensionModule.exports.activate !== 'function' || typeof extensionModule.exports.deactivate !== 'function') {
+    throw new Error('The extension bundle must export activate and deactivate.');
+  }
   // Ship the maintained PDF.js renderer locally; the webview never downloads code.
   const pdfRoot = path.dirname(require.resolve('pdfjs-dist/package.json'));
   const pdfOut = path.join(root, '.codex-build', 'pdfjs');

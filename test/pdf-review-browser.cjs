@@ -3,14 +3,20 @@
 require('tsx/cjs');
 const assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path'),http=require('node:http'),Module=require('node:module');
 const {spawn}=require('node:child_process'),{createHash}=require('node:crypto'),{PDFDocument,StandardFonts}=require('pdf-lib');
-const {proposalIdentity}=require('../src/request.ts'),{createPortableReviewPdf,readPortableReviewPdf}=require('../src/portableReviewPdf.ts');
+const {proposalIdentity}=require('../src/request.ts'),{createPortableReviewPdf,updatePortableReviewPdfDecision}=require('../src/portableReviewPdf.ts');
 const {ReviewPdfDocumentStore}=require('../src/reviewPdfDocument.ts');
 const originalLoad=Module._load;
-Module._load=function(name,...args){if(name==='vscode')return{Uri:{joinPath:(base,...parts)=>({toString:()=>base.toString()+'/'+parts.join('/')})}};return originalLoad.call(this,name,...args);};
-const {createReviewPdfViewHtml}=require('../src/reviewPdfView.ts');Module._load=originalLoad;
+const vscode={Uri:{joinPath:(base,...parts)=>({toString:()=>base.toString()+'/'+parts.join('/')})},
+ workspace:{get isTrusted(){return !readOnly;},getWorkspaceFolder(){return {uri:{scheme:'file',fsPath:runDir}};}}};
+Module._load=function(name,...args){if(name==='vscode')return vscode;return originalLoad.call(this,name,...args);};
+const {createReviewPdfViewHtml}=require('../src/reviewPdfView.ts'),{ReviewPdfEditor}=require('../src/reviewPdfEditor.ts');Module._load=originalLoad;
 const root=path.resolve(__dirname,'..'),runDir=path.join(root,'.codex-pdf-viewer',new Date().toISOString().replace(/[:.]/g,'-'));
 const filename=path.join(runDir,'sample.tex.rr.pdf'),store=new ReviewPdfDocumentStore(),pause=ms=>new Promise(r=>setTimeout(r,ms));
 let browser,server,cdp,origin,log='',saveMessages=[],results=[],failSave=false,readOnly=false;
+let receive,externalOverwrite;
+const replies=new Map();
+let releaseFirstState,workerRequested=false;
+const firstStateGate=new Promise(resolve=>{releaseFirstState=resolve;});
 class Devtools{
  constructor(socket){this.socket=socket;this.id=0;this.pending=new Map();socket.addEventListener('message',event=>{const m=JSON.parse(String(event.data)),p=this.pending.get(m.id);if(!p)return;this.pending.delete(m.id);clearTimeout(p.timer);m.error?p.reject(Error(JSON.stringify(m.error))):p.resolve(m.result);});}
  static async connect(url){const socket=new WebSocket(url);await new Promise((r,j)=>{socket.addEventListener('open',r,{once:true});socket.addEventListener('error',j,{once:true});});return new Devtools(socket);}
@@ -24,18 +30,31 @@ async function fixture(){
  page.drawText('Revision Request PDF autosave',{x:30,y:465,size:16,font});
  for(let i=0;i<3;i++)page.drawText('Original and revised source line '+(i+1),{x:30,y:400-i*35,size:11,font});
  pdf.addPage([400,500]).drawText('Second page stays readable.',{x:30,y:440,size:12,font});
+ for(let number=3;number<12;number++)pdf.addPage([400,500]);
+ pdf.addPage([300,750]).drawText('Last page uses a different paper size.',{x:10,y:710,size:12,font});
  return createPortableReviewPdf(await pdf.save(),manifest,manifest.entries.map((e,i)=>({entryId:e.id,page:0,x:30,y:400-i*35})));
 }
 async function snapshot(){const s=await store.load(filename);return{type:'pdfState',base64:Buffer.from(s.bytes).toString('base64'),...s.review,readOnly};}
+async function setupEditor(){
+ const extension={toString:()=>origin,fsPath:root},uri={toString:()=>filename,scheme:'file',fsPath:filename};
+ const provider=new ReviewPdfEditor(extension,()=>{},{
+  load:file=>store.load(file),flush:file=>store.flush(file),
+  async saveDecision(file,expectedPdfHash,...args){
+   saveMessages.push({expectedPdfHash,time:Date.now()});await pause(140);
+   if(failSave)throw Error('Test write failed. <img src=x onerror=window.__xss=2>');
+   if(externalOverwrite){await fs.writeFile(filename,externalOverwrite);externalOverwrite=undefined;}
+   return store.saveDecision(file,expectedPdfHash,...args);
+  },
+ });
+ const panel={webview:{cspSource:origin,asWebviewUri:value=>value,onDidReceiveMessage(listener){receive=listener;return {dispose(){}};},
+  async postMessage(value){replies.set(value.sequence??'ready',value);return true;}},onDidDispose(){return {dispose(){}};}};
+ await provider.resolveCustomEditor(await provider.openCustomDocument(uri),panel);
+}
 async function message(m){
- if(m.type==='ready')return snapshot();
- if(m.type==='saveDecision'){
-  saveMessages.push({...m,time:Date.now()});await pause(140);
-  if(failSave)return{type:'pdfSaveError',sequence:m.sequence,error:'Test write failed. <img src=x onerror=window.__xss=2>'};
-  const s=await store.saveDecision(filename,m.expectedPdfHash,m.entryId,m.decision,m.through===true);
-  return{type:'pdfSaved',sequence:m.sequence,pdfHash:s.review.pdfHash,decisions:s.review.decisions};
- }
- return null;
+ if(m.type==='ready')await firstStateGate;
+ await receive(m);
+ const key=m.sequence??m.type,result=replies.get(key);replies.delete(key);
+ return result??null;
 }
 async function startServer(){
  server=http.createServer(async(req,res)=>{try{
@@ -51,7 +70,16 @@ async function startServer(){
   }else{
    const sub=decodeURIComponent(url.pathname).slice(1);if(sub.split('/').includes('..'))throw Error('Traversal');
    let file=path.join(root,sub);
-   if(/^(?:dist|\.codex-build)\/pdfjs\//.test(sub)){const tail=sub.replace(/^(?:dist|\.codex-build)\/pdfjs\//,'');file=path.join(root,'node_modules/pdfjs-dist',tail==='pdf.mjs'||tail==='pdf.worker.mjs'?'legacy/build/'+tail:tail);}
+   if(/^(?:dist|\.codex-build)\/pdfjs\//.test(sub)){
+    const tail=sub.replace(/^(?:dist|\.codex-build)\/pdfjs\//,'');
+    if(tail==='pdf.worker.mjs'){
+     // A VS Code webview routes main-frame fetches through its resource service
+     // worker. Nested imports cannot use that route, including fake-worker fallback.
+     if(req.headers['sec-fetch-dest']!=='empty')throw Error('Worker module must be fetched by the webview');
+     workerRequested=true;
+    }
+    file=path.join(root,'node_modules/pdfjs-dist',tail==='pdf.mjs'||tail==='pdf.worker.mjs'?'legacy/build/'+tail.replace('.mjs','.min.mjs'):tail);
+   }
    body=await fs.readFile(file);type=/\.m?js$/.test(sub)?'text/javascript':sub.endsWith('.css')?'text/css':sub.endsWith('.wasm')?'application/wasm':'application/octet-stream';
   }
   res.writeHead(200,{'Content-Type':type,'Cache-Control':'no-store'});res.end(body);
@@ -69,19 +97,70 @@ async function startBrowser(){
  if(!port)throw Error('Browser startup failed');
  const target=(await(await fetch('http://127.0.0.1:'+port+'/json/list')).json()).find(t=>t.type==='page');cdp=await Devtools.connect(target.webSocketDebuggerUrl);
  await cdp.send('Page.enable');await cdp.send('Runtime.enable');await cdp.send('Emulation.setDeviceMetricsOverride',{width:1100,height:850,deviceScaleFactor:1,mobile:false});
- await cdp.send('Page.navigate',{url:origin});await poll('document.querySelectorAll(".pdf-control[data-decision]").length===6');
+ await cdp.send('Page.addScriptToEvaluateOnNewDocument',{source:`
+  const BrowserWorker=window.Worker;
+  window.Worker=class extends BrowserWorker {
+   constructor(url,options){
+    super(url,options);
+    if(String(url).startsWith('blob:')&&options?.type==='module'){
+     this.addEventListener('message',()=>{window.__rrWorkerStarted=true;},{once:true});
+    }
+   }
+  };
+ `});
+ await cdp.send('Page.navigate',{url:origin});
+ try{
+  for(let attempt=0;attempt<200&&!workerRequested;attempt++)await pause(25);
+  assert.ok(workerRequested,'PDF.js starts its worker before the validated PDF state arrives');
+ }finally{releaseFirstState();}
+ await poll('document.querySelectorAll(".pdf-control[data-decision]").length===6');
+ assert.equal(await cdp.eval('window.__rrWorkerStarted'),true,'The local module worker ran and returned a message');
+ assert.equal(await cdp.eval('document.querySelector(\'[data-page-number="12"] canvas\')!==null'),false);
+ results.push('Renderer startup overlaps host validation, and distant pages are not painted on open.');
 }
 async function click(selector){const r=await cdp.eval('(() => {const n=document.querySelector('+JSON.stringify(selector)+');n.scrollIntoView({block:"nearest"});const r=n.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()');await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...r});await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...r});}
 const control=(id,value)=>'.pdf-control[data-entry-id="'+id+'"][data-decision="'+value+'"]';
 async function capture(name){const result=await cdp.send('Page.captureScreenshot',{format:'png'});await fs.writeFile(path.join(runDir,name+'.png'),Buffer.from(result.data,'base64'));}
 async function saved(){await poll('document.getElementById("save-status").textContent==="Saved"');return(await store.load(filename)).review.decisions;}
+async function checkWheelZoom(){
+ const page='document.querySelector(".pdf-page")';
+ const read=()=>cdp.eval('(()=>{const r='+page+'.getBoundingClientRect(),b=document.querySelector(".pdf-control").getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,control:(b.left-r.left)/r.width,label:document.getElementById("zoom-fit").textContent,viewport:visualViewport.scale};})()');
+ let previous=await read();
+ const x=Math.round(previous.x+previous.w/2),y=Math.round(previous.y+200);
+ for(const [delta,modifiers] of [[-100,0],[-100,2],[100,0],[100,2]]){
+  await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY:delta,modifiers});
+  await poll('Math.abs('+page+'.getBoundingClientRect().width-'+previous.w+')>1');
+  const now=await read();
+  assert.ok(delta<0?now.w>previous.w:now.w<previous.w);
+  assert.ok(Math.abs(now.y+(y-previous.y)*now.h/previous.h-y)<2,'Wheel keeps the same PDF coordinate under the pointer');
+  assert.ok(Math.abs(now.control-previous.control)<.003,'Review controls follow the scaled page');
+  assert.equal(now.viewport,previous.viewport,'Ctrl+wheel does not zoom the surrounding webview');
+  previous=now;
+ }
+ const burst=await cdp.eval('(async()=>{const page='+page+',canvas=page.querySelector("canvas"),start=page.clientWidth;for(let i=0;i<24;i++)page.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:-3,deltaMode:1,clientX:'+x+',clientY:'+y+'}));await new Promise(requestAnimationFrame);return {same:canvas===page.querySelector("canvas"),larger:page.clientWidth>start,label:document.getElementById("zoom-fit").textContent};})()');
+ assert.deepEqual(burst,{same:true,larger:true,label:'400%'});
+ await poll(page+'.querySelector("canvas").width>='+page+'.clientWidth');
+ await cdp.eval('document.getElementById("pages").scrollLeft=220');
+ const wide=await read(),offCenterX=260;
+ await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',x:offCenterX,y,deltaX:0,deltaY:90,modifiers:2});
+ await poll(page+'.clientWidth<'+wide.w);
+ const narrower=await read();
+ assert.ok(Math.abs(narrower.x+(offCenterX-wide.x)*narrower.w/wide.w-offCenterX)<2,'Zoom keeps the horizontal anchor on an overflowing page');
+ await cdp.eval('for(let i=0;i<40;i++)'+page+'.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:1,deltaMode:2,clientX:'+x+',clientY:'+y+'}))');
+ await poll('document.getElementById("zoom-fit").textContent==="25%"');
+ await click('#zoom-fit');await poll('document.getElementById("zoom-fit").textContent==="Fit width"');
+ results.push('Plain and Ctrl+wheel zoom the PDF under the pointer, preserve review controls and coalesce wheel bursts within 25–400%.');
+}
 async function main(){
- await fs.mkdir(runDir,{recursive:true});await fs.writeFile(filename,await fixture());await startServer();await startBrowser();
+ await fs.mkdir(runDir,{recursive:true});await fs.writeFile(filename,await fixture());await startServer();await setupEditor();await startBrowser();
  assert.equal(await cdp.eval('typeof window.RRReviewMenu'),'undefined');assert.equal(await cdp.eval('window.__xss'),0);
  await capture('initial');results.push('Production PDF.js renders PDF pages and bounded RR controls without executing embedded scripts.');
+ await checkWheelZoom();
  await click(control('entry0','accepted'));assert.equal(await cdp.eval('document.getElementById("save-status").textContent'),'Saving…');
  assert.equal((await saved()).entry0,'accepted');results.push('Actual Accept pointer click automatically saves canonical PDF fields on disk.');
- await cdp.eval('document.querySelector('+JSON.stringify(control('entry0','ignored'))+').click();document.querySelector('+JSON.stringify(control('entry1','accepted'))+').click();document.querySelector('+JSON.stringify(control('entry2','ignored'))+').click();window.dispatchEvent(new MessageEvent("message",{data:{type:"flush",requestId:"import-waits"}}));');
+ const dispatched=await cdp.eval('(() => {const start=window.__messages.length;document.querySelector('+JSON.stringify(control('entry0','ignored'))+').click();document.querySelector('+JSON.stringify(control('entry1','accepted'))+').click();document.querySelector('+JSON.stringify(control('entry2','ignored'))+').click();window.dispatchEvent(new MessageEvent("message",{data:{type:"flush",requestId:"import-waits"}}));return window.__messages.slice(start).filter(m=>m.type==="saveDecision");})()');
+ assert.equal(dispatched.length,3,'Every choice leaves the webview before any save can be acknowledged or the tab can close');
+ assert.equal(dispatched[1].afterSequence,dispatched[0].sequence);assert.equal(dispatched[2].afterSequence,dispatched[1].sequence);
  await saved();await poll('window.__messages.some(m=>m.type==="flushed"&&m.requestId==="import-waits"&&m.ok)');
  assert.deepEqual((await store.load(filename)).review.decisions,{entry0:'ignored',entry1:'accepted',entry2:'ignored'});
  assert.equal(new Set(saveMessages.map(m=>m.expectedPdfHash)).size,saveMessages.length);results.push('Rapid choices serialize with fresh acknowledged hashes; Import flush waits for every disk write.');
@@ -97,6 +176,9 @@ async function main(){
  await poll('window.__messages.some(m=>m.type==="flushed"&&m.requestId==="failed-import"&&!m.ok)');await capture('failed');
  failSave=false;await click('#retry-save');assert.equal((await saved()).entry0,'ignored');results.push('Failed save keeps the unsaved choice visibly marked, blocks Import flush, and supports retry.');
  const externalState=await snapshot(),beforeConflict=saveMessages.length;
+ const replacement=await updatePortableReviewPdfDecision(await fs.readFile(filename),'entry2','pending');
+ externalOverwrite=replacement.bytes;
+ Object.assign(externalState,replacement.review,{base64:Buffer.from(replacement.bytes).toString('base64')});
  await cdp.eval('document.querySelector('+JSON.stringify(control('entry0','accepted'))+').click();document.querySelector('+JSON.stringify(control('entry1','ignored'))+').click();window.dispatchEvent(new MessageEvent("message",{data:'+JSON.stringify(externalState)+'}));');
  await pause(500);await poll('document.getElementById("save-status").textContent==="Not saved"');
  assert.equal(saveMessages.length,beforeConflict+1);assert.equal(await cdp.eval('document.querySelector('+JSON.stringify(control('entry1','ignored'))+').getAttribute("aria-pressed")'),'true');
@@ -107,7 +189,12 @@ async function main(){
  await click('#reload-pdf');await saved();await poll('document.querySelectorAll(".pdf-control[data-decision]").length===6');
  assert.equal(await cdp.eval('document.querySelector('+JSON.stringify(control('entry1','accepted'))+').getAttribute("aria-pressed")'),'true');
  results.push('External reload during queued saves preserves unsaved choices on screen, blocks further saves and Import, and requires explicit reload.');
- await click('#next-page');await poll('document.getElementById("page-number").value==="2"');await click('#zoom-in');await pause(180);await capture('second-page');results.push('Page navigation and zoom render additional pages.');
+ await click('#next-page');await poll('document.getElementById("page-number").value==="2"');await click('#zoom-in');await pause(180);await capture('second-page');
+ await cdp.eval('document.getElementById("page-number").value="12";document.getElementById("page-number").dispatchEvent(new Event("change"));');
+ await poll('document.querySelector(\'[data-page-number="12"] .pdf-controls\') && document.getElementById("page-number").value==="12"');
+ const ratio=await cdp.eval('(()=>{const n=document.querySelector(\'[data-page-number="12"]\');return n.clientWidth/n.clientHeight;})()');
+ assert.ok(Math.abs(ratio-300/750)<0.01);
+ results.push('Jumping and zooming render later pages at their own paper size.');
  readOnly=true;await cdp.send('Page.reload',{ignoreCache:true});await poll('document.querySelectorAll(".pdf-control[data-decision]").length===6');assert.equal(await cdp.eval('[...document.querySelectorAll(".pdf-control[data-decision]")].every(n=>n.disabled)'),true);results.push('Untrusted-workspace view disables PDF decision mutation.');
  console.log(JSON.stringify({passed:true,runDir,results},null,2));
 }

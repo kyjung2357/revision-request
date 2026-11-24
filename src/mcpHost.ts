@@ -6,7 +6,8 @@ import { TextDecoder } from 'node:util';
 import { validateRequestPath, requestFingerprint } from './core';
 import { parseRequestDocument, proposalIdentity, resolveRequest } from './request';
 import { createRequestFromSnapshots } from './createRequest';
-import type { ReviewService } from './extension';
+import { findRevisionRequests } from './workspaceFiles';
+import type { CompletionBinding, ReviewService } from './extension';
 import { McpBridgeError, type McpHandler, type McpStatus, type McpClientStatus } from './mcpTypes';
 
 import { CURRENT_COMPATIBILITY, parsePluginMetadata } from './mcpCompatibility';
@@ -58,7 +59,8 @@ export class McpHost {
     private readonly agentDecisionsAllowed: () => boolean,
   ) {
     this.handler = (method, args, workspaceUri) => this.handle(method, args, workspaceUri);
-    service.setCompletionRecorder((uri, cleanup) => this.recordCompletion(uri, cleanup));
+    service.setCompletionRecorder((uri, event, binding) => this.recordCompletion(uri, event, binding),
+      (uri, binding) => this.recordCompletion(uri, 'reopened', binding));
   }
   private workspace(workspaceUri: string): vscode.WorkspaceFolder {
     if (!vscode.workspace.isTrusted) throw new McpBridgeError('UNTRUSTED_WORKSPACE', 'Trust the workspace before using Revision Request MCP.');
@@ -119,7 +121,7 @@ export class McpHost {
     this.workspace(folder.uri.toString());
     return {path: filePath, content: utf8(bytes), hash: hash(bytes)};
   }
-  private async inspectRequest(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
+  private async readRequestFile(folder: vscode.WorkspaceFolder, uri: vscode.Uri, allowDirty = false) {
     this.workspace(folder.uri.toString());
     if (uri.scheme !== 'file' || path.extname(uri.fsPath).toLowerCase() !== '.rr' ||
         vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== folder.uri.toString()) {
@@ -129,18 +131,61 @@ export class McpHost {
     if (!inside(root, real) || path.relative(root, real).split(path.sep).some(part => part.toLowerCase() === '.git')) {
       throw new McpBridgeError('OUTSIDE_WORKSPACE', 'The request resolves outside this workspace or into Git metadata.');
     }
-    await this.rejectDirty(uri, real);
+    if (!allowDirty) await this.rejectDirty(uri, real);
     const stat = await fs.stat(real);
     if (!stat.isFile() || stat.size > 20 * 1024 * 1024) throw new McpBridgeError('INVALID_REQUEST', 'The request must be a regular .rr file within the format size limit.');
     const bytes = await fs.readFile(real);
     if (bytes.length > 20 * 1024 * 1024) throw new McpBridgeError('INVALID_REQUEST', 'The request exceeds the format size limit.');
     const text = utf8(bytes).replace(/^\uFEFF/, '');
+    if (!samePath(await fs.realpath(uri.fsPath), real)) throw new McpBridgeError('REQUEST_CHANGED', 'The request path changed while reading it.');
+    if (!allowDirty) await this.rejectDirty(uri, real);
+    this.workspace(folder.uri.toString());
+    return {text, stat};
+  }
+  private async existingRequestPaths(folder: vscode.WorkspaceFolder, filePath: string): Promise<string[]> {
+    const target = path.resolve(folder.uri.fsPath, filePath);
+    const output = target + '.rr';
+    const original = await fs.stat(target, {bigint: true});
+    const paths = new Set<string>();
+    const relative = (uri: vscode.Uri) => path.relative(folder.uri.fsPath, uri.fsPath).split(path.sep).join('/');
+    // Even a malformed file or a dangling link reserves the canonical output name.
+    try {
+      await fs.lstat(output);
+      paths.add(filePath + '.rr');
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const matches = async (text: string) => {
+      try {
+        const candidate = validatePath(JSON.parse(text.replace(/^\uFEFF/, '')).path);
+        if (samePath(filePath, candidate)) return true;
+        const other = await fs.stat(path.resolve(folder.uri.fsPath, candidate), {bigint: true});
+        return original.ino !== 0n && original.ino === other.ino && original.dev === other.dev;
+      } catch { return false; }
+    };
+    const dirty = vscode.workspace.textDocuments.filter(doc => doc.isDirty && doc.uri.scheme === 'file' &&
+      path.extname(doc.uri.fsPath).toLowerCase() === '.rr' &&
+      vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.toString() === folder.uri.toString());
+    for (const doc of dirty) {
+      if (samePath(doc.uri.fsPath, output) || await matches(doc.getText())) paths.add(relative(doc.uri));
+    }
+    for (const uri of await findRevisionRequests(undefined, folder)) {
+      if (samePath(uri.fsPath, output) || paths.has(relative(uri)) ||
+          vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== folder.uri.toString()) continue;
+      try {
+        const {text} = await this.readRequestFile(folder, uri, true);
+        if (await matches(text)) paths.add(relative(uri));
+      } catch (error) {
+        // Deleted, unsupported or out-of-workspace entries cannot identify another request.
+        if (!(error instanceof McpBridgeError && ['OUTSIDE_WORKSPACE', 'INVALID_REQUEST', 'UNSUPPORTED_TEXT'].includes(error.code)) &&
+            (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    return [...paths].sort();
+  }
+  private async inspectRequest(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
+    const {text, stat} = await this.readRequestFile(folder, uri);
     const request = parseRequestDocument(text);
     const targetPath = request.path;
     if (path.basename(uri.fsPath) !== path.basename(targetPath) + '.rr') throw new McpBridgeError('INVALID_REQUEST', 'The request filename must be the complete original filename followed by .rr.');
-    if (!samePath(await fs.realpath(uri.fsPath), real)) throw new McpBridgeError('REQUEST_CHANGED', 'The request path changed while reading it.');
-    await this.rejectDirty(uri, real);
-    this.workspace(folder.uri.toString());
     return {request, targetPath, revision: requestFingerprint(text),
       fingerprint: proposalIdentity(request),
       stamp: stat.dev + ':' + stat.ino + ':' + stat.birthtimeMs};
@@ -177,9 +222,8 @@ export class McpHost {
   private async status(record: RequestRecord): Promise<McpStatus> {
     if (record.receipt?.cleanup === 'deleted') return {...record.receipt};
     const uri = vscode.Uri.parse(record.uri);
-    // Preparation may fill a missing creation time or recover a known interrupted
-    // metadata write. Read state first, then bind it to the saved raw revision.
-    let state = await this.service.getState(uri, false);
+    // A status poll must never repair a journal or backfill a request on disk.
+    let state = await this.service.getState(uri, false, 'observe');
     let inspected: Awaited<ReturnType<McpHost['inspectRequest']>>;
     try {
       inspected = await this.inspectRequest(this.workspace(record.workspaceUri), uri);
@@ -190,7 +234,7 @@ export class McpHost {
       while ((state.rawRevision ?? state.revision) !== inspected.revision && inspected.stamp === record.stamp &&
           inspected.fingerprint === record.fingerprint && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 25));
-        state = await this.service.getState(uri, false);
+        state = await this.service.getState(uri, false, 'observe');
         inspected = await this.inspectRequest(this.workspace(record.workspaceUri), uri);
       }
     } catch (error) { return this.unavailable(record, error instanceof Error ? error.message : 'The request is unavailable.'); }
@@ -206,42 +250,52 @@ export class McpHost {
     const accepted = decisions.filter(value => value === 'accepted').length;
     const ignored = decisions.filter(value => value === 'ignored').length;
     const issue = file?.issue || (!state.verified ? state.verificationIssue || 'The recorded decisions could not be verified against the current source.' : undefined);
+    const receipt = record.receipt?.revision === state.revision ? record.receipt : undefined;
     const result: McpStatus = {
       ...this.unavailable(record, ''), revision: state.revision, rawRevision: inspected.revision,
-      status: issue ? 'stale' : pending || !decisions.length ? 'pending' : 'completed',
+      status: issue ? 'stale' : pending || (!decisions.length && !receipt) ? 'pending' : 'completed',
       pending, accepted, ignored, hunks, issue,
     };
     if (result.status === 'completed') {
-      result.cleanup = record.receipt?.cleanup ?? 'retained';
-      result.completedAt = record.receipt?.completedAt;
-      result.targetHash = record.receipt?.targetHash;
+      result.cleanup = receipt?.cleanup ?? 'retained';
+      result.completedAt = receipt?.completedAt;
+      result.targetHash = receipt?.targetHash;
     }
     return result;
   }
-  private async recordCompletion(uri: vscode.Uri, cleanup: 'retained' | 'deleted' | 'failed') {
-    if (!vscode.workspace.isTrusted) return;
-    if (cleanup !== 'retained') {
+  private async recordCompletion(uri: vscode.Uri, event: 'retained' | 'deleted' | 'failed' | 'reopened', binding: CompletionBinding) {
+    if (event !== 'retained') {
       await this.mutate(async records => {
-        const record = records.filter(item => item.uri === uri.toString() && item.receipt).sort((a, b) => b.createdAt - a.createdAt)[0];
-        if (record?.receipt) record.receipt.cleanup = cleanup;
+        for (const record of records) {
+          if (record.uri !== uri.toString() || record.stamp !== binding.generation || !record.receipt || record.receipt.cleanup === 'deleted') continue;
+          if (event === 'reopened') delete record.receipt;
+          else if (record.receipt.revision === binding.revision) record.receipt.cleanup = event;
+        }
       });
       return;
     }
     const folder = vscode.workspace.getWorkspaceFolder(uri);
-    if (!folder || folder.uri.scheme !== 'file') return;
+    if (!folder || folder.uri.scheme !== 'file') throw new Error('The completed request is outside the local workspace.');
     const record = await this.registerRequest(folder, uri);
     const status = await this.status(record);
-    if (status.status !== 'completed' || status.issue || !status.hunks.length) return;
-    let targetHash: string | undefined;
-    try { targetHash = (await this.readTarget(folder, record.path)).hash; } catch { return; }
-    const checkedState = await this.service.getState(uri, false);
+    // Only the explicit completion action can close an empty request after the
+    // reviewer restores its last draft to the original. An arbitrary empty file stays pending.
+    if (record.stamp !== binding.generation || status.revision !== binding.revision || status.issue || status.pending ||
+        (status.status !== 'completed' && !(status.status === 'pending' && !status.hunks.length))) {
+      throw new Error('The completed review changed before its outcome could be recorded.');
+    }
+    const targetHash = (await this.readTarget(folder, record.path)).hash;
+    const checkedState = await this.service.getState(uri, false, 'observe');
     if (checkedState.error || checkedState.revision !== status.revision || checkedState.files[0]?.issue ||
-        (!checkedState.verified || checkedState.verifiedTargetHash !== targetHash)) return;
+        !checkedState.verified || checkedState.verifiedTargetHash !== targetHash) {
+      throw new Error('The final review could not be verified against the saved source.');
+    }
     const receipt: McpStatus = {...status, status: 'completed', cleanup: 'retained', completedAt: new Date().toISOString(), targetHash,
       hunks: status.hunks.map(hunk => ({...hunk}))};
     await this.mutate(async records => {
       const current = records.find(item => item.requestId === record.requestId);
-      if (current) current.receipt = receipt;
+      if (!current) throw new Error('The completed request could not be found in its registry.');
+      current.receipt = receipt;
     });
   }
   private async createRequestFromFiles(folder: vscode.WorkspaceFolder, args: Record<string, unknown>): Promise<McpStatus> {
@@ -345,6 +399,11 @@ export class McpHost {
       const parent = await fs.realpath(path.dirname(uri.fsPath));
       if (!inside(root, parent) || path.relative(root, parent).split(path.sep).some(part => part.toLowerCase() === '.git')) throw new McpBridgeError('OUTSIDE_WORKSPACE', 'The request directory resolves outside this workspace.');
       const writePath = path.join(parent, path.basename(uri.fsPath));
+      await this.rejectDirty(uri, writePath);
+      const existing = await this.existingRequestPaths(folder, filePath);
+      const conflict = (paths: string[]) => new McpBridgeError('REQUEST_EXISTS',
+        `An existing request for ${filePath} must be handled first: ${JSON.stringify(paths)}. Tell the user and ask how to proceed. Keep a single .rr for this target.`);
+      if (existing.length) throw conflict(existing);
       // Exclusive creation prevents replacing a request, including a symlink.
       const latest = await this.readTarget(folder, filePath);
       if (latest.hash !== expectedHash) throw new McpBridgeError('STALE_TARGET', 'The target changed while preparing the request.');
@@ -353,7 +412,7 @@ export class McpHost {
       let handle: fs.FileHandle;
       try { handle = await fs.open(writePath, 'wx'); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new McpBridgeError('REQUEST_EXISTS', 'A request already exists beside this target. Review or remove it before creating another.');
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw conflict([filePath + '.rr']);
         throw error;
       }
       const createdStat = await handle.stat();
@@ -399,12 +458,15 @@ export class McpHost {
         }
         return {recorded: true};
       }
-      case 'read_target': return this.readTarget(folder, validatePath(args.path));
+      case 'read_target': {
+        const source = await this.readTarget(folder, validatePath(args.path));
+        return {...source, existingRequestPaths: await this.existingRequestPaths(folder, source.path)};
+      }
       case 'create_request': return this.createRequest(folder, args);
       case 'create_request_from_files': return this.createRequestFromFiles(folder, args);
       case 'list_requests': {
         if (args.includeCompleted !== undefined && typeof args.includeCompleted !== 'boolean') throw new McpBridgeError('INVALID_ARGUMENT', 'includeCompleted must be a boolean.');
-        const uris = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, '**/*.rr'), '**/{node_modules,.git,.codex-*}/**', MAX_ACTIVE);
+        const uris = await findRevisionRequests(MAX_ACTIVE, folder);
         const requests: McpStatus[] = [];
         for (const uri of uris) {
           if (vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== workspaceUri) continue;

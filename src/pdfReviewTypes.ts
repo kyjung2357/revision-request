@@ -42,6 +42,7 @@ export type PdfCompilationProgressReporter = (progress: Pick<PdfGenerationProgre
 export interface PdfGenerationResult {
   outcome: 'created' | 'cancelled' | 'failed';
   error?: string;
+  warnings?: string[];
 }
 
 export interface LatexReviewPdfInput {

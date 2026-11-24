@@ -53,7 +53,7 @@ This setting governs **Revision Request's MCP decision tools**. It does not sand
 A normal agent workflow is:
 
 1. Call `rr_diagnose`, then read `rr://format` or call `rr_get_format` without arguments. Use these current instructions instead of an older cached guide.
-2. Call `rr_read_target` with a workspace-relative path. It returns `path`, exact saved `content`, and its SHA-256 `hash`. Keep the text and hash together. Save or undo unsaved target edits first; reads and proposals refuse dirty targets.
+2. Call `rr_read_target` with a workspace-relative path. It returns `path`, exact saved `content`, its SHA-256 `hash`, and `existingRequestPaths`. If the original already has a request, show the user its path and ask whether to keep it or revise it. Wait for the answer. Keep one `.rr` per original, including completed requests retained on disk. Keep the text and hash together. Save or undo unsaved target edits first; reads and proposals refuse dirty targets.
 3. Prepare `request` entries with original 1-based first-line numbers and exact `before`/`after` fragments or LF-separated blocks. Group only consecutive changed lines that form one independently reviewable change. Even one unchanged line, including a blank line, comment, or environment delimiter, requires separate entries. Keep matching context within changed lines; a shared purpose never overrides that boundary. See the [format and grouping rules](FORMAT.md#structure) for exact matching, multiline blocks, and LaTeX boundaries. Omit `reason` or use `""` when no explanation is needed.
 4. Call `rr_create_request` using the returned hash as `expectedHash` and a fresh `clientRequestId` for this proposal.
 5. Use the returned request ID with `rr_open_preview` when the user should see the review.
@@ -96,11 +96,13 @@ The server validates that the target still matches `expectedHash`, resolves each
 
 Each entry is one atomic decision on a fragment or consecutive block. `line` identifies its first original line and stays fixed after other decisions. First/last lines may be partial matches; all intervening lines must match completely. Consumed replacement/deletion line ranges cannot overlap. An insertion strictly inside another block is invalid, while start/end boundary insertions are allowed. The saved shape is `{path, time, request: [{line, before, after, reason?, status}]}`.
 
+For `.ipynb` targets, keep changes to independent cells in separate entries. The VS Code preview groups the entries for each cell into one decision. An entry spanning multiple changed cells links their review controls. Both the original and proposed snapshots must be valid nbformat 4 notebooks.
+
 `before: null` inserts complete new lines from LF-separated `after` before the indicated original line; original line count plus one appends. Several insertions at one anchor follow array order. `after: null` deletes the complete original block, so `before` contains all of its lines with LF separators and no final physical line ending. An empty string means empty text or a blank line. Both values cannot be null. For example, `{line: 8, before: "total = price\nreturn total", after: "total = price * quantity\nreturn round(total, 2)"}` is one decision for two adjacent changed lines. Leave any following unchanged line outside the entry.
 
 New entries must start pending. Agents must not write accepted/ignored JSON statuses to claim that a human reviewed the proposal. Status metadata alone never applies or undoes source changes; cached source verification also prevents mismatched states from being reported as completed review. Use the authorized review UI or, only when explicitly enabled, the MCP decision tools.
 
-If the source changed before request creation, read it again and prepare a fresh proposal. Do not substitute a guessed hash or reuse an old snapshot. Retrying the **same `clientRequestId` with the same payload** is idempotent, including when the client lost the first response. Reusing that ID for a different payload is not a new proposal; use a new ID instead. An existing request file is not silently overwritten. Idempotency records share the bounded local request registry; this is not permanent retry history. If an old record has expired, inspect the current source and requests before submitting again.
+If the source changed before request creation, read it again and prepare a fresh proposal. Do not substitute a guessed hash or reuse an old snapshot. Retrying the **same `clientRequestId` with the same payload** is idempotent, including when the client lost the first response. Reusing that ID for a different payload is not a new proposal; use a new ID instead. If another request appears before creation, both creation tools return `REQUEST_EXISTS` with the matching paths. Apply the same ask-and-wait rule. Idempotency records share the bounded local request registry; this is not permanent retry history. If an old record has expired, inspect the current source and requests before submitting again.
 
 ## Create a request from two saved files
 
@@ -135,7 +137,7 @@ Paths are relative to the connected workspace. Request IDs, revisions, hunk IDs,
 | --- | --- | --- |
 | `rr_diagnose` | None | Reports the workspace connection, component versions, and format compatibility without changing files or decisions. |
 | `rr_get_format` | None | Returns the guide, schema, and example, including when the VS Code bridge is offline. |
-| `rr_read_target` | `path` | Reads an existing UTF-8 target and returns its content and hash. |
+| `rr_read_target` | `path` | Returns the saved UTF-8 content, its hash, and existing request paths for the target. |
 | `rr_create_request` | `path`, `expectedHash`, `clientRequestId`, `request: [{line, before, after, reason?}]` | Creates fragment/block changes with server-generated time and pending statuses. |
 | `rr_create_request_from_files` | `path`, `proposedPath`, `expectedHash`, `expectedProposedHash`, `clientRequestId`; optional `reason` | Compares two saved workspace files and creates a pending request while preserving both inputs. |
 | `rr_list_requests` | Optional `includeCompleted` (default `false`) | Lists existing requests; set true to also include retained completion receipts after cleanup. |
@@ -145,6 +147,8 @@ Paths are relative to the connected workspace. Request IDs, revisions, hunk IDs,
 | `rr_undo` | `requestId`, `revision`, `hunkId` | **Only when agent decisions are enabled.** Returns one resolved hunk to pending through the same checks as UI Undo. |
 
 Request discovery scans up to 1,000 `.rr` files and excludes dependency, Git metadata, and internal work folders. A live completed request can appear even without `includeCompleted`; that option adds stored completion receipts. Keep the returned request ID when creating a request, including one in an excluded folder.
+
+Discovery and status queries leave the saved request and source untouched. If an interrupted review needs recovery, open its preview in VS Code and check the status again.
 
 Decision calls must use the latest returned `revision`, an opaque review token that includes the current verified source state. It can change when the original changes even if the `.rr` JSON does not. The separate `rawRevision` identifies the saved JSON and is not a substitute for the decision token. Accept/Ignore/Undo save entry statuses in the JSON; source-only updates and status changes preserve the MCP request ID. Automatic creation-time insertion also preserves the proposal identity. Editing proposal contents creates a different generation and requires a refreshed request ID. A changed proposal must be reviewed again. Read status again after a stale decision error; do not retry approval blindly.
 
@@ -179,7 +183,7 @@ Both `revisionRequest.autoDeleteCompleted` and `revisionRequest.skipCompletedDel
 
 A retained request with no pending entries shows **This revision request is closed.** In side-by-side view, the left shows the actual current file without change highlights, while the right keeps the recorded accepted/ignored results and badges. The selected comparison layout and available Undo controls remain usable.
 
-MCP status retains a completion receipt so an agent can learn the final accepted/ignored result after cleanup. These are bounded local outcome records, not copies of the full source snapshots. Storage is limited to 256 receipts, so older results can expire.
+MCP status retains a completion receipt so an agent can learn the final accepted/ignored result after cleanup. These are bounded local outcome records, not copies of the full source snapshots. Storage is limited to 256 receipts, so older results can expire. Reopening a completed review retires its receipt. If the user restores the last draft to the original and accepts it, the edited request completes with zero accepted and zero ignored entries. Use its new request ID to retrieve that result.
 
 Status includes the request ID, current review `revision`, saved JSON `rawRevision`, pending/accepted/ignored counts, and individual hunk decisions with any `conflict` or `undoBlocked` explanation. Its `status` is `pending`, `completed`, `stale`, or `unavailable`; a completed receipt can also report cleanup as `retained`, `deleted`, or `failed`. A completed review may contain ignored blocks, so completion is not the same as accepting everything.
 
@@ -193,4 +197,4 @@ If format resources work but file tools cannot connect, reopen and trust the int
 
 Identical proposals are rejected as `NO_CHANGES`. Malformed UTF-8 or unpaired Unicode surrogates cannot be saved as exact source text. Use LF (`\n` in JSON) between logical lines in a block; CR is rejected. Do not copy a file's UTF-8 BOM or the block's final physical line ending into a fragment. The extension preserves saved line endings and the BOM separately.
 
-If creation reports an existing output, inspect that request instead of overwriting it. If a decision tool is unavailable or denied, check the User-level agent-decision setting; workspace configuration cannot enable it.
+If creation reports an existing request, tell the user its path and ask how to proceed. If a decision tool is unavailable or denied, check the User-level agent-decision setting; workspace configuration cannot enable it.

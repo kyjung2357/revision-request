@@ -4,11 +4,10 @@ import * as path from 'node:path';
 import { createRequestFile } from './createRequestFile';
 import { showCreateRequestView, revealCreateRequestView } from './createRequestView';
 import type { GitOriginal } from './gitOriginal';
+import { findDirtyFile } from './workspaceFiles';
 
 export interface CreateRequestResult { uri: vscode.Uri; fromGit: boolean; generatePdf?: boolean }
 let pendingCreation: Promise<CreateRequestResult | undefined> | undefined;
-
-const samePath = (left: string, right: string) => path.relative(left, right) === '';
 
 const sameCreatedFile = (left: import('node:fs').Stats, right: import('node:fs').Stats) =>
   left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino &&
@@ -95,19 +94,8 @@ export async function createRequestFromSelection(
   };
   const assertReady = async () => {
     assertCurrent();
-    const inputs = await Promise.all([original.fsPath, proposed.fsPath].map(async name => ({
-      real: await fs.realpath(name), stat: await fs.stat(name),
-    })));
-    for (const document of vscode.workspace.textDocuments) {
-      if (!document.isDirty || document.uri.scheme !== 'file') continue;
-      const name = document.uri.fsPath;
-      const real = await fs.realpath(name).catch(() => name);
-      const stat = await fs.stat(name).catch(() => undefined);
-      if (samePath(name, output) || inputs.some(input => samePath(real, input.real) ||
-          (stat && stat.ino !== 0 && stat.ino === input.stat.ino && stat.dev === input.stat.dev))) {
-        throw new Error('Save or discard unsaved edits in "' + path.basename(name) + '" before creating the request.');
-      }
-    }
+    const dirty = await findDirtyFile(original.fsPath, proposed.fsPath, output);
+    if (dirty) throw new Error('Save or discard unsaved edits in "' + path.basename(dirty.uri.fsPath) + '" before creating the request.');
     assertCurrent();
   };
   return runExclusive(async () => {

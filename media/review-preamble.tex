@@ -15,8 +15,14 @@
 % Nonvisual stable destinations identify proposals after typesetting/reflow.
 \newcommand{\RRpdfanchor}[1]{\hypertarget{rrreview.#1}{}}
 \newcommand{\RRpdfend}[1]{}
+% In vertical mode a destination after a display can stay on the previous page.
+% Put prose destinations on their first natural line without starting a paragraph.
+\newcommand{\RRpdfwithtext}[1]{%
+  \ifvmode
+    \ifdefined\AddToHookNext\AddToHookNext{para/begin}{#1}\else#1\fi
+  \else#1\fi}
 \pdfstringdefDisableCommands{%
-  \def\RRpdfanchor#1{}\def\RRpdfend#1{}%
+  \def\RRpdfanchor#1{}\def\RRpdfend#1{}\def\RRpdfwithtext#1{}%
   \def\DIFadd#1{#1}\def\DIFdel#1{}%
   \def\DIFaddbegin{}\def\DIFaddend{}%
   \def\DIFdelbegin{}\def\DIFdelend{}%

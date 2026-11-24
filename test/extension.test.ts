@@ -24,9 +24,13 @@ interface ExtensionApi {
   getState(uri: vscode.Uri): Promise<ReviewState>;
   decide(uri: vscode.Uri, file: string, hunk: string | undefined,
     decision: 'accepted' | 'ignored', revision: string): Promise<{completionPrompt: CompletionPrompt} | undefined>;
+  decideNotebookCell(uri: vscode.Uri, file: string, group: string,
+    decision: 'pending' | 'accepted' | 'ignored', revision: string): Promise<unknown>;
+  decideNotebookLine(uri: vscode.Uri, file: string, group: string, action: string,
+    decision: 'pending' | 'accepted' | 'ignored', revision: string): Promise<unknown>;
   resolveCompletion(uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean): Promise<{deleted: boolean}>;
   deleteRequest(uri: vscode.Uri): Promise<void>;
-  generateReviewPdf(uri: vscode.Uri, revision: string, replace?: boolean): Promise<void>;
+  generateReviewPdf(uri: vscode.Uri, revision: string): Promise<void>;
   testConfirmNextPdfBuild(): void;
   importPdfReview(uri: vscode.Uri, revision: string): Promise<{completionPrompt: CompletionPrompt} | undefined>;
   applyPdfReview(uri: vscode.Uri, revision: string, pdfHash: string): Promise<{completionPrompt: CompletionPrompt} | undefined>;
@@ -86,6 +90,89 @@ export async function run(): Promise<void> {
       console.error('FAIL ' + name + '\n' + detail);
     }
   }
+
+  await check('The activated extension registers Open Preview and loads a real notebook review webview', async () => {
+    const commands = await vscode.commands.getCommands(true);
+    assert.ok(commands.includes('revisionRequest.openPreview'),
+      'Open Preview must be registered by the actual activated bundle, not only declared in package.json.');
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7XkAAAAASUVORK5CYII=';
+    const markdownBefore = '# Notebook preview\n\nThe energy is $x^2$.\n';
+    const markdownAfter = '# Notebook preview\n\nThe energy is $x^3$.\n';
+    const notebook = (markdown: string, code: string) => JSON.stringify({
+      nbformat: 4, nbformat_minor: 5, metadata: {},
+      cells: [
+        {id: 'markdown', cell_type: 'markdown', metadata: {}, source: [markdown]},
+        {id: 'code', cell_type: 'code', metadata: {}, execution_count: 1, source: [code],
+          outputs: [{output_type: 'display_data', metadata: {}, data: {'image/png': png}}]},
+      ],
+    }, null, 2) + '\n';
+    const item = await fixture('notebook-activation', notebook(markdownBefore, 'print(1)\n'),
+      notebook(markdownAfter, 'print(2)\n'), '.ipynb');
+    const original = await bytes(item.target);
+    const request = await bytes(item.request);
+    const readyBefore = api.getReadyCount();
+    try {
+      await vscode.commands.executeCommand('revisionRequest.openPreview', item.request);
+      const deadline = Date.now() + 10000;
+      while (api.getReadyCount() <= readyBefore && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.ok(api.getReadyCount() > readyBefore, 'The real notebook webview must load and send its ready handshake.');
+      assert.ok(vscode.window.tabGroups.all.some(group => group.tabs.some(tab =>
+        tab.input instanceof vscode.TabInputWebview && tab.label === path.basename(item.request.fsPath) + ' — Preview')),
+      'Open Preview must create a genuine notebook review webview tab.');
+      const state = await ready(item);
+      const review = state.files[0]!.notebook;
+      assert.ok(review, 'The real extension must project notebook cells instead of falling back to raw JSON.');
+      assert.equal(review.issue, undefined, review.issue);
+      assert.equal(review.cells.length, 2);
+      const markdown = review.cells.find(cell => cell.before?.kind === 'markdown');
+      assert.ok(markdown);
+      assert.equal(markdown.before!.source, markdownBefore);
+      assert.equal(markdown.after!.source, markdownAfter);
+      const code = review.cells.find(cell => cell.before?.kind === 'code');
+      assert.ok(code);
+      assert.equal(code.before!.source, 'print(1)\n');
+      assert.equal(code.after!.source, 'print(2)\n');
+      for (const cell of [code.before!, code.after!]) {
+        assert.ok(cell.outputs?.some(output => output.kind === 'image' && output.mime === 'image/png' && output.base64 === png),
+          'The projected notebook must retain the saved image output without running cells.');
+      }
+      assert.ok(review.groups.length > 0 && review.groups.every(group => group.decision === 'pending'));
+      assert.deepEqual(await bytes(item.target), original, 'Opening a notebook review must not modify its source.');
+      assert.deepEqual(await bytes(item.request), request, 'Opening a notebook review must not decide or rewrite its proposals.');
+    } finally {
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    }
+  });
+
+  await check('Notebook source lines persist independently through splitting, cell bulk review, and Undo', async () => {
+    const notebook = (source: string[]) => JSON.stringify({nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [
+      {id: 'code', cell_type: 'code', metadata: {}, execution_count: null, outputs: [], source},
+    ]}, null, 2) + '\n';
+    const original = ['a = 1\n', 'b = 2\n', 'c = 3\n'];
+    const proposed = ['a = 4\n', 'b = 5\n', 'c = 6\n'];
+    const item = await fixture('notebook-line-decisions', notebook(original), notebook(proposed), '.ipynb');
+    const rawRequest = await bytes(item.request);
+    let state = await ready(item);
+    let cell = state.files[0]!.notebook!.cells[0]!;
+    assert.equal(cell.sourceActions!.length, 3);
+    assert.deepEqual(await bytes(item.request), rawRequest, 'Opening must not split the stored request.');
+    await api.decideNotebookLine(item.request, item.relative, cell.groupId!, cell.sourceActions![1]!.id, 'accepted', state.revision);
+    assert.deepEqual(JSON.parse((await bytes(item.target)).toString()).cells[0].source, [original[0], proposed[1], original[2]]);
+    assert.deepEqual(JSON.parse((await bytes(item.request)).toString()).request.map((entry: {status: string}) => entry.status), ['pending', 'accepted', 'pending']);
+    state = await ready(item); cell = state.files[0]!.notebook!.cells[0]!;
+    await api.decideNotebookLine(item.request, item.relative, cell.groupId!, cell.sourceActions![0]!.id, 'ignored', state.revision);
+    state = await ready(item); cell = state.files[0]!.notebook!.cells[0]!;
+    await api.decideNotebookCell(item.request, item.relative, cell.groupId!, 'accepted', state.revision);
+    assert.deepEqual(JSON.parse((await bytes(item.target)).toString()).cells[0].source, [original[0], proposed[1], proposed[2]]);
+    assert.deepEqual(JSON.parse((await bytes(item.request)).toString()).request.map((entry: {status: string}) => entry.status), ['ignored', 'accepted', 'accepted']);
+    state = await ready(item); cell = state.files[0]!.notebook!.cells[0]!;
+    await api.decideNotebookLine(item.request, item.relative, cell.groupId!, cell.sourceActions![2]!.id, 'pending', state.revision);
+    assert.deepEqual(JSON.parse((await bytes(item.target)).toString()).cells[0].source, [original[0], proposed[1], original[2]]);
+    state = await ready(item);
+    assert.deepEqual(state.files[0]!.notebook!.cells[0]!.sourceActions!.map(action => action.decision), ['ignored', 'accepted', 'pending']);
+  });
 
   await check('MCP diagnostics command authenticates this workspace without changing source, proposals, or decision permissions', async () => {
     const item = await fixture('mcp-diagnostics-readonly', 'unchanged source\n', 'proposal only\n');
@@ -1019,7 +1106,7 @@ export async function run(): Promise<void> {
       const prompt = (await api.decide(item.request, item.relative, undefined, 'ignored', await latestRevision(item.request)))?.completionPrompt;
       assert.ok(prompt);
       await api.undo(item.request, item.relative, state.files[0]!.hunks[0]!.id, await latestRevision(item.request));
-      await assert.rejects(api.resolveCompletion(item.request, prompt.completionId, prompt.revision, true, false), /pending|changed/i);
+      await assert.rejects(api.resolveCompletion(item.request, prompt.completionId, prompt.revision, true, false), /no longer current/i);
       assert.equal((await fs.stat(item.request.fsPath)).isFile(), true);
       await api.resolveCompletion(item.request, prompt.completionId, prompt.revision, false, false);
       const again = (await api.decide(item.request, item.relative, undefined, 'ignored', await latestRevision(item.request)))?.completionPrompt;

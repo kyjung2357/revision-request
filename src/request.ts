@@ -280,6 +280,12 @@ function requestEntries(text: string): Range[] {
   while (text[index] !== ']') { const end = valueEnd(text, index); result.push({start: index, end}); index = whitespace(text, end); if (text[index] !== ',') break; index = whitespace(text, index + 1); }
   return result;
 }
+function removeRequestEntry(text: string, entries: Range[], index: number): string {
+  const start = index === entries.length - 1 && index > 0 ? entries[index - 1]!.end : entries[index]!.start;
+  const end = index < entries.length - 1 ? entries[index + 1]!.start : entries[index]!.end;
+  return text.slice(0, start) + text.slice(end);
+}
+
 function replaceTokens(text: string, replacements: (Range & {value: string})[]): string {
   let result = text;
   for (const item of [...replacements].sort((a, b) => b.start - a.start)) result = result.slice(0, item.start) + item.value + result.slice(item.end);
@@ -297,6 +303,35 @@ export function patchRequestStatuses(text: string, updates: Record<number, Decis
   }
   return replaceTokens(text, replacements);
 }
+/** Update one pending original block and the original line numbers after it. */
+export function patchRequestOriginalBlock(text: string, index: number, oldLines: number, newLines: number,
+  before: string, after: string | null): string {
+  const request = parseRequestDocument(text);
+  const selected = request.request[index];
+  if (selected?.status !== 'pending' || selected.before === null) throw new Error('Only an original block of a pending change can be refreshed.');
+  const entries = requestEntries(text);
+  const replacements: (Range & {value: string})[] = [];
+  const replace = (entryIndex: number, key: 'line' | 'before' | 'after', value: string | number | null) => {
+    if (request.request[entryIndex]![key] === value) return;
+    const token = property(text, entries[entryIndex]!.start, key);
+    if (!token) throw new Error('The request entry has no ' + key + ' field.');
+    replacements.push({...token, value: JSON.stringify(value)});
+  };
+  const shift = newLines - oldLines;
+  if (shift) request.request.forEach((entry, entryIndex) => {
+    if (entry.line >= selected.line + oldLines) replace(entryIndex, 'line', entry.line + shift);
+  });
+  if (before !== after) {
+    replace(index, 'before', before);
+    replace(index, 'after', after);
+    return replaceTokens(text, replacements);
+  }
+  const shifted = replaceTokens(text, replacements);
+  const updated = removeRequestEntry(shifted, requestEntries(shifted), index);
+  parseRequestDocument(updated);
+  return updated;
+}
+
 /** Add the creation timestamp after the effective path without rewriting the JSON. */
 export function ensureRequestTime(text: string, time: string): string {
   const doc = parseRequestDocument(text); if (doc.time !== undefined) return text;
@@ -325,9 +360,7 @@ export function editPendingRequest(text: string, baseline: string, hunkId: strin
   const source = blockText(original.slice(entry.line - 1, entry.line - 1 + hunk.oldLines));
   let updated: string;
   if (entry.before !== null && content === source) {
-    const start = index === entries.length - 1 && index > 0 ? entries[index - 1]!.end : entries[index]!.start;
-    const end = index < entries.length - 1 ? entries[index + 1]!.start : entries[index]!.end;
-    updated = text.slice(0, start) + text.slice(end);
+    updated = removeRequestEntry(text, entries, index);
   } else {
     const replacement = entry.before === null ? {before: null, after: content} : minimalBlockReplacement(source, content);
     const beforeToken = property(text, entries[index]!.start, 'before'), afterToken = property(text, entries[index]!.start, 'after');

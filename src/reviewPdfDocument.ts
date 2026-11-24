@@ -72,6 +72,17 @@ async function unchanged(filename: string, original: FileSnapshot) {
     throw new Error('The review PDF changed outside this viewer. Reopen it before saving.');
   }
 }
+/** Check that exclusive installation is supported before moving a live PDF. */
+export async function checkPdfReplacementSupport(staged: string) {
+  const probe = path.join(path.dirname(staged), 'link-check');
+  try {
+    await fs.link(staged, probe);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error('Cannot replace the review PDF safely on this filesystem. The existing PDF is still in place. ' + detail);
+  }
+  await fs.unlink(probe);
+}
 async function install(filename: string, original: FileSnapshot, bytes: Uint8Array) {
   await unchanged(filename, original);
   const parent = path.dirname(filename), stage = await fs.mkdtemp(path.join(parent, '.codex-pdf-save-'));
@@ -81,6 +92,7 @@ async function install(filename: string, original: FileSnapshot, bytes: Uint8Arr
     await assertDirectories(original.parents);
     const handle = await fs.open(temporary, 'wx', 0o600);
     try {await handle.writeFile(bytes); await handle.sync();} finally {await handle.close();}
+    await checkPdfReplacementSupport(temporary);
     await unchanged(filename, original);
     // Exclusive installation never overwrites a PDF that arrives during this save.
     await fs.rename(filename, backup); displaced = true;
@@ -138,10 +150,16 @@ export class ReviewPdfDocumentStore {
       throw failure;
     });
   }
-  async load(value: string): Promise<ReviewPdfSnapshot> {
+  load(value: string): Promise<ReviewPdfSnapshot>;
+  load(value: string, knownPdfHash: string | undefined): Promise<ReviewPdfSnapshot | undefined>;
+  async load(value: string, knownPdfHash?: string): Promise<ReviewPdfSnapshot | undefined> {
     const filename = filenameOf(value);
     return this.enqueue(filename, async () => {
-      const snapshot = await readFileSnapshot(filename), review = await readPortableReviewPdf(snapshot.bytes);
+      const snapshot = await readFileSnapshot(filename);
+      // A watcher often reports our own save. Compare the exact disk bytes to
+      // the already validated version before launching another PDF worker.
+      if (knownPdfHash && sha256(snapshot.bytes) === knownPdfHash) return undefined;
+      const review = await readPortableReviewPdf(snapshot.bytes);
       await unchanged(filename, snapshot);
       return {bytes: snapshot.bytes, review};
     });

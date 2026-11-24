@@ -15,6 +15,13 @@
     ? { ...savedEdit, saving: false, editId: null } : null;
   let editSequence = 0;
   let editHistory = { undo: [], redo: [] };
+  // Only one draft is written at a time. The newly clicked editor remains
+  // writable while the preceding draft is being saved.
+  const draftQueue = [];
+  const draftPreviews = new WeakMap();
+  const parkedDrafts = Array.isArray(restored.parkedDrafts) ? restored.parkedDrafts.filter(edit =>
+    edit && typeof edit.hunkId === 'string' && typeof edit.draft === 'string' && typeof edit.revision === 'string') : [];
+  let draftWrite = null;
   let editorHighlightCache = null;
   const paintedEditorSources = new WeakMap();
   let focusAfterEdit = null;
@@ -35,15 +42,20 @@
   let viewRows = [];
   let overview = null;
   let scrollFrame = 0;
+  let layoutDeferred = false;
+  let observedScroll;
+  const layoutObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(updateLayout) : null;
   let fontMetricKey = null;
   let contextRowCache = {path: null, rows: new Map()};
+  const notebookRenderFailures = new WeakSet();
 
 
   // Session-local: reloading a preview never arms approval keys.
   let quickReview=false, quickSelection=null, quickPending=null, quickSequence=0;
-  let pendingQuickMode=null, quickFocusRequested=false, quickScrollRequested=false, quickRendering=false;
+  let quickHistory = [];
+  let pendingQuickMode=null, quickFocusRequested=false, quickScrollRequested=false;
   function quickCandidates() {
-    return (state?.files || []).flatMap(file=>file.hunks.filter(hunk=>decisionOf(hunk)==='pending')
+    return (state?.files || []).filter(file=>!file.notebook).flatMap(file=>(file.hunks || []).filter(hunk=>decisionOf(hunk)==='pending')
       .map(hunk=>({filePath:file.path,hunkId:hunk.id,index:hunk.index,oldStart:hunk.oldStart})));
   }
   function matchesQuickDecision(message, pending) {
@@ -51,9 +63,10 @@
       message.filePath === pending.filePath && message.decision === pending.decision);
   }
   function quickAllowed() {
-    return Boolean(state?.trusted && !state.closed && quickCandidates().length && !state.files.some(file=>file.issue));
+    return Boolean(state?.trusted && !state.files.some(file=>file.issue || file.notebook) &&
+      ((!state.closed && quickCandidates().length) || (quickReview && (quickPending || quickHistory.length))));
   }
-  function quickPaused() {return Boolean(editing || openMenu || openWhy || completion || splitDrag);}
+  function quickPaused() {return Boolean(editing || draftWrite || openMenu || openWhy || completion || splitDrag);}
   function quickControl(selection=quickSelection) {
     return selection?root.querySelector('button[data-hunk="'+CSS.escape(selection.hunkId)+'"][data-quick-decision="'+selection.decision+'"]'):null;
   }
@@ -85,8 +98,20 @@
       const scroll=root.querySelector('[data-scroll-area]');
       quickScrollRequested=!(openingChange?.hunkId===item?.hunkId && scroll && Math.abs(scroll.scrollTop-openingChange.top)<1);
       openingChange=null;
-    } else {quickSelection=null;quickPending=null;quickFocusRequested=false;quickScrollRequested=false;}
-    render();
+      render();
+    } else {
+      quickSelection = null;
+      quickPending = null;
+      quickHistory = [];
+      quickFocusRequested = false;
+      quickScrollRequested = false;
+      // Manual input must still reach the button or text the user selected.
+      updateQuickPresentation();
+      if (!quickAllowed()) {
+        const toggle = root.querySelector('.quick-review-toggle');
+        if (toggle) toggle.disabled = true;
+      }
+    }
   }
   function updateQuickPresentation() {
     root.querySelector('.review-app')?.classList.toggle('quick-review-active',quickReview);
@@ -99,7 +124,7 @@
     for (const control of root.querySelectorAll('.quick-review-toggle')) {
       control.setAttribute('aria-pressed',String(quickReview));control.classList.toggle('is-active',quickReview);
       control.setAttribute('aria-label',quickReview?'Disable Quick Review':'Enable Quick Review');
-      control.title=quickReview?'Disable Quick Review (Escape)':'Enable Quick Review: Left/Right switches Accept and Ignore; Tab confirms';
+      control.title=quickReview?'Disable Quick Review (Escape). Ctrl/Cmd+Z undoes the last decision.':'Enable Quick Review: Left/Right switches Accept and Ignore; Tab confirms';
     }
   }
   function focusQuickSelection(scrollIntoView=false) {
@@ -136,20 +161,29 @@
   function reconcileQuickReview() {
     if (!quickReview) return;
     if (!quickAllowed()) {
-      quickReview=false;quickSelection=null;quickPending=null;quickFocusRequested=false;quickScrollRequested=false;
-      post({type:'quickReviewState',enabled:false});return;
+      setQuickReview(false);
+      return;
     }
     const candidates=quickCandidates();
     if (quickPending) {
       if (quickPending.success!==true) return;
-      const resolved=(state.files || []).flatMap(file=>file.hunks).find(hunk=>hunk.id===quickPending.hunkId);
-      if (resolved && decisionOf(resolved)==='pending') return;
+      const resolved=state.files.find(file=>file.path===quickPending.filePath)?.hunks.find(hunk=>hunk.id===quickPending.hunkId);
+      if (resolved && decisionOf(resolved)===quickPending.previousDecision) return;
       if (!resolved && state.revision===quickPending.revision) return;
-      const order=quickPending.order,at=order.indexOf(quickPending.hunkId),byId=new Map(candidates.map(item=>[item.hunkId,item]));
-      const next=order.slice(at+1).concat(order.slice(0,at)).map(id=>byId.get(id)).find(Boolean) ||
-        candidates.find(item=>item.index>=quickPending.index) || candidates[0];
+      let next;
+      if (quickPending.decision === 'pending') {
+        next = candidates.find(item=>item.hunkId === quickPending.hunkId && item.filePath === quickPending.filePath);
+        if (next && completion?.revision === quickPending.revision) completion = null;
+      } else {
+        if (resolved && decisionOf(resolved) === quickPending.decision) {
+          quickHistory.push({filePath:quickPending.filePath, hunkId:resolved.id, index:resolved.index, decision:quickPending.decision});
+        }
+        const order=quickPending.order,at=order.indexOf(quickPending.hunkId),byId=new Map(candidates.map(item=>[item.hunkId,item]));
+        next=order.slice(at+1).concat(order.slice(0,at)).map(id=>byId.get(id)).find(Boolean);
+      }
+      next ??= candidates.find(item=>item.index>=quickPending.index) || candidates[0];
       quickSelection=next?{...next,decision:'accepted'}:null;quickPending=null;
-      quickFocusRequested=true;quickScrollRequested='center';return;
+      decisionFocus=null;quickFocusRequested=Boolean(next);quickScrollRequested='center';return;
     }
     if (!candidates.some(item=>item.hunkId===quickSelection?.hunkId && item.filePath===quickSelection?.filePath)) {
       const next=candidates.find(item=>item.index>=(quickSelection?.index ?? 0)) || candidates[0];
@@ -168,7 +202,8 @@
     control.setAttribute('aria-pressed',String(quickReview));return control;
   }
 
-  function saveViewState() { vscode.setState({ requestUri: root.dataset.requestUri || restored.requestUri, openWhy, splitRatio, ...(layout ? {layout} : {}), viewport, dismissedErrors: [...dismissedErrors], editing: editing ? { ...editing, saving: false, editId: null } : null }); }
+  function saveViewState() { vscode.setState({ requestUri: root.dataset.requestUri || restored.requestUri, openWhy, splitRatio, ...(layout ? {layout} : {}), viewport, dismissedErrors: [...dismissedErrors], editing: editing ? { ...editing, saving: false, editId: null } : null,
+    parkedDrafts: [...parkedDrafts, ...draftQueue.filter(edit=>edit!==editing)].map(edit=>({...edit,saving:false,editId:null})) }); }
   function element(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -188,25 +223,45 @@
   }
   function post(message) { vscode.postMessage(message); }
   function decide(message) {
-    if (!state || state.busy || awaitingDecision || quickPending || editing || pdfGeneration) return;
+    if (!state || state.busy || awaitingDecision || quickPending || editing || draftWrite || pdfGeneration) return;
     const file = state.files.find(item => item.path === message.filePath);
-    const hunk = file?.hunks.find(item => item.id === message.hunkId);
+    const hunk = file?.hunks?.find(item => item.id === message.hunkId);
+    if (message.type === 'decideNotebookCell' || message.type === 'decideNotebookLine') {
+      const group = file?.notebook?.groups?.find(item => item.id === message.groupId);
+      if (!state.trusted || completion || !group || notebookProblem(file) ||
+          !['accepted', 'ignored', 'pending'].includes(message.decision)) return;
+      const target = message.type === 'decideNotebookLine'
+        ? file.notebook.cells.filter(cell => cell.groupId === group.id)
+          .flatMap(cell => cell.sourceActions || []).find(action => action.id === message.actionId)
+        : group;
+      if (!target) return;
+      const hasPending = Number.isInteger(target.pendingCount) ? target.pendingCount > 0 : decisionOf(target) === 'pending';
+      const hasReviewed = Number.isInteger(target.reviewedCount) ? target.reviewedCount > 0 : decisionOf(target) !== 'pending';
+      if (message.decision === 'pending') {
+        if (!hasReviewed || target.undoBlocked) return;
+      } else if (!hasPending || state.closed || (message.decision === 'accepted' && target.conflict)) return;
+    }
+    if (file?.notebook && (message.type === 'decideFile' || message.type === 'undoFile') &&
+        (!state.trusted || completion || notebookProblem(file))) return;
     if (message.decision === 'accepted' && (file?.issue || (message.type === 'decideFile'
-      ? file?.hunks.some(item => decisionOf(item) === 'pending' && item.conflict) : hunk?.conflict))) return;
+      ? reviewItems(file).some(item => hasPendingReview(item) && item.conflict) : hunk?.conflict))) return;
     if (message.type === 'undo' && hunk?.undoBlocked) return;
     if (message.type === 'undoFile' && undoFileProblem(file)) return;
     if (message.type === 'acceptThrough' && acceptThroughProblem(file, hunk)) return;
-    message.revision = state.revision;
-    if (quickReview && message.type==='decide') {
-      const item=quickCandidates().find(candidate=>candidate.hunkId===message.hunkId && candidate.filePath===message.filePath);
-      if (!item) return;
-      quickSelection={...item,decision:message.decision};
-      quickPending={...item,decision:message.decision,revision:state.revision,success:null,
-        order:quickCandidates().map(candidate=>candidate.hunkId),id:'quick-'+Date.now()+'-'+(++quickSequence)};
+    if (message.type === 'refreshOriginal') {
+      if (!state.trusted || file?.issue || !hunk || decisionOf(hunk) !== 'pending') return;
+      message.rawRevision = state.rawRevision ?? state.revision;
+    } else message.revision = state.revision;
+    if (quickReview && (message.type==='decide' || (message.type==='undo' && message.decision==='pending'))) {
+      if (!hunk || (message.type==='decide' && decisionOf(hunk)!=='pending')) return;
+      const item={filePath:file.path,hunkId:hunk.id,index:hunk.index,oldStart:hunk.oldStart,decision:message.decision};
+      if (message.type==='decide') quickSelection=item;
+      quickPending={...item,previousDecision:decisionOf(hunk),revision:state.revision,success:null,
+        order:message.type==='decide' ? quickCandidates().map(candidate=>candidate.hunkId) : [],id:'quick-'+Date.now()+'-'+(++quickSequence)};
       message.quickDecisionId=quickPending.id;updateQuickPresentation();
     }
     awaitingDecision = true;
-    if (message.type === 'generateReviewPdf' || message.type === 'regenerateReviewPdf') {
+    if (message.type === 'generateReviewPdf') {
       setPdfGeneration({stage: 'confirming', startedAt: Date.now(), message: 'Waiting for build confirmation…'});
     } else if (pdfGenerationResult) {
       pdfGenerationResult = null; updatePdfGenerationPresentation();
@@ -219,15 +274,28 @@
     post(message);
   }
   function decisionOf(hunk) {
-    return hunk.decision === 'accepted' || hunk.decision === 'ignored' ? hunk.decision : 'pending';
+    return hunk.decision === 'accepted' || hunk.decision === 'ignored' || hunk.decision === 'mixed' ? hunk.decision : 'pending';
+  }
+  function reviewItems(file) { return file?.notebook?.groups || file?.hunks || []; }
+  function hasPendingReview(item) { return Number.isInteger(item.pendingCount) ? item.pendingCount > 0 : decisionOf(item) === 'pending'; }
+  function notebookProblem(file) {
+    if (!file?.notebook) return '';
+    return file.issue || file.notebook.issue ||
+      (typeof window.rrNotebook?.render !== 'function' || notebookRenderFailures.has(file.notebook)
+        ? 'The notebook preview could not be rendered. Open the .rr source to inspect this request.' : '');
   }
   function undoFileProblem(file) {
-    if (!file || !file.hunks.some(hunk => decisionOf(hunk) !== 'pending')) return 'There are no reviewed changes to reset';
-    return file.issue || file.hunks.find(hunk => decisionOf(hunk) !== 'pending' && hunk.undoBlocked)?.undoBlocked || '';
+    const items = reviewItems(file);
+    if (!items.some(hunk => decisionOf(hunk) !== 'pending')) return 'There are no reviewed changes to reset';
+    return file.issue || notebookProblem(file) || items.find(hunk => decisionOf(hunk) !== 'pending' && hunk.undoBlocked)?.undoBlocked || '';
   }
   function counts(hunks) {
-    const result = { pending: 0, accepted: 0, ignored: 0 };
-    for (const hunk of hunks) result[decisionOf(hunk)] += 1;
+    const result = { pending: 0, accepted: 0, ignored: 0, mixed: 0 };
+    for (const hunk of hunks) {
+      if ([hunk.pendingCount,hunk.acceptedCount,hunk.ignoredCount].every(Number.isInteger)) {
+        result.pending += hunk.pendingCount;result.accepted += hunk.acceptedCount;result.ignored += hunk.ignoredCount;
+      } else result[decisionOf(hunk)] += 1;
+    }
     return result;
   }
   function badge(text, kind) { return element('span', 'badge ' + kind, text); }
@@ -296,6 +364,20 @@
           title: file.issue || hunk.conflict || (!isTex ? 'PDF navigation is available for LaTeX files' : !state.trusted ? 'Trust this workspace to navigate to the PDF' : 'Go to PDF at this original line using LaTeX Workshop SyncTeX'),
           label: 'Go to PDF for change ' + (hunk.index + 1)})
     );
+    const refresh = button('', 'button button-ghost button-inline original-refresh-button',
+      () => decide({type: 'refreshOriginal', filePath: file.path, hunkId: hunk.id}),
+      {disabled: busy || Boolean(editing || file.issue) || !state.trusted, key: file.path + ':' + hunk.id + ':refresh-original',
+        title: file.issue || (!state.trusted ? 'Trust this workspace to refresh the original' : 'Refresh this block from the saved original'),
+        label: 'Refresh original for change ' + (hunk.index + 1)});
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.classList.add('original-refresh-icon');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('aria-hidden', 'true');
+    const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    arrow.setAttribute('d', 'M20 10A8 8 0 1 0 19.1 17 M20 4v6h-6');
+    icon.append(arrow);
+    refresh.append(icon);
+    actions.append(refresh);
     gutter.append(actions); cell.classList.add('with-original-action'); cell.append(gutter);
   }
   function hunkControls(file, hunk, decision, busy, editor = false) {
@@ -323,12 +405,7 @@
     }
     if (!editor) {
       for (const [index, decision] of ['accepted','ignored'].entries()) {
-        const control=actions.children[index];control.dataset.quickDecision=decision;
-        control.addEventListener('focus',()=>{
-          if (!quickReview || quickPending || quickPaused() || quickRendering) return;
-          quickSelection={filePath:file.path,hunkId:hunk.id,index:hunk.index,oldStart:hunk.oldStart,decision};
-          updateQuickPresentation();
-        });
+        actions.children[index].dataset.quickDecision = decision;
       }
     }
     const more = button('⋯', 'button button-ghost button-inline why-toggle review-menu-toggle', event => {
@@ -351,7 +428,7 @@
   }
   function captureEditor() {
     const textarea = root.querySelector('.pending-editor textarea');
-    if (!editing || !textarea) return;
+    if (!editing || !textarea || textarea.dataset.hunk !== editing.hunkId) return;
     editing.draft = textarea.value;
     editing.selectionStart = textarea.selectionStart;
     editing.selectionEnd = textarea.selectionEnd;
@@ -364,11 +441,25 @@
     const file = state.files.find(item => item.path === editing.filePath);
     return !file || !file.hunks.some(hunk => hunk.id === editing.hunkId && decisionOf(hunk) === 'pending');
   }
+  function proposalDraft(hunk) {
+    return hunk.draftAfter ?? hunk.after.replace(/\r\n|\r/g, '\n').replace(/\n$/, '');
+  }
+  function queuedPreviews(file) {
+    const previews = new Map();
+    for (const edit of draftQueue) {
+      if (edit.filePath === file.path && edit.revision === state.revision) previews.set(edit.hunkId, draftPreviews.get(edit));
+    }
+    return previews;
+  }
   function openEditor(file, hunk, rowIndex, columnOffset = 0, directInput = null) {
     if (editing) { root.querySelector('.pending-editor textarea')?.focus({ preventScroll: true }); return; }
-    if (!state || state.busy || awaitingDecision || quickPending || !state.trusted || file.issue || hunk.conflict || decisionOf(hunk) !== 'pending') return;
-    if (quickReview && quickSelection?.hunkId!==hunk.id) quickSelection={filePath:file.path,hunkId:hunk.id,index:hunk.index,oldStart:hunk.oldStart,decision:'accepted'};
-    const draft = hunk.draftAfter ?? hunk.after.replace(/\r\n|\r/g, '\n').replace(/\n$/, '');
+    if (!state || (state.busy && !draftWrite) || awaitingDecision || quickPending || !state.trusted || file.issue || hunk.conflict || decisionOf(hunk) !== 'pending') return;
+    if (quickReview) setQuickReview(false);
+    const queued = draftQueue.findIndex(edit=>edit !== draftWrite?.edit && edit.hunkId === hunk.id && edit.filePath === file.path);
+    const parked = parkedDrafts.findIndex(edit=>edit.hunkId === hunk.id && edit.filePath === file.path);
+    const saved = queued >= 0 ? draftQueue.splice(queued,1)[0] : parked >= 0 ? parkedDrafts.splice(parked,1)[0] :
+      draftWrite?.edit.hunkId === hunk.id ? draftWrite.edit : null;
+    const draft = saved?.draft ?? proposalDraft(hunk);
     const offset = draft.split('\n').slice(0, rowIndex).reduce((sum, line) => sum + line.length + 1, 0) + columnOffset;
     openWhy = null; closeActionMenu();
     editHistory = { undo: [], redo: [] };
@@ -377,7 +468,8 @@
       index: hunk.index, oldStart: hunk.oldStart, original: hunk.before, anchorIndex: rowIndex,
       selectionStart: Math.min(offset, draft.length), selectionEnd: Math.min(offset, draft.length),
       scrollTop: 0, scrollLeft: 0, saving: false, editId: null, error: null };
-    if (directInput) {
+    if (saved) Object.assign(editing, {revision:saved.revision, rawRevision:saved.rawRevision, original:saved.original});
+    if (directInput && !saved) {
       // Keep the native textarea and browser selection alive on the first click.
       const cell = directInput.closest('.code-side');
       cell.classList.add('pending-editor');
@@ -387,12 +479,13 @@
       directInput.dataset.focusKey = 'edit:draft';
       root.querySelector('.why-popover')?.remove();
       cell.querySelector('.action-gutter').replaceChildren(editorActions());
-      for (const control of root.querySelectorAll('.inline-actions button,.file-actions button')) {
+      for (const control of root.querySelectorAll('.inline-actions button,.file-actions button,.original-refresh-button')) {
         if (!control.dataset.focusKey?.startsWith('edit:')) control.disabled = true;
       }
       for (const input of root.querySelectorAll('.direct-editor-input')) {
         if (input !== directInput) input.readOnly = true;
       }
+      root.querySelector('.file-action-group .quick-review-toggle')?.replaceWith(finishEditingButton());
       captureEditor(); saveViewState(); sizeEditor(); updateQuickPresentation();
       return;
     }
@@ -404,7 +497,7 @@
     const previous = editing; editing = null;
     editHistory = { undo: [], redo: [] };
     saveViewState(); render();
-    if (quickReview) focusQuickSelection();
+    if (editing) root.querySelector('.pending-editor textarea')?.focus({preventScroll:true});
     else (editorAnchor(previous) || root.querySelector('.filename-link'))?.focus({ preventScroll: true });
   }
   function editorAcceptSetting() {
@@ -432,16 +525,134 @@
   }
   function ignoreEditor() { submitEditorDecision('ignoreEdited'); }
   function submitEditor() { submitEditorDecision('editAndAccept'); }
-  function saveEditor() { submitEditorDecision('editPending'); }
+  function draftHunk(edit) {
+    return state?.files.find(file=>file.path === edit.filePath)?.hunks.find(hunk=>hunk.id === edit.hunkId);
+  }
+  function startDraftWrite() {
+    if (draftWrite || !draftQueue.length) return;
+    const edit = draftQueue[0];
+    const file = state.files.find(item=>item.path === edit.filePath);
+    const hunk = draftHunk(edit);
+    draftWrite = {edit, editId:'edit-' + Date.now() + '-' + (++editSequence), state:null, result:null};
+    if (edit.revision !== state.revision || !state.trusted || !hunk || file.issue || hunk.conflict || decisionOf(hunk) !== 'pending') {
+      failDraftWrite('The request changed. Your draft is kept; review the current proposal before saving.');
+      return;
+    }
+    post({type:'editPending', filePath:edit.filePath, hunkId:edit.hunkId, draft:edit.draft,
+      revision:edit.revision, editId:draftWrite.editId});
+  }
+  function failDraftWrite(error) {
+    captureEditor();
+    const {edit, state: latest} = draftWrite;
+    draftWrite = null; draftQueue.shift();
+    parkedDrafts.push(...draftQueue.splice(0));
+    if (editing && editing !== edit && !parkedDrafts.includes(editing) && (!draftHunk(editing) || editing.draft !== proposalDraft(draftHunk(editing)))) {
+      parkedDrafts.push(editing);
+    }
+    editing = edit; editing.saving = false; editing.error = error;
+    editHistory = {undo:[],redo:[]};
+    if (latest) applyReviewState(latest); else render(false);
+    root.querySelector('.pending-editor textarea')?.focus({preventScroll:true});
+  }
+  function finishDraftWrite() {
+    const {edit, result, state: next} = draftWrite;
+    if (!result || root.querySelector('.pending-editor textarea')?.dataset.composing === 'true') return;
+    if (result.success !== true) {
+      failDraftWrite(typeof result.error === 'string' ? result.error : 'The proposal could not be saved. Your draft is kept.');
+      return;
+    }
+    if (!next || next.busy) return;
+    // An unrelated notification of the previous revision can precede the
+    // commit. Never briefly paint it over the draft that was just saved.
+    if (next.revision !== result.revision && next.revision === edit.revision) return;
+    captureEditor();
+    draftQueue.shift(); draftWrite = null;
+    if (editing === edit) {editing = null; editHistory = {undo:[],redo:[]};}
+    if (next.revision === result.revision) {
+      const previous = state.files.find(file=>file.path === edit.filePath)?.hunks || [];
+      const file = next.files?.find(file=>file.path === edit.filePath);
+      const removed = previous.length - (file?.hunks.length ?? 0);
+      for (const other of [...draftQueue,...parkedDrafts,editing]) {
+        if (!other || other.revision !== edit.revision || other.filePath !== edit.filePath || !file || file.issue || (removed !== 0 && removed !== 1)) continue;
+        const before = previous.find(item=>item.id === other.hunkId);
+        if (!before) continue;
+        // Removing the prior proposal renumbers later entries. Identical
+        // insertions can also inherit each other's old IDs, so verify order
+        // and the exact original and proposed text on this one known commit.
+        const index = before.index - (before.index > edit.index ? removed : 0);
+        const hunk = file.hunks.find(item=>item.index === index);
+        const sameEntry = before.id === edit.hunkId;
+        if (hunk && !hunk.conflict && decisionOf(hunk) === 'pending' && hunk.oldStart === before.oldStart &&
+            (!sameEntry || !removed) && hunk.before === before.before && proposalDraft(hunk) === (sameEntry ? edit.draft : proposalDraft(before))) {
+          Object.assign(other,{hunkId:hunk.id,index:hunk.index,revision:next.revision,rawRevision:next.rawRevision});
+        }
+      }
+    }
+    applyReviewState(next);
+    startDraftWrite();
+  }
+  function finishEditingButton() {
+    const file = state.files.find(item => item.path === editing.filePath);
+    const hunk = draftHunk(editing);
+    const canFinish = hunk && (editing.draft === proposalDraft(hunk) || canSaveDraft(file, hunk));
+    return button(editing.saving ? 'Saving…' : canFinish ? 'Finish editing' : 'Go to draft',
+      'button button-secondary finish-editing', () => {
+        const textarea = root.querySelector('.pending-editor textarea');
+        if (textarea?.dataset.composing === 'true') return;
+        captureEditor();
+        if (hunk && (editing.draft === proposalDraft(hunk) || canSaveDraft(file, hunk))) leaveEditor();
+        else {
+          textarea?.scrollIntoView({block: 'nearest'});
+          textarea?.focus({preventScroll: true});
+        }
+      }, {
+        key: 'edit:finish',
+        disabled: editing.saving || awaitingDecision || (state.busy && !draftWrite),
+        title: canFinish ? 'Save the proposal and return to review' : 'Show the draft that needs attention'
+      });
+  }
+  function canSaveDraft(file, hunk) {
+    return state.trusted && file && !file.issue && hunk && !hunk.conflict && !staleEditor();
+  }
+  function leaveEditor(target) {
+    if (!editing || (state.busy && !draftWrite) || awaitingDecision || (editing.saving && !draftQueue.includes(editing))) return;
+    const old = editing;
+    const file = state.files.find(item=>item.path === old.filePath);
+    const hunk = draftHunk(old);
+    captureEditor();
+    const canSave = canSaveDraft(file, hunk);
+    // An unchanged draft can close even when its review state is stale.
+    if (!hunk || (!canSave && (old.saving || old.draft !== proposalDraft(hunk)))) return;
+    const baseline = canSave && draftWrite?.edit.hunkId === old.hunkId ? draftWrite.edit.draft : proposalDraft(hunk);
+    if (old.draft !== baseline && !draftQueue.includes(old)) {
+      const newLines = old.draft || old.hadProposedLine ? old.draft.split('\n').length : 0;
+      // A replacement inherits its last original line ending. For an append
+      // after an unterminated line, the separator precedes the displayed draft.
+      const endsLine = hunk.displayAfter === undefined && /[\r\n]$/.test(hunk.oldLines ? hunk.before : hunk.after);
+      draftPreviews.set(old, {draftAfter: old.draft, newLines, after: old.draft + (newLines && endsLine ? '\n' : ''),
+        inlineChanges: editorInlineChanges(old.draft)});
+      old.saving = true; old.error = null; draftQueue.push(old);
+    }
+    if (target) {
+      editing = null;
+      openEditor(file, target.hunk, target.row, target.column);
+    } else if (old.saving) {
+      lockReviewControls();
+      saveViewState();
+    } else {
+      editing = null; editHistory = {undo:[],redo:[]}; render(false);
+    }
+    startDraftWrite();
+  }
   function submitEditorDecision(type) {
-    if (!editing || editing.saving || !state || state.busy || awaitingDecision || !state.trusted) return;
+    if (!editing || editing.saving || draftQueue.length || !state || state.busy || awaitingDecision || !state.trusted) return;
     captureEditor();
     const file = state.files.find(item => item.path === editing.filePath);
     const hunk = file?.hunks.find(item => item.id === editing.hunkId);
     const ignoreCurrent = type === 'ignoreEdited' && canIgnoreEditor();
     if ((staleEditor() && !ignoreCurrent) || (type !== 'ignoreEdited' && (file?.issue || hunk?.conflict))) { render(); return; }
     if (type === 'acceptThrough' && acceptThroughProblem(file, hunk)) return;
-    editing.saving = true; editing.error = null; editing.operation = type;
+    editing.saving = true; editing.error = null;
     editing.editId = 'edit-' + Date.now() + '-' + (++editSequence);
     dismissedErrors.clear(); openWhy = null; closeActionMenu(); saveViewState();
     const message = {type, filePath:editing.filePath, hunkId:editing.hunkId,
@@ -451,7 +662,7 @@
   function editorActions() {
     const file = state.files.find(item => item.path === editing.filePath) || {path:editing.filePath};
     const hunk = file.hunks?.find(item => item.id === editing.hunkId) || {id:editing.hunkId,index:editing.index};
-    const busy = editing.saving || state.busy || awaitingDecision;
+    const busy = editing.saving || draftQueue.length > 0 || state.busy || awaitingDecision;
     const actions = hunkControls(file,hunk,'pending',busy,true);
     if (staleEditor()) {
       actions.querySelector('[data-focus-key="edit:accept"]').disabled = true;
@@ -680,6 +891,12 @@
     textarea.addEventListener('compositionend', () => {
       if (!active() || !composition) return;
       const original = composition; composition = null; delete textarea.dataset.composing;
+      // Chromium may deliver the committed input immediately after compositionend.
+      // Keep this native textarea alive through that input and its selection update.
+      if (draftWrite?.result) {
+        const write = draftWrite;
+        setTimeout(()=>{if (draftWrite === write) finishDraftWrite();},0);
+      }
       if (textarea.value === original.value) {setEditorSelections(textarea,original.selections); updateEditor(textarea); return;}
       const primary = original.selections[0], prefix = original.value.slice(0,primary.start), suffix = original.value.slice(primary.end);
       if (original.selections.length > 1 && textarea.value.startsWith(prefix) && textarea.value.endsWith(suffix) && textarea.value.length >= prefix.length+suffix.length) {
@@ -717,6 +934,7 @@
     const file = state?.revision === editing.revision && state.files.find(item => item.path === editing.filePath);
     if (!file) return null;
     const left = [], right = [];
+    const previews = queuedPreviews(file);
     let offset = 0;
     for (const hunk of [...file.hunks].sort((a, b) => a.start - b.start || a.index - b.index)) {
       const unchanged = file.before.slice(offset, hunk.start);
@@ -725,7 +943,8 @@
         path: editing.filePath, before: editing.original,
         beforePrefix: left.join(''), afterPrefix: right.join('')
       };
-      const after = hunk.displayAfter === undefined ? hunk.after : '\n' + hunk.after;
+      const displayed = previews.get(hunk.id)?.after ?? hunk.after;
+      const after = hunk.displayAfter === undefined ? displayed : '\n' + displayed;
       const decision = decisionOf(hunk);
       left.push(decision === 'accepted' ? after : hunk.before);
       right.push(decision === 'ignored' ? hunk.before : after);
@@ -816,7 +1035,7 @@
     number.setAttribute('aria-hidden', 'true'); marker.setAttribute('aria-hidden', 'true');
     const content = element('div', 'code-source pending-editor-content');
     const mirror = element('span', 'code-text', editing.draft + (!editing.draft || /\n$/.test(editing.draft) ? '\u200b' : ''));
-    mirror.setAttribute('aria-hidden', 'true');
+    mirror.inert = true;
     const textarea = editorInput(editing.draft, editing.hunkId, editing.index);
     const currentFile = state.files.find(item => item.path === editing.filePath);
     const currentHunk = currentFile?.hunks.find(item => item.id === editing.hunkId);
@@ -824,7 +1043,7 @@
     textarea.dataset.mirrorValue = editing.draft;
     content.append(mirror, textarea);
     const stale = staleEditor();
-    const error = currentHunk?.conflict || (stale ? 'The request changed. Your draft is kept; press Escape to cancel and reopen the change before accepting.' : editing.error);
+    const error = currentHunk?.conflict || (stale ? 'The request changed while this proposal was open. Copy any edits you want to keep before pressing Escape and reopening the proposal.' : editing.error);
     if (error) { const notice = element('p', 'pending-editor-error', error); notice.setAttribute('role', 'alert'); content.append(notice); }
     const gutter = element('span', 'action-gutter');
     gutter.append(editorActions()); editor.append(number, marker, content, gutter); row.append(original, editor);
@@ -896,7 +1115,7 @@
           directInput.readOnly = controls.busy || !state.trusted;
           directInput.tabIndex = directInput.readOnly ? -1 : 0;
           source.tabIndex = -1; source.removeAttribute('role');
-          source.querySelector('.code-text').setAttribute('aria-hidden', 'true');
+          source.querySelector('.code-text').inert = true;
           directInput.addEventListener('focus', () => {
             if (!directInput.readOnly && !editing) openEditor(controls.file, controls.hunk, index, directInput.selectionStart, directInput);
           });
@@ -1050,7 +1269,10 @@
     const cursor = { offset: 0, contextAnchor: 'start', left: 1, right: 1, contextRows, reusableContextRows };
     let projectedLeft = '';
     let projectedRight = '';
-    for (const hunk of hunks) {
+    const previews = queuedPreviews(file);
+    for (let hunk of hunks) {
+      const preview = previews.get(hunk.id);
+      if (preview) hunk = {...hunk, ...preview};
       const unchanged = before.slice(cursor.offset, hunk.start);
       appendPairs(output, unchanged, unchanged, false, cursor);
       projectedLeft += unchanged;
@@ -1062,7 +1284,7 @@
       const physicalAfter = hunk.displayAfter === undefined ? hunk.after : '\n' + hunk.after;
       const leftText = decision === 'accepted' ? proposedRows : hunk.before;
       const rightText = decision === 'ignored' ? hunk.before : proposedRows;
-      const signature = !editing && !state.closed ? JSON.stringify([layout, cursor.left, cursor.right, busy, state.trusted,
+      const signature = !editing && !preview && !state.closed ? JSON.stringify([layout, cursor.left, cursor.right, busy, state.trusted,
         file.issue, Boolean(openMenu?.hunkId === hunk.id), {...hunk, start: undefined, end: undefined, contextBefore: undefined, contextAfter: undefined}]) : null;
       const cached = signature && reusable?.hunks?.get(hunk.id);
       if (cached && cached.signature === signature && !cached.block.classList.contains('hunk-editing')) {
@@ -1080,8 +1302,8 @@
       const firstLeft = cursor.left, firstRight = cursor.right;
       const block = element('section', 'hunk hunk-' + decision);
       block.dataset.overviewHunk = hunk.id;
-      block.dataset.removed = String(decision === 'pending' && sourceLines(hunk.before).length > 0);
-      block.dataset.added = String(decision === 'pending' && sourceLines(hunk.after).length > 0);
+      block.dataset.removed = String(decision === 'ignored' || (decision === 'pending' && sourceLines(hunk.before).length > 0));
+      block.dataset.added = String(decision === 'accepted' || (decision === 'pending' && sourceLines(hunk.after).length > 0));
       block.setAttribute('aria-label', 'Change ' + (hunk.index + 1) + ', ' + decision);
       if (hunk.conflict) {block.classList.add('hunk-conflict');block.tabIndex = -1;}
       if (editing && decision === 'pending' && editing.filePath === file.path && editing.hunkId === hunk.id) {
@@ -1322,7 +1544,7 @@
     popover.style.top = Math.max(8, top) + 'px';
   }
   function resolveCompletion(deleteRequest, rememberChoice = completion?.rememberChoice === true) {
-    if (!completion || completion.resolving) return;
+    if (!completion || completion.resolving || quickPending?.decision === 'pending') return;
     if (deleteRequest && (!state || state.busy || state.revision !== completion.revision)) return;
     const message = {type: 'resolveCompletion', completionId: completion.completionId, revision: completion.revision,
       deleteRequest, rememberChoice};
@@ -1367,19 +1589,27 @@
   }
   function lockReviewControls() {
     const active = document.activeElement;
-    if (active?.matches('.inline-actions button,.file-actions button')) {
-      decisionFocus = {key: active.dataset.focusKey, hunk: active.dataset.hunk};
+    if (active?.matches('.inline-actions button,.file-actions button,.rr-notebook-actions button')) {
+      decisionFocus = {key: active.dataset.focusKey, hunk: active.dataset.hunk,
+        notebookGroup: active.closest('[data-notebook-group],[data-notebook-linked-group]')?.dataset.notebookGroup || active.closest('[data-notebook-linked-group]')?.dataset.notebookLinkedGroup,
+        notebookCell: active.closest('[data-notebook-cell]')?.dataset.notebookCell,
+        notebookAction: active.closest('[data-notebook-source-action]')?.dataset.notebookSourceAction};
     }
     // PDF progress is a live status; do not defer its announcements behind a busy ancestor.
     root.querySelector('.review-app')?.setAttribute('aria-busy', String(!pdfGeneration));
-    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.quick-review-toggle,.pdf-review-bar button')) control.disabled = true;
-    for (const input of root.querySelectorAll('.pending-editor-textarea')) input.readOnly = true;
+    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.quick-review-toggle,.finish-editing,.pdf-review-bar button,.rr-notebook-actions button')) control.disabled = true;
+    for (const input of root.querySelectorAll('.pending-editor-textarea')) {
+      if (!draftWrite || editing?.saving || input.dataset.hunk !== editing?.hunkId) input.readOnly = true;
+    }
     closeExplanation();
     if (quickPending) {active?.blur(); updateQuickPresentation();}
   }
+  function canMeasure(scroll) {
+    return scroll && !document.hidden && scroll.clientWidth > 0 && scroll.clientHeight > 0;
+  }
   function captureViewport() {
     const scroll = root.querySelector('[data-scroll-area]');
-    if (!scroll || !viewRows.length) return; // Keep the last position through transient empty states.
+    if (!canMeasure(scroll) || layoutDeferred || !viewRows.length) return; // Keep the last visible row while the tab is hidden.
     const top = scroll.getBoundingClientRect().top;
     let lo = 0, hi = viewRows.length;
     while (lo < hi) {
@@ -1393,7 +1623,7 @@
   }
   function restoreViewport() {
     const scroll = root.querySelector('[data-scroll-area]');
-    if (!scroll) return;
+    if (!canMeasure(scroll)) return;
     const anchor = viewport.key && (viewRows.find(row => row.dataset.rowKey === viewport.key)
       || viewRows.find(row => row.dataset.rowKey === viewport.key.replace(/:after$/, '')));
     scroll.scrollTop = anchor
@@ -1405,15 +1635,15 @@
     if (!firstChangeNavigationPending || !state || state.busy || awaitingDecision || quickPending || openingDecision ||
         editing?.saving || completion) return;
     const scroll = root.querySelector('[data-scroll-area]');
-    if (!scroll) return;
-    const block = scroll.querySelector('.hunk-pending');
+    if (!canMeasure(scroll)) return;
+    const block = scroll.querySelector('.hunk-pending,[data-notebook-group][data-notebook-pending="true"]');
     // In unified view the first removed row can be far above the Accept button.
     const row = block?.querySelector('.diff-row') || block;
     scroll.scrollTop = row
       ? scroll.scrollTop + row.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 8
       : 0;
     const focused = document.activeElement;
-    const focusedBlock = focused?.closest?.('.hunk');
+    const focusedBlock = focused?.closest?.('.hunk,[data-notebook-group]');
     if (focusedBlock && scroll.contains(focused)) {
       const focusedRect = focused.getBoundingClientRect(), visible = scroll.getBoundingClientRect();
       if (focusedBlock !== block || focusedRect.bottom <= visible.top || focusedRect.top >= visible.bottom) {
@@ -1456,10 +1686,9 @@
   }
   function refreshOverview() {
     if (!overview || !overview.rail.isConnected) return;
-    const {app, scroll, rail, markers} = overview;
+    const {scroll, rail, markers} = overview;
+    if (!canMeasure(scroll)) return;
     const rect = scroll.getBoundingClientRect();
-    rail.style.top = rect.top - app.getBoundingClientRect().top + 'px';
-    rail.style.height = scroll.clientHeight + 'px';
     const scale = rail.clientHeight / Math.max(1, scroll.scrollHeight);
     const blocks = new Map();
     for (const {block} of markers) if (!blocks.has(block)) blocks.set(block, block.getBoundingClientRect());
@@ -1479,12 +1708,12 @@
     rail.tabIndex = completion ? -1 : 0; rail.dataset.focusKey = 'pane:scrollbar';
     rail.setAttribute('role', 'scrollbar'); rail.setAttribute('aria-orientation', 'vertical');
     rail.setAttribute('aria-controls', scroll.id); rail.setAttribute('aria-valuemin', '0');
-    rail.setAttribute('aria-label', 'Scroll comparison; red and green markers locate pending changes');
-    rail.title = 'Scroll comparison. Click a red or green marker to jump to that change.';
+    rail.setAttribute('aria-label', 'Scroll comparison; red and green markers locate changes and review decisions');
+    rail.title = 'Click a marker to jump to its change. Accepted changes are green and ignored changes are red.';
     const thumb = element('div', 'change-scrollbar-thumb');
     rail.append(thumb);
     const markers = [];
-    for (const block of scroll.querySelectorAll('.hunk-pending')) {
+    for (const block of scroll.querySelectorAll('[data-overview-hunk]')) {
       for (const kind of ['removed', 'added']) {
         if (block.dataset[kind] !== 'true') continue;
         const node = element('div', 'change-scrollbar-marker ' + kind);
@@ -1500,7 +1729,7 @@
         markers.push({node, block}); rail.append(node);
       }
     }
-    overview = {app, scroll, rail, thumb, markers, max: 0, travel: 0};
+    overview = {scroll, rail, thumb, markers, max: 0, travel: 0};
     let drag = null;
     rail.addEventListener('pointerdown', event => {
       if (completion || !event.isPrimary || event.button !== 0) return;
@@ -1547,7 +1776,7 @@
       else return;
       event.preventDefault(); scroll.scrollTop = next; onComparisonScroll();
     });
-    app.append(rail);
+    scroll.parentElement.append(rail);
   }
   function splitMetrics() {
     const comparison = root.querySelector('[data-scroll-area]');
@@ -1572,9 +1801,9 @@
     const originalPadding = originalStyle ? (parseFloat(originalStyle.paddingLeft) || 0) + (parseFloat(originalStyle.paddingRight) || 0) : 28;
     const actionGroup = root.querySelector('.file-action-group');
     const actionPadding = actionGroup ? parseFloat(getComputedStyle(actionGroup).paddingLeft) || 0 : 0;
-    const quickWidth = root.querySelector('.quick-review-toggle')?.getBoundingClientRect().width || 0;
+    const modeWidth = actionGroup?.firstElementChild?.getBoundingClientRect().width || 0;
     let minimumLeft = Math.max(160, gutter + actions + 80 + 15, summaryWidth + originalPadding);
-    let minimumRight = Math.max(gutter + actions + 80 + 8, quickWidth + actionPadding + actions + (parseFloat(css.getPropertyValue('--rr-pending-all-width')) || 70));
+    let minimumRight = Math.max(gutter + actions + 80 + 8, modeWidth + actionPadding + actions + (parseFloat(css.getPropertyValue('--rr-pending-all-width')) || 70));
     // Tiny windows cannot satisfy both ideals. Retain both panes proportionally.
     if (minimumLeft + minimumRight > available) {
       const scale = available / (minimumLeft + minimumRight);
@@ -1583,13 +1812,13 @@
     return { app, available, min: minimumLeft / available, max: 1 - minimumRight / available };
   }
   function applySplit() {
+    if (state?.files?.[0]?.notebook) {
+      // Notebook cards own their column layout; text gutter measurements do not apply.
+      root.style.setProperty('--rr-left-width', '50%');
+      window.rrNotebook?.layout?.(root.querySelector('.rr-notebook'));
+      return;
+    }
     if (layout === 'unified') {
-      const comparison = root.querySelector('[data-scroll-area]'), app = root.querySelector('.review-app');
-      if (!comparison || !app) return;
-      const css = getComputedStyle(app);
-      const gutter = parseFloat(css.getPropertyValue('--rr-gutter')) || 66;
-      const actions = parseFloat(css.getPropertyValue('--rr-action-gutter')) || 152;
-      root.style.setProperty('--rr-code-width', Math.max(0, comparison.clientWidth - 15 - gutter - actions) + 'px');
       sizeEditor(); positionExplanation(); positionActionMenu(); refreshOverview();
       return;
     }
@@ -1685,6 +1914,11 @@
     app.append(separator);
   }
   function updateLayout() {
+    const scroll = root.querySelector('[data-scroll-area]');
+    if (!canMeasure(scroll)) {
+      layoutDeferred = true;
+      return;
+    }
     const documentView = root.querySelector('.paired-document');
     if (documentView) {
       const style = getComputedStyle(documentView);
@@ -1699,6 +1933,17 @@
       }
     }
     applySplit();
+    if (layoutDeferred) {
+      layoutDeferred = false;
+      restoreViewport();
+      revealFirstChange();
+    }
+  }
+  function observeComparison(scroll) {
+    if (scroll === observedScroll) return;
+    layoutObserver?.disconnect();
+    observedScroll = scroll;
+    if (scroll) layoutObserver?.observe(scroll);
   }
   function reconcileChildren(parent, nodes) {
     const keep = new Set(nodes);
@@ -1730,8 +1975,16 @@
     const text = active ? pdfGeneration.message : pdfGenerationResult?.outcome === 'created' ? 'PDF created.'
       : pdfGenerationResult?.outcome === 'cancelled' ? 'PDF generation cancelled.'
       : pdfGenerationResult?.outcome === 'failed' ? 'PDF generation failed.' : '';
+    const warnings = !active && pdfGenerationResult?.warnings;
     const message = status.querySelector('[role="status"]');
-    if (message.textContent !== text) message.textContent = text;
+    const summary = warnings?.length ? text + ' ' + warnings[0] : text;
+    if (message.textContent !== summary) message.textContent = summary;
+    const details = bar.querySelector('.pdf-generation-warnings');
+    details.hidden = !(warnings?.length > 1);
+    if (!details.hidden) {
+      const list = details.querySelector('ul');
+      list.replaceChildren(...warnings.slice(1).map(warning => element('li', '', warning)));
+    }
     updatePdfGenerationElapsed(bar);
     // The progress row changes the viewport height without rebuilding review rows.
     if (bar.isConnected) refreshOverview();
@@ -1753,9 +2006,9 @@
       file.hunks.some(hunk => decisionOf(hunk) === 'pending') &&
       !file.hunks.some(hunk => decisionOf(hunk) === 'pending' && hunk.conflict);
     const generate = button('', 'button button-secondary pdf-review-generate',
-      () => decide({type: pdf.available ? 'regenerateReviewPdf' : 'generateReviewPdf'}),
+      () => decide({type: 'generateReviewPdf'}),
       {key: 'pdf:generate', disabled: busy || !canGenerate,
-        title: pdf.available ? 'Create a PDF from the current RR; asks before replacing the existing PDF and its saved decisions' : 'Create a separate PDF from the current LaTeX request'});
+        title: pdf.available ? 'Rebuild from the current RR and replace the existing review PDF and its saved choices after a successful build' : 'Create a separate PDF from the current LaTeX request'});
     generate.dataset.idleTitle = generate.title;
     const spinner = element('span', 'pdf-generation-spinner');
     spinner.setAttribute('aria-hidden', 'true');
@@ -1786,6 +2039,9 @@
       bar.append(summary);
     }
     bar.append(progress);
+    const warningDetails = element('details', 'pdf-generation-warnings');
+    warningDetails.append(element('summary', '', 'Additional compiler warnings'), element('ul'));
+    bar.append(warningDetails);
     if (pdf.error) {
       const message = element('p', 'pdf-review-message pdf-review-error', pdf.error);
       message.setAttribute('role', 'alert'); bar.append(message);
@@ -1793,28 +2049,80 @@
     updatePdfGenerationPresentation(bar);
     return bar;
   }
-  function render() {
+  function renderNotebook(file, busy, closed) {
+    const notebook = file.notebook;
+    if (typeof window.rrNotebook?.render === 'function' && !notebookRenderFailures.has(notebook)) {
+      try {
+        const revision = state.revision;
+        const content = window.rrNotebook.render(notebook, layout, (groupId, decision, actionId) => {
+          // A detached card must not authorize a decision against a newer request.
+          if (state.revision !== revision || state.files.find(item => item.path === file.path)?.notebook !== notebook) return;
+          decide({type: actionId === undefined ? 'decideNotebookCell' : 'decideNotebookLine',
+            filePath: file.path, groupId, ...(actionId === undefined ? {} : {actionId}), decision});
+        }, {busy, trusted: state.trusted, blocked: Boolean(file.issue), closed, filePath: file.path});
+        if (!(content instanceof Element)) throw new Error('Notebook renderer did not return a view');
+        const occurrences = new Map();
+        for (const card of content.querySelectorAll('[data-notebook-group],[data-notebook-linked-group]')) {
+          const id = card.dataset.notebookGroup || card.dataset.notebookLinkedGroup;
+          const occurrence = occurrences.get(id) || 0;
+          occurrences.set(id, occurrence + 1);
+          card.dataset.rowKey = 'notebook:' + id + ':' + occurrence;
+        }
+        return content;
+      } catch {
+        notebookRenderFailures.add(notebook);
+      }
+    }
+    const fallback = element('section', 'empty-state notebook-render-error');
+    fallback.setAttribute('role', 'alert');
+    fallback.append(element('h2', '', 'This notebook preview could not be opened'),
+      element('p', '', 'Open the .rr source to inspect this request.'),
+      button('Open RR as JSON', 'button button-secondary', () => post({type: 'openSource'}), {key: 'notebook:source'}));
+    return fallback;
+  }
+  function render(restoreFocus = true) {
     if (!state) return;
-    quickRendering=true;
+    // A failed save can leave the user's later typing parked. Make that draft
+    // editable again as soon as the failed one is dismissed or saved, even
+    // when an external change removed its row (the recovery editor handles it).
+    if (!state.files?.[0]?.notebook && !editing && parkedDrafts.length) {
+      editing = parkedDrafts.shift(); editing.saving = false; editing.editId = null;
+      editHistory = {undo:[],redo:[]}; focusAfterEdit = null;
+    }
     endSplitDrag(false, false);
     captureEditor();
     captureViewport();
     overview = null;
-    const active = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset : {};
+    const active = restoreFocus && document.activeElement?.dataset || {};
     const activeKey = active.focusKey || decisionFocus?.key;
     const activeHunk = active.hunk || active.hunkId || decisionFocus?.hunk;
+    const notebookCard = restoreFocus ? document.activeElement?.closest('[data-notebook-group],[data-notebook-linked-group]') : null;
+    const activeNotebookGroup = notebookCard?.dataset.notebookGroup || notebookCard?.dataset.notebookLinkedGroup || decisionFocus?.notebookGroup;
+    const activeNotebookCell = notebookCard?.dataset.notebookCell || decisionFocus?.notebookCell;
+    const activeNotebookAction = (restoreFocus && document.activeElement?.closest('[data-notebook-source-action]')?.dataset.notebookSourceAction) || decisionFocus?.notebookAction;
     const files = Array.isArray(state.files) ? state.files : [];
     const file = files[0];
+    const notebook = file?.notebook;
+    if (notebook) {
+      openMenu = null; openWhy = null;
+      // A source-mode draft restored from an older view remains recoverable,
+      // but must never become a notebook source editor or block cell decisions.
+      if (editing) { parkedDrafts.push(editing); editing = null; editHistory = {undo: [], redo: []}; }
+    }
+    const items = reviewItems(file);
+    const pendingItems = notebook && file.hunks?.length ? file.hunks : items;
+    const hasPending = (notebook ? items : pendingItems).some(hasPendingReview);
     const closed = state.closed === true;
-    const totals = counts(file ? file.hunks : []);
+    const totals = counts(items);
     const hadQuickPending = Boolean(quickPending);
     reconcileQuickReview();
-    const busy = Boolean(state.busy || awaitingDecision || quickPending || editing || completion || pdfGeneration);
+    const busy = Boolean(state.busy || awaitingDecision || quickPending || editing || draftQueue.length || completion || pdfGeneration);
     const rawOpacity = typeof state.unchangedOpacity === 'number' && Number.isFinite(state.unchangedOpacity) ? state.unchangedOpacity : 20;
     root.style.setProperty('--rr-context-opacity', String(Math.min(100, Math.max(0, rawOpacity)) / 100));
     const app = root.querySelector('.review-app') || element('div', 'review-app');
     const appChildren = [];
     app.classList.toggle('is-closed', closed);
+    app.classList.toggle('notebook-review', Boolean(notebook));
     app.classList.toggle('layout-unified', layout === 'unified');
     app.classList.toggle('highlight-changed-lines', state.highlightChangedLines !== false);
     app.classList.toggle('show-only-changed-text', state.showOnlyChangedText === true);
@@ -1834,9 +2142,10 @@
       summary.setAttribute('role', 'status');
       summary.setAttribute('aria-live', 'polite');
       summary.append(badge(totals.pending + ' pending', 'pending'), badge(totals.accepted + ' accepted', 'accepted'), badge(totals.ignored + ' ignored', 'ignored'));
+      if (totals.mixed) summary.append(badge(totals.mixed + ' mixed', 'mixed'));
       if (layout === 'unified') summaryRow.append(summary);
       else original.append(summary);
-      if (file.hunks.length) {
+      if (items.length) {
         const actions = element('div', 'file-actions');
         actions.append(
           button('Pending all', 'button button-secondary button-inline',
@@ -1845,19 +2154,20 @@
               title: undoFileProblem(file) || 'Undo all accepted changes and return every reviewed change to pending' }),
           button('Accept all', 'button button-accept button-inline',
             () => decide({ type: 'decideFile', filePath: file.path, decision: 'accepted' }),
-            { disabled: busy || !state.trusted || Boolean(file.issue) || file.hunks.some(hunk => decisionOf(hunk) === 'pending' && hunk.conflict) || !totals.pending, key: file.path + ':acceptFile', title: file.hunks.some(hunk => decisionOf(hunk) === 'pending' && hunk.conflict) ? 'Resolve or ignore conflicting changes before accepting all' : 'Apply all pending changes to the original' }),
+            { disabled: busy || !state.trusted || Boolean(file.issue || notebookProblem(file)) || (notebook ? items : pendingItems).some(hunk => hasPendingReview(hunk) && hunk.conflict) || !hasPending, key: file.path + ':acceptFile', title: (notebook ? items : pendingItems).some(hunk => hasPendingReview(hunk) && hunk.conflict) ? 'Resolve or ignore conflicting changes before accepting all' : 'Apply all pending changes to the original' }),
           button('Ignore all', 'button button-secondary button-inline',
             () => decide({ type: 'decideFile', filePath: file.path, decision: 'ignored' }),
-            { disabled: busy || !state.trusted || !totals.pending, key: file.path + ':ignoreFile' })
+            { disabled: busy || !state.trusted || Boolean(notebookProblem(file)) || !hasPending, key: file.path + ':ignoreFile' })
         );
         const group=element('div','file-action-group');
-        group.append(quickReviewButton(busy || !quickAllowed()),actions);
+        if (!notebook) group.append(editing ? finishEditingButton() : quickReviewButton(busy || !quickAllowed()));
+        group.append(actions);
         summaryRow.append(group);
       }
       proposed.append(summaryRow);
       header.append(original, proposed);
       appChildren.push(header);
-      const pdfReview = renderPdfReview(file, busy);
+      const pdfReview = notebook ? null : renderPdfReview(file, busy);
       if (pdfReview) appChildren.push(pdfReview);
     }
     if (!state.trusted) appChildren.push(banner('Trust this workspace to accept or ignore changes. You can still inspect this request.', 'info'));
@@ -1865,15 +2175,23 @@
     if (state.error && !dismissedErrors.has(state.error)) appChildren.push(banner(state.error));
     if (file) {
       if (!closed && file.issue && file.issue !== state.error && !dismissedErrors.has(file.issue)) appChildren.push(banner(file.issue));
+      if (notebook?.issue && notebook.issue !== file.issue && notebook.issue !== state.error && !dismissedErrors.has(notebook.issue)) appChildren.push(banner(notebook.issue));
       let content = app.querySelector('[data-scroll-area]');
       if (!content) {
         content = element('main', 'comparison-scroll'); content.dataset.scrollArea = 'true';
         content.addEventListener('scroll', onComparisonScroll, {passive: true});
       }
+      content.classList.toggle('notebook-scroll', Boolean(notebook));
       content.setAttribute('aria-label', 'Original and proposed content of ' + file.path);
-      const documentView = renderDocument(file, busy);
-      reconcileChildren(content, file.hunks.length ? [documentView] : [element('p', 'unchanged-note', 'No changes proposed.'), documentView]);
-      appChildren.push(content);
+      const documentView = notebook ? renderNotebook(file, busy, closed) : renderDocument(file, busy);
+      reconcileChildren(content, items.length ? [documentView] : [element('p', 'unchanged-note', 'No changes proposed.'), documentView]);
+      if (notebookRenderFailures.has(notebook)) {
+        for (const control of appChildren[0]?.querySelectorAll('.file-actions button') || []) control.disabled = true;
+      }
+      const body = content.parentElement?.classList.contains('comparison-body')
+        ? content.parentElement : element('div', 'comparison-body');
+      reconcileChildren(body, [content]);
+      appChildren.push(body);
     } else {
       const empty = element('main', 'empty-state');
       empty.append(element('span', 'empty-symbol', closed ? '✓' : state.error ? '!' : '≋'),
@@ -1888,7 +2206,7 @@
       appChildren.push(empty);
     }
     reconcileChildren(app, appChildren);
-    if (editing && !app.querySelector('.pending-editor')) {
+    if (!notebook && editing && !app.querySelector('.pending-editor')) {
       // An external edit can remove the active hunk or even the request. Keep
       // its unsaved draft visible in flow instead of silently discarding it.
       let content = app.querySelector('[data-scroll-area]');
@@ -1902,13 +2220,15 @@
       fallback.append(renderEditorRow(file ? '' : editing.original || '', editing.oldStart || 1, editing.oldStart || 1));
       content.prepend(fallback);
     }
-    if (file) {
+    if (file && !notebook) {
       if (layout === 'sideBySide') renderSplitter(app);
       renderOverview(app);
     }
     if (root.firstElementChild !== app) root.replaceChildren(app);
+    observeComparison(app.querySelector('[data-scroll-area]'));
     viewRows = Array.from(root.querySelectorAll('[data-row-key]'));
-    renderExplanation(app, file); renderActionMenu(app, file); renderCompletion(app);
+    if (!notebook) { renderExplanation(app, file); renderActionMenu(app, file); }
+    renderCompletion(app);
     updateLayout(); restoreViewport();
     let replacement = activeKey
       ? Array.from(root.querySelectorAll('[data-focus-key]')).find(node => node.dataset.focusKey === activeKey && !node.disabled)
@@ -1916,6 +2236,14 @@
     if (!replacement && activeHunk) {
       replacement = Array.from(root.querySelectorAll('button[data-hunk]')).find(node => node.dataset.hunk === activeHunk && !node.disabled)
         || Array.from(root.querySelectorAll('[data-hunk-id]')).find(node => node.dataset.hunkId === activeHunk);
+    }
+    if (!replacement && notebook && activeNotebookGroup) {
+      const group = Array.from(root.querySelectorAll('[data-notebook-group],[data-notebook-linked-group]'))
+        .find(node => (node.dataset.notebookGroup || node.dataset.notebookLinkedGroup) === activeNotebookGroup &&
+          (!activeNotebookCell || node.dataset.notebookCell === activeNotebookCell));
+      replacement = activeNotebookAction && Array.from(group?.querySelectorAll('[data-notebook-source-action]') || [])
+        .find(node => node.dataset.notebookSourceAction === activeNotebookAction)?.querySelector('button:not(:disabled)');
+      replacement ||= group?.querySelector('button:not(:disabled)');
     }
     if (hadQuickPending && !quickReview) decisionFocus = null;
     if (replacement && !hadQuickPending && !quickPending && !(quickReview && quickFocusRequested)) { replacement.focus({ preventScroll: true }); decisionFocus = null; }
@@ -1925,17 +2253,13 @@
     }
     if (focusAfterEdit && (!focusAfterEdit.revision || state.revision === focusAfterEdit.revision)) {
       const focusFile = files.find(item => item.path === focusAfterEdit.filePath);
-      const pending = focusFile?.hunks.filter(hunk => decisionOf(hunk) === 'pending') || [];
+      const pending = focusFile?.hunks?.filter(hunk => decisionOf(hunk) === 'pending') || [];
       const hunk = pending.find(item => item.oldStart === focusAfterEdit.oldStart) || pending.find(item => item.index === focusAfterEdit.index) || pending[0];
       const source = hunk ? editorAnchor({hunkId: hunk.id, anchorIndex: 0}) : null;
-      if (quickReview && hunk) {
-        quickSelection={filePath:focusFile.path,hunkId:hunk.id,index:hunk.index,oldStart:hunk.oldStart,decision:'accepted'};
-        quickFocusRequested=true;quickScrollRequested=focusAfterEdit.saveOnly ? false : 'center';
-      } else (source || root.querySelector('.filename-link'))?.focus({preventScroll:true});
+      (source || root.querySelector('.filename-link'))?.focus({preventScroll:true});
       focusAfterEdit = null;
     }
     revealFirstChange();
-    quickRendering=false;
     updateQuickPresentation();
     if (quickFocusRequested) { decisionFocus = null; focusQuickSelection(quickScrollRequested); }
     saveViewState();
@@ -1943,6 +2267,10 @@
   window.addEventListener('message', event => {
     const message = event.data;
     if (!message) return;
+    if (message.type === 'previewVisible') {
+      requestAnimationFrame(updateLayout);
+      return;
+    }
     if (message.type === 'revealFirstChange') {
       firstChangeNavigationPending = true;
       if (quickPending && quickPending.success !== true) openingDecision = quickPending;
@@ -1961,14 +2289,15 @@
       }
       if (message.success===true) {
         quickPending.success=true;
-        const hunk=state?.files.flatMap(file=>file.hunks).find(item=>item.id===quickPending.hunkId);
+        const hunk=state?.files.find(file=>file.path===quickPending.filePath)?.hunks.find(item=>item.id===quickPending.hunkId);
         // The acknowledgement often precedes the settled source state. Do not
         // redraw/focus the old item between this result and the actual new state.
-        if (state?.busy || (hunk && decisionOf(hunk)==='pending')) {updateQuickPresentation(); return;}
+        if (state?.busy || (hunk ? decisionOf(hunk)===quickPending.previousDecision : state?.revision===quickPending.revision)) {updateQuickPresentation(); return;}
       } else {quickPending=null;quickFocusRequested=true;quickScrollRequested=false;}
       render();return;
     }
     if (message.type === 'toggleLayout') {
+      if (quickReview) setQuickReview(false);
       if (!layout) { pendingLayoutToggle = !pendingLayoutToggle; return; }
       captureEditor(); captureViewport();
       layout = layout === 'unified' ? 'sideBySide' : 'unified';
@@ -1985,7 +2314,9 @@
     }
     if (message.type === 'pdfGenerationResult') {
       if (!['created', 'cancelled', 'failed'].includes(message.outcome)) return;
-      setPdfGeneration(null); pdfGenerationResult = {outcome: message.outcome};
+      setPdfGeneration(null);
+      pdfGenerationResult = {outcome: message.outcome, warnings: message.outcome === 'created' && Array.isArray(message.warnings)
+        ? message.warnings.filter(warning => typeof warning === 'string' && warning.length) : []};
       updatePdfGenerationPresentation();
       return;
     }
@@ -1995,6 +2326,7 @@
     }
     if (message.type === 'completionPrompt') {
       if (typeof message.completionId !== 'string' || typeof message.revision !== 'string') return;
+      if (state && state.revision !== message.revision) return;
       if (completion?.completionId === message.completionId) return;
       completion = {completionId: message.completionId, revision: message.revision,
         requestName: typeof message.requestName === 'string' ? message.requestName : 'Revision request',
@@ -2043,10 +2375,15 @@
     }
 
     if (message.type === 'editResult') {
+      if (draftWrite && message.editId === draftWrite.editId && message.filePath === draftWrite.edit.filePath &&
+          message.hunkId === draftWrite.edit.hunkId) {
+        draftWrite.result = message; finishDraftWrite();
+        return;
+      }
       if (!editing || !editing.saving || message.editId !== editing.editId || message.filePath !== editing.filePath || message.hunkId !== editing.hunkId) return;
       captureEditor();
       if (message.success === true) {
-        focusAfterEdit = {filePath: editing.filePath, oldStart: editing.oldStart, index: editing.index, revision: message.revision, saveOnly: editing.operation === 'editPending'};
+        focusAfterEdit = {filePath: editing.filePath, oldStart: editing.oldStart, index: editing.index, revision: message.revision};
         editing = null; editHistory = {undo: [], redo: []};
       } else { editing.saving = false; editing.editId = null; editing.error = typeof message.error === 'string' ? message.error : 'The proposal could not be saved. Your draft is kept.'; }
       saveViewState(); render();
@@ -2054,6 +2391,10 @@
       return;
     }
     if (message.type !== 'state') return;
+    if (draftWrite) {draftWrite.state = message; finishDraftWrite(); return;}
+    applyReviewState(message);
+  });
+  function applyReviewState(message) {
     if (!layout) {
       layout = message.defaultLayout === 'sideBySide' ? 'sideBySide' : 'unified';
       if (pendingLayoutToggle) layout = layout === 'unified' ? 'sideBySide' : 'unified';
@@ -2061,33 +2402,66 @@
     }
     if (state && (message.revision !== state.revision || message.requestName !== state.requestName || (message.busy && !state.busy))) dismissedErrors.clear();
     if (state && message.error && message.error !== state.error) dismissedErrors.delete(message.error);
-    const activeErrors = new Set([message.error, ...(Array.isArray(message.files) ? message.files.map(file => file.issue) : [])]);
+    const activeErrors = new Set([message.error, ...(Array.isArray(message.files) ? message.files.flatMap(file => [file.issue, file.notebook?.issue]) : [])]);
     for (const error of dismissedErrors) if (!activeErrors.has(error)) dismissedErrors.delete(error);
     if (editing && !editing.saving && typeof editing.rawRevision === 'string' && editing.rawRevision === message.rawRevision) {
       const file = message.files?.find(item => item.path === editing.filePath);
-      const hunk = file?.hunks.find(item => item.id === editing.hunkId);
+      const hunk = file?.hunks?.find(item => item.id === editing.hunkId);
       // A source-only refresh cannot change this proposal; keep the user's draft and cursor alive.
       if (hunk && decisionOf(hunk) === 'pending' && !file.issue && !hunk.conflict && hunk.before === editing.original) {
         editing.revision = message.revision;
       }
     }
+    if (quickHistory.length) {
+      // Drop decisions already undone elsewhere. A changed proposal can also
+      // reassign identifiers when several identical insertions share an anchor.
+      if (message.requestIdentity !== state?.requestIdentity) quickHistory = [];
+      else {
+        const hunks = new Map(message.files.flatMap(file=>(file.hunks || []).map(hunk=>[hunk.id, hunk])));
+        quickHistory = quickHistory.filter(entry=>{
+          const hunk = hunks.get(entry.hunkId);
+          return hunk && hunk.index === entry.index && decisionOf(hunk) === entry.decision;
+        });
+      }
+    }
     state = message;
-    saveViewState();
     awaitingDecision = false;
     render();
     if (pendingQuickMode!==null) {const enabled=pendingQuickMode;pendingQuickMode=null;setQuickReview(enabled);}
-  });
-  // A background click returns to review without applying the proposal.
-  // Use click (after native focus/IME commits), and capture it before another
-  // row can reopen an editor with the draft's now-outdated request revision.
+  }
+  function exitQuickReviewForManualSelection(event) {
+    const target = event.target;
+    if (quickReview && target instanceof Element && root.contains(target) && !target.closest('.quick-review-toggle')) {
+      setQuickReview(false);
+    }
+  }
+  window.addEventListener('pointerdown', exitQuickReviewForManualSelection, true);
+  window.addEventListener('click', exitQuickReviewForManualSelection, true);
+  window.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Enter' || event.key === ' ') exitQuickReviewForManualSelection(event);
+  }, true);
+  // Capture the destination and caret before replacing the active editor.
+  // A click arrives after native focus and IME composition have settled.
   window.addEventListener('click', event => {
     if (!editing || event.button !== 0 || event.defaultPrevented) return;
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
     if (target.closest('.pending-editor .code-source, button, a, input, select, .review-action-menu, .why-popover, .pane-splitter, .change-scrollbar')) return;
     if (root.querySelector('.pending-editor textarea')?.dataset.composing === 'true') return;
+    const source = target.closest('[data-edit-hunk]');
+    let next;
+    if (source && source.dataset.editHunk !== editing.hunkId) {
+      const file = state.files.find(item=>item.path === editing.filePath);
+      const hunk = file?.hunks.find(item=>item.id === source.dataset.editHunk);
+      if (hunk && !file.issue && !hunk.conflict && decisionOf(hunk) === 'pending') {
+        const input = source.querySelector('.direct-editor-input');
+        const column = input ? editorOffsetAtPoint(input,event.clientX,event.clientY) ?? input.selectionStart : clickedColumn(source,event);
+        next = {hunk,row:Number(source.dataset.editRow)||0,column};
+      }
+    }
     event.preventDefault(); event.stopPropagation();
-    saveEditor();
+    leaveEditor(next);
   }, true);
   window.addEventListener('pointerdown', event => {
     if (openMenu && !event.target?.closest?.('.review-action-menu,.review-menu-toggle')) closeActionMenu();
@@ -2096,7 +2470,27 @@
     if (target && typeof target.closest === 'function' && target.closest('.why-popover, .why-toggle')) return;
     closeExplanation();
   });
+  // Handle the review shortcut before VS Code forwards the webview's key to the workbench.
   window.addEventListener('keydown', event => {
+    if (!quickReview || event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        event.key.toLowerCase() !== 'z' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+    if (editing || draftWrite || openMenu || openWhy || splitDrag ||
+        event.target?.closest?.('textarea, input:not([type="checkbox"]), select, [contenteditable="true"]')) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.repeat || state?.busy || awaitingDecision || quickPending || completion?.resolving || pdfGeneration) return;
+    const last = quickHistory.at(-1);
+    if (!last || !state.trusted || (completion && completion.revision !== state.revision)) return;
+    decide({type:'undo', filePath:last.filePath, hunkId:last.hunkId, decision:'pending'});
+  }, true);
+  window.addEventListener('keydown', event => {
+    if (quickReview && event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+      setQuickReview(false);
+      if (!completion && !openMenu && !openWhy && !splitDrag) {
+        event.preventDefault();
+        return;
+      }
+    }
     if (event.key === 'Escape' && openMenu) { event.preventDefault(); event.stopPropagation(); closeActionMenu(true); return; }
     if (event.key === 'Escape' && splitDrag) { event.preventDefault(); endSplitDrag(true); return; }
     if (event.key === 'Escape' && completion) { event.preventDefault(); resolveCompletion(false, false); return; }
@@ -2107,7 +2501,6 @@
     }
     if (!quickReview || event.defaultPrevented || event.isComposing || event.keyCode===229 || quickPaused()) return;
     if (event.target?.closest?.('textarea,input,select,[contenteditable="true"],.pane-splitter,.change-scrollbar')) return;
-    if (event.key==='Escape') {event.preventDefault();setQuickReview(false);return;}
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !['ArrowLeft','ArrowRight','Tab'].includes(event.key)) return;
     event.preventDefault();
     if (event.repeat || state?.busy || awaitingDecision || quickPending) return;
@@ -2121,7 +2514,8 @@
   });
   window.addEventListener('blur', () => endSplitDrag(true, false));
   window.addEventListener('pagehide', () => { if (pdfGenerationTimer !== null) clearInterval(pdfGenerationTimer); endSplitDrag(false, false); captureEditor(); captureViewport(); saveViewState(); });
-  if (typeof ResizeObserver === 'function') new ResizeObserver(updateLayout).observe(root);
+  document.addEventListener('visibilitychange', updateLayout);
+  window.addEventListener('resize', updateLayout);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { fontMetricKey = null; updateLayout(); });
   post({type:'quickReviewState',enabled:false,initial:true});
   post({ type: 'ready' });

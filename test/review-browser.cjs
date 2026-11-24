@@ -110,21 +110,29 @@ function profileReviewScript(script) {
 }
 
 async function startServer() {
-  const [css,js,createCss,createJs,highlightJs] = await Promise.all([
-    ...['review.css','review.js','create-request.css','create-request.js'].map(name=>fs.readFile(name==='review.js' && process.env.RR_UI_BASELINE_SCRIPT ? process.env.RR_UI_BASELINE_SCRIPT : path.join(root,'media',name))),
-    fs.readFile(path.join(runDir,'review-highlight.js'))
+  const [css,js,createCss,createJs,highlightJs,notebookCss,notebookJs,notebookMarkdownJs] = await Promise.all([
+    fs.readFile(process.env.RR_UI_BASELINE_STYLESHEET || path.join(root,'media','review.css')),
+    fs.readFile(process.env.RR_UI_BASELINE_SCRIPT || path.join(root,'media','review.js')),
+    ...['create-request.css','create-request.js'].map(name=>fs.readFile(path.join(root,'media',name))),
+    fs.readFile(path.join(runDir,'review-highlight.js')),
+    fs.readFile(path.join(root,'media','notebook-review.css')),
+    fs.readFile(path.join(root,'media','notebook-review.js')),
+    fs.readFile(path.join(runDir,'notebook-markdown.js'))
   ]);
   const createTheme = ':root{--vscode-foreground:#d4d4d4;--vscode-editor-background:#1e1e1e;--vscode-descriptionForeground:#aaa;--vscode-input-background:#252526;--vscode-input-foreground:#d4d4d4;--vscode-panel-border:#555;--vscode-button-secondaryForeground:#fff;--vscode-button-secondaryBackground:#3a3d41;--vscode-button-secondaryHoverBackground:#45494e;--vscode-button-foreground:#fff;--vscode-button-background:#0e639c;--vscode-button-hoverBackground:#1177bb;--vscode-focusBorder:#007fd4;--vscode-errorForeground:#f48771;}';
   let createHtml = createRequestViewHtml({cspSource:"'self'",asWebviewUri:uri=>({toString:()=>'/'+path.basename(uri.fsPath)})},{fsPath:root});
   const nonce = createHtml.match(/<script nonce="([^"]+)"/)[1];
   createHtml = createHtml.replace('</head>','<link rel="stylesheet" href="/create-theme.css"></head>').replace('<script nonce=', '<script nonce="'+nonce+'" src="/create-mock.js"></script><script nonce=');
   const createMock = "window.__createMessages=[];window.__xss=0;window.__setCreate=state=>{window.__createState=structuredClone(state);window.dispatchEvent(new MessageEvent('message',{data:state}));};window.acquireVsCodeApi=()=>({postMessage:message=>window.__createMessages.push(structuredClone(message)),getState:()=>({}),setState:()=>{}});";
-  const html = Buffer.from('<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Revision Request layout fixture</title><link rel="stylesheet" href="/review.css"></head><body><div id="app"></div><script src="/mock.js"></script><script src="/review-highlight.js"></script><script src="/review.js"></script></body></html>');
+  const html = Buffer.from('<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Revision Request layout fixture</title><link rel="stylesheet" href="/review.css"><link rel="stylesheet" href="/notebook-review.css"></head><body><div id="app"></div><script src="/mock.js"></script><script src="/review-highlight.js"></script><script src="/notebook-markdown.js"></script><script src="/notebook-review.js"></script><script src="/review.js"></script></body></html>');
   const routes = new Map([
     ['/', ['text/html; charset=utf-8', html]],
     ['/review.css', ['text/css; charset=utf-8', css]],
     ['/review.js', ['text/javascript; charset=utf-8', profileReviewScript(js)]],
     ['/review-highlight.js', ['text/javascript; charset=utf-8', highlightJs]],
+    ['/notebook-review.css', ['text/css; charset=utf-8', notebookCss]],
+    ['/notebook-review.js', ['text/javascript; charset=utf-8', notebookJs]],
+    ['/notebook-markdown.js', ['text/javascript; charset=utf-8', notebookMarkdownJs]],
     ['/mock.js', ['text/javascript; charset=utf-8', Buffer.from(mockScript())]],
     ['/create', ['text/html; charset=utf-8', Buffer.from(createHtml)]],
     ['/create-request.css', ['text/css; charset=utf-8', createCss]],
@@ -135,7 +143,7 @@ async function startServer() {
   server = http.createServer((request, response) => {
     const route = routes.get(request.url);
     response.setHeader('Cache-Control', 'no-store');
-    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'; base-uri 'none'");
+    response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'none'; base-uri 'none'");
     if (!route) { response.writeHead(404); response.end(); return; }
     response.setHeader('Content-Type', route[0]); response.end(route[1]);
   });
@@ -353,7 +361,7 @@ async function inlinePresentation() {
       rowHighlight: document.querySelector('.review-app').classList.contains('highlight-changed-lines'),
       onlyChanged: document.querySelector('.review-app').classList.contains('show-only-changed-text'),
       code: document.querySelector('.paired-document').textContent,
-      injected: Array.from(document.querySelectorAll('#app img,#app svg,#app script')).filter(node=>!node.matches('.quick-review-toggle > svg.quick-review-icon')).length, xss: window.__xss };
+      injected: Array.from(document.querySelectorAll('#app img,#app svg,#app script')).filter(node=>!node.matches('.quick-review-toggle > svg.quick-review-icon, .original-refresh-button > svg.original-refresh-icon')).length, xss: window.__xss };
   })()`);
 }
 function inlineRects(snapshot) {
@@ -619,7 +627,7 @@ async function liveHighlightSnapshot(remember = false) {
     }
     return {sides,draft:area?.value,rawMirror:area?.parentElement.querySelector('.code-text').textContent,selection:area?[area.selectionStart,area.selectionEnd]:null,
       sameInput:area===window.__liveHighlightArea,focused:document.activeElement===area,
-      injected:hunk.querySelectorAll('img,svg,script').length,xss:window.__xss};
+      injected:hunk.querySelectorAll('img,svg:not(.original-refresh-button > svg.original-refresh-icon),script').length,xss:window.__xss};
   }.toString()+')('+remember+')');
 }
 function assertLiveHighlights(snapshot, before, draft, oldChanged, newChanged, onlyChanged = false) {
@@ -1034,6 +1042,57 @@ async function clickReviewSurface(selector) {
   await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
   await settle();
 }
+async function clickProposalColumn(id,row,column) {
+  const point=await cdp.evaluate('('+function(id,row,column) {
+    const source=document.querySelector('[data-edit-hunk="'+id+'"][data-edit-row="'+row+'"]');
+    source.scrollIntoView({block:'nearest'});
+    const walk=document.createTreeWalker(source.querySelector('.code-text'),NodeFilter.SHOW_TEXT);
+    let offset=column;
+    for(let node=walk.nextNode();node;node=walk.nextNode()){
+      if(offset>=node.length){offset-=node.length;continue;}
+      const range=document.createRange();range.setStart(node,offset);range.setEnd(node,offset+1);
+      const box=range.getBoundingClientRect();
+      const pt={x:box.left+box.width*.18,y:box.top+box.height/2};
+      if (!source.contains(document.elementFromPoint(pt.x,pt.y))) throw Error('Requested column is not visible');
+      return pt;
+    }
+    throw Error('Requested column is outside the proposal');
+  }.toString()+')('+JSON.stringify(id)+','+row+','+column+')');
+  await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+  await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+}
+async function runFindTests(width) {
+  const findTwice = text => cdp.evaluate('(' + function(query) {
+    // Start at the top of the preview even when the draft has keyboard focus.
+    const heading = document.querySelector('.pane-filename');
+    heading.tabIndex = -1;
+    heading.focus();
+    const selection = window.getSelection();
+    selection.collapse(document.body, 0);
+    return [window.find(query, false, false, false), window.find(query, false, false, false)];
+  }.toString() + ')(' + JSON.stringify(text) + ')');
+  for (const mode of ['sideBySide', 'unified']) {
+    await runTest(width + 'px ' + mode + ': find matches each proposal and live draft only once', async () => {
+      await resetFixture(width);
+      if ((await unifiedSnapshot()).unified !== (mode === 'unified')) await toggleLayout();
+      const single = singleLineFixture('Old sentence.\n', 'One searchneedle.\n');
+      await cdp.evaluate('window.__setReview(' + JSON.stringify(single) + ')');
+      await settle();
+      assert.deepEqual(await findTwice('searchneedle'), [true, false], 'One hit on an editable single-line proposal');
+
+      await resetFixture(width);
+      if ((await unifiedSnapshot()).unified !== (mode === 'unified')) await toggleLayout();
+      await openEdit('grow');
+      await writeDraft('Line one.\nDraft searchneedle.');
+      assert.deepEqual(await findTwice('searchneedle'), [true, false], 'One hit on the current multiline draft');
+      assert.equal((await editSnapshot()).draft, 'Line one.\nDraft searchneedle.');
+      assert.equal(await cdp.evaluate('window.__messages.some(message => message.type === "editPending")'), false);
+      await cdp.evaluate('document.querySelector(".pending-editor textarea").focus()');
+      await editorKey('Escape');
+    });
+  }
+}
+
 async function runEditorExitTests(width) {
   const saves = () => cdp.evaluate('window.__messages.filter(message=>message.type==="editPending")');
   const begin = async (mode, direct = false) => {
@@ -1062,7 +1121,6 @@ async function runEditorExitTests(width) {
     for (const [name,selector] of [
       ['line-number gutter','.pending-editor .line-number'],
       ['original code','.editing-original .code-text'],
-      ['another pending row','.hunk:not(.hunk-editing) [data-edit-hunk]'],
       ['unchanged context','.code-side.left.context .code-text'],
       ['header text','.pane-banner.left .eyebrow']
     ]) await runTest(width+'px '+mode+': clicking '+name+' saves only the proposal and leaves it pending',async()=>{
@@ -1074,7 +1132,8 @@ async function runEditorExitTests(width) {
       await clickReviewSurface('.pane-banner.left .eyebrow');assert.equal((await saves()).length,1,'Pending save cannot be submitted twice');
       assert.equal(await cdp.evaluate('window.__messages.some(m=>["editAndAccept","ignoreEdited","decide","decideFile","undo"].includes(m.type))'),false);
       await editAck(message,{success:true,changed:true,revision:'saved-'+mode+'-'+name});
-      assert.equal(await editSnapshot(),null,'Matching successful acknowledgement exits editing');
+      assert.equal(await cdp.evaluate('document.body.innerText.includes("Replacement third.")'),false,
+        'Awaiting the refreshed state must never flash the old proposal after acknowledgement');
       await applySavedState(message,'saved-'+mode+'-'+name);
       assert.equal(await editSnapshot(),null,'The saved state must not reopen its native input');
       assert.equal(await originalProjection(),original,'Saving a proposal cannot change the original projection');
@@ -1082,14 +1141,204 @@ async function runEditorExitTests(width) {
       assert.equal(current.after,draft+'\n');assert.equal(current.decision,'pending');
       assert.equal(await cdp.evaluate('window.__savedState.editing'),null);
     });
-    await runTest(width+'px '+mode+': unchanged single-line draft exits after its no-op save acknowledgement',async()=>{
-      await begin(mode,true);const initial=await editSnapshot();
+    await runTest(width+'px '+mode+': Finish editing releases an offscreen editor without moving the viewport',async()=>{
+      const toolbarUnlocked = () => cdp.evaluate(`(() => {
+        const quick = document.querySelector('.quick-review-toggle');
+        const accept = document.querySelector('button[data-focus-key$=":acceptFile"]');
+        const ignore = document.querySelector('button[data-focus-key$=":ignoreFile"]');
+        return Boolean(quick && !quick.disabled && accept && !accept.disabled && ignore && !ignore.disabled);
+      })()`);
+      for (const kind of ['unchanged', 'stale unchanged', 'changed']) {
+        const changed = kind === 'changed';
+        await begin(mode, !changed);
+        const original = await originalProjection();
+        const draft = 'Finish this draft.\nKeep the proposed second line.';
+        if (changed) await writeDraft(draft);
+        if (kind === 'stale unchanged') {
+          await cdp.evaluate('window.__setReview({...window.__review, revision: "stale", rawRevision: "new raw revision"})');
+          await settle();
+          assert.ok(await editSnapshot(),'The refreshed request retains its editor');
+        }
+        const offscreen = await cdp.evaluate(`(() => {
+          const scroll = document.querySelector('[data-scroll-area]');
+          scroll.scrollTop = 1400;
+          return document.querySelector('.pending-editor').getBoundingClientRect().bottom < scroll.getBoundingClientRect().top;
+        })()`);
+        await settle();
+        assert.equal(offscreen,true,'The edit is above the visible lines');
+        assert.equal(await toolbarUnlocked(),false);
+        const anchor = await viewportSnapshot();
+        assert.equal(await cdp.evaluate('document.querySelector(".finish-editing").textContent'),'Finish editing',kind);
+        await clickReviewSurface('.finish-editing');
+        const sent = await saves();
+        assert.equal(sent.length,changed?1:0);
+        if (changed) {
+          assert.equal(sent[0].draft,draft);
+          assert.equal(await toolbarUnlocked(),false,'Wait for the proposal save to settle');
+          await editAck(sent[0],{success:true,changed:true,revision:'finish-'+mode});
+          await applySavedState(sent[0],'finish-'+mode);
+        }
+        assert.equal(await editSnapshot(),null);
+        assert.equal(await toolbarUnlocked(),true);
+        await assertViewportPreserved(anchor);
+        assert.equal(await originalProjection(),original);
+        assert.equal(await cdp.evaluate('window.__messages.some(m=>["editAndAccept","ignoreEdited","decide","decideFile","undo"].includes(m.type))'),false);
+      }
+    });
+    await runTest(width+'px '+mode+': unchanged single-line draft exits locally without a save',async()=>{
+      await begin(mode,true);
       await clickReviewSurface('.pending-editor .line-number');
-      const message=(await saves()).at(-1);assert.ok(message);assert.equal(message.draft,initial.draft);
-      await editAck(message,{success:true,changed:false,revision:fixture.revision});
+      assert.equal((await saves()).length,0);
+      assert.equal(await editSnapshot(),null,'An unchanged draft closes immediately');
       await cdp.evaluate('window.__setReview(structuredClone(window.__review))');await settle();
       assert.equal(await editSnapshot(),null,'An unchanged save still exits the direct input');
       assert.equal(await cdp.evaluate('window.__review.files[0].hunks[0].decision'),'pending');
+    });
+    await runTest(width+'px '+mode+': a single click transfers an unchanged editor at the clicked column',async()=>{
+      await begin(mode);await clickProposalColumn('insert',1,4);
+      const editor=await editSnapshot(), first=fixture.files[0].hunks.find(h=>h.id==='insert').after.split('\n')[0];
+      assert.equal(editor?.persisted.hunkId,'insert');assert.equal(editor.focused,'edit:draft');
+      assert.deepEqual(editor.selection,[first.length+5,first.length+5]);assert.equal((await saves()).length,0);
+      await editorKey('Escape');
+    });
+    await runTest(width+'px '+mode+': one click into a native single-line input preserves its caret',async()=>{
+      await begin(mode);await editorKey('Escape');
+      await cdp.evaluate(`(()=>{const next=structuredClone(window.__review),h=next.files[0].hunks.find(h=>h.id==='shrink');
+        h.before='Old long first.\\n';h.end=h.start+h.before.length;h.oldLines=1;delete h.inlineChanges;
+        window.__setReview(next);})()`);await settle();
+      await openEdit('grow');
+      assert.equal(await cdp.evaluate('Boolean(document.querySelector(\'[data-edit-hunk="shrink"] .direct-editor-input\'))'),true);
+      await clickProposalColumn('shrink',0,3);await cdp.send('Input.insertText',{text:'Q'});await settle();
+      const active=await editSnapshot();assert.equal(active?.draft,'ShoQrt replacement.');assert.equal(active.focused,'edit:draft');
+      assert.equal((await saves()).length,0);await editorKey('Escape');
+    });
+    await runTest(width+'px '+mode+': common words stay transparent in the previous row throughout a handoff',async()=>{
+      await begin(mode);await editorKey('Escape');
+      const source='alpha = 1\nbeta = 2\n',request={path:'snippet.py',request:[
+        {line:1,before:'alpha = 1',after:'alpha = 3',status:'pending'},
+        {line:2,before:'beta = 2',after:'beta = 4',status:'pending'}]};
+      const stateFor=revision=>{
+        const {file,hunks}=resolveRequest(request,source), highlights=computeFileInlineChanges(file,hunks,{},1000);
+        return {...structuredClone(fixture),revision,showOnlyChangedText:true,files:[{...file,before:source,
+          hunks:hunks.map(h=>({...h,decision:'pending',inlineChanges:highlights.get(h.id)}))}]};
+      };
+      const initial=stateFor('paint-1'),[a,b]=initial.files[0].hunks;
+      await cdp.evaluate('window.__setReview('+JSON.stringify(initial)+')');await settle();await openEdit(a.id);
+      await writeDraft('alpha = 5');
+      const expected=await liveHighlightSnapshot();
+      assertLiveHighlights(expected,'alpha = 1','alpha = 5',['1'],['5'],true);
+      for(const side of ['left','right'])assert.ok(expected.sides[side].spans.some(span=>!span.changed && span.text.includes('alpha') && span.colorAlpha===0));
+      await clickProposalColumn(b.id,0,2);await settle();
+      assert.equal((await editSnapshot())?.persisted.hunkId,b.id);
+      const samePaint=async()=>assert.deepEqual((await liveHighlightSnapshot()).sides,expected.sides,
+        'Common text stays transparent and the changed token retains its highlight');
+      await samePaint();
+      const save=(await saves())[0];await editAck(save,{success:true,changed:true,revision:'paint-2'});await samePaint();
+      request.request[0].after=save.draft;
+      await cdp.evaluate('window.__setReview('+JSON.stringify(stateFor('paint-2'))+')');await settle();
+      await samePaint();await editorKey('Escape');
+    });
+    await runTest(width+'px '+mode+': a queued multiline draft paints its new physical end of file',async()=>{
+      await begin(mode);await editorKey('Escape');
+      const source='one\nlast',request={path:'sample.txt',request:[
+        {line:1,before:'one',after:'first',status:'pending'},{line:2,before:'last',after:'tail',status:'pending'}]};
+      const stateFor=revision=>{
+        const {file,hunks}=resolveRequest(request,source);
+        return {...structuredClone(fixture),revision,files:[{...file,before:source,hunks:hunks.map(h=>({...h,decision:'pending'}))}]};
+      };
+      const initial=stateFor('eof-1'),[first,last]=initial.files[0].hunks;
+      await cdp.evaluate('window.__setReview('+JSON.stringify(initial)+')');await settle();
+      const projection=()=>cdp.evaluate(`({warning:document.querySelector('.eof-side.right')?.textContent||'',
+        rows:[...document.querySelectorAll('.hunk:last-of-type .right.added .code-text')].map(n=>n.textContent.replace(/\\u200b/g,''))})`);
+      assert.equal((await projection()).warning,'No newline at end of file');
+      await openEdit(last.id);await writeDraft('first tail\nsecond tail\n');await clickProposalColumn(first.id,0,2);await settle();
+      const save=(await saves())[0],pending=await projection();
+      assert.equal(pending.warning,'');assert.deepEqual(pending.rows,['first tail','second tail','']);
+      request.request[1].after=save.draft;await editAck(save,{success:true,changed:true,revision:'eof-2'});
+      await cdp.evaluate('window.__setReview('+JSON.stringify(stateFor('eof-2'))+')');await settle();
+      assert.deepEqual(await projection(),pending);await editorKey('Escape');
+    });
+    for(const order of ['ack-first','state-first']) await runTest(width+'px '+mode+': immediate typing survives one click from a dirty draft and delayed '+order+' save',async()=>{
+      await begin(mode);
+      const draft='Revised text shown throughout the save.';
+      await writeDraft(draft);await clickProposalColumn('insert',1,4);
+      await cdp.send('Input.insertText',{text:'Q'});await settle();
+      const target=fixture.files[0].hunks.find(h=>h.id==='insert').after.trimEnd().replace('Inserted second.','InseQrted second.');
+      const assertTarget=async()=>{
+        const editor=await editSnapshot();
+        assert.equal(editor?.draft,target,'The first keystroke must be inserted into the clicked proposal at its clicked column');
+        assert.equal(editor.focused,'edit:draft');
+        assert.equal(await cdp.evaluate('document.body.innerText.includes("Replacement third.")'),false,'Saved-away proposal must not revert onscreen between messages');
+      };
+      await assertTarget();
+      const messages=await saves(),save=messages[0],revision='transferred-'+order;
+      assert.equal(messages.length,1);assert.equal(save.hunkId,'grow');assert.equal(save.draft,draft);
+      if(order==='ack-first'){await editAck(save,{success:true,changed:true,revision});await assertTarget();await applySavedState(save,revision);}
+      else {await applySavedState(save,revision);await assertTarget();await editAck(save,{success:true,changed:true,revision});}
+      await assertTarget();
+      await clickReviewSurface('.pane-banner.left .eyebrow');const second=(await saves()).at(-1);
+      assert.equal(second.hunkId,'insert');assert.equal(second.draft,target);assert.equal(second.revision,revision);
+      await applySavedState(second,'both-saved');await editAck(second,{success:true,changed:true,revision:'both-saved'});
+      assert.equal(await editSnapshot(),null);
+    });
+    await runTest(width+'px '+mode+': failed transfer retains both the failed draft and the new keystroke',async()=>{
+      await begin(mode);const draft='Earlier edited proposal.';
+      await writeDraft(draft);await clickProposalColumn('insert',1,4);await cdp.send('Input.insertText',{text:'Q'});await settle();
+      const save=(await saves())[0];await editAck(save,{success:false,error:'The proposal could not be saved.'});
+      const previous=await editSnapshot();assert.equal(previous?.draft,draft);assert.match(previous.error,/could not be saved/);
+      assert.equal(await cdp.evaluate('document.querySelector(\'[data-edit-hunk="insert"][data-edit-row="1"] .code-text\').textContent'),'Inserted second.',
+        'A parked row shows the proposal that ordinary approval would use');
+      await editorKey('Escape');
+      const recovered=await editSnapshot();
+      assert.equal(recovered?.persisted.hunkId,'insert');assert.match(recovered.draft,/InseQrted second\./);
+      assert.equal(recovered.focused,'edit:draft');
+      await cdp.evaluate(`(()=>{for(const button of document.querySelectorAll('.file-actions button,[data-quick-decision="accepted"]'))button.click();
+        window.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true,cancelable:true}));})()`);await settle();
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>["decide","decideFile","acceptThrough"].includes(m.type))'),false);
+      await cdp.evaluate('document.querySelector(\'[data-focus-key="edit:accept"]\').click()');await settle();
+      const accepted=await cdp.evaluate('window.__messages.filter(m=>m.type==="editAndAccept").at(-1)');
+      assert.equal(accepted.hunkId,'insert');assert.equal(accepted.draft,recovered.draft);
+      assert.equal((await saves()).length,1);
+      await editAck(accepted,{success:false,error:'End of test.'});await editorKey('Escape');
+    });
+    await runTest(width+'px '+mode+': typing stays with the clicked insertion when duplicate proposal IDs shift',async()=>{
+      await begin(mode);await editorKey('Escape');
+      const source='Opening.\nClosing.\n',request={path:fixture.files[0].path,request:Array.from({length:3},()=>({line:2,before:null,after:'Repeated',status:'pending'}))};
+      const stateFor=revision=>{
+        const review=resolveRequest(request,source);
+        return {...structuredClone(fixture),revision,files:[{...review.file,before:source,hunks:review.hunks.map(h=>({...h,decision:'pending'}))}]};
+      };
+      const initial=stateFor('duplicates-1'),ids=initial.files[0].hunks.map(h=>h.id);
+      await cdp.evaluate('window.__setReview('+JSON.stringify(initial)+')');await settle();
+      await openEdit(ids[0]);await writeDraft('First insertion changed');await clickProposalColumn(ids[1],0,3);
+      await cdp.send('Input.insertText',{text:'Q'});
+      const first=(await saves())[0];assert.equal(first.hunkId,ids[0]);
+      request.request[0].after=first.draft;
+      const updated=stateFor('duplicates-2'),updatedIds=updated.files[0].hunks.map(h=>h.id);
+      assert.equal(updatedIds[2],ids[1],'The clicked ID now belongs to a different entry');
+      await editAck(first,{success:true,changed:true,revision:updated.revision});
+      await cdp.evaluate('window.__setReview('+JSON.stringify(updated)+')');await settle();
+      assert.equal((await editSnapshot())?.draft,'RepQeated');
+      await clickReviewSurface('.pane-banner.left .eyebrow');const second=(await saves()).at(-1);
+      assert.equal(second.hunkId,updatedIds[1],'Save edits to the clicked entry using its new ID');
+      await editAck(second,{success:false,error:'End of test.'});await editorKey('Escape');
+    });
+    for(const success of [true,false]) await runTest(width+'px '+mode+': a '+(success?'successful':'failed')+' background save preserves a Korean composition in the new editor',async()=>{
+      await begin(mode);await writeDraft('Saved earlier proposal');await clickProposalColumn('insert',1,4);
+      await cdp.send('Input.imeSetComposition',{text:'ㅎ',selectionStart:1,selectionEnd:1});await settle();
+      await cdp.evaluate('window.__composingInput=document.querySelector(".pending-editor textarea")');
+      const save=(await saves())[0];
+      if(success){await editAck(save,{success:true,changed:true,revision:'ime-save'});await applySavedState(save,'ime-save');}
+      else await editAck(save,{success:false,error:'Previous draft save failed.'});
+      assert.equal(await cdp.evaluate('window.__composingInput===document.activeElement && document.activeElement.dataset.composing==="true"'),true,
+        'The native input carrying the live composition must survive the background save');
+      await cdp.send('Input.imeSetComposition',{text:'한',selectionStart:1,selectionEnd:1});await cdp.send('Input.insertText',{text:'한'});await settle();
+      if(!success){
+        const original=await editSnapshot();assert.equal(original.draft,'Saved earlier proposal');assert.match(original.error,/failed/);
+        await editorKey('Escape');
+      }
+      assert.match((await editSnapshot()).draft,/Inse한rted second\./,'A Korean syllable commits exactly once at the clicked column');
+      await editorKey('Escape');
     });
     await runTest(width+'px '+mode+': failed outside save retains the draft and retries with a new correlation ID',async()=>{
       await begin(mode,true);const draft='Keep my unsaved edit.';
@@ -1110,6 +1359,10 @@ async function runEditorExitTests(width) {
       for(const conflict of [false,true]) {
         await begin(mode);await writeDraft('Retain this draft for manual recovery.');
         await cdp.evaluate('(() => {const next=structuredClone(window.__review);'+(conflict?'next.files[0].hunks[0].conflict="Source overlap.";':'next.revision="new-raw-revision";')+'window.__setReview(next);})()');await settle();
+        assert.equal(await cdp.evaluate('document.querySelector(".finish-editing").textContent'),'Go to draft');
+        await clickReviewSurface('.finish-editing');
+        assert.ok(await cdp.evaluate('document.activeElement === document.querySelector(".pending-editor textarea")'));
+        assert.equal((await saves()).length,0,'Revealing a stale draft never saves it');
         await clickReviewSurface('.pane-banner.left .eyebrow');
         assert.equal((await saves()).length,0);assert.equal((await editSnapshot()).draft,'Retain this draft for manual recovery.');
         await cdp.evaluate('document.querySelector(".pending-editor textarea").focus({preventScroll:true})');await editorKey('Escape');
@@ -1377,9 +1630,10 @@ async function quickToggle(enabled) {
   await settle();
 }
 async function quickKey(key,modifiers=0) {
-  const code={ArrowLeft:37,ArrowRight:39,Tab:9,Escape:27,Enter:13}[key];
-  await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key,code:key,windowsVirtualKeyCode:code,nativeVirtualKeyCode:code,modifiers});
-  await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key,code:key,windowsVirtualKeyCode:code,nativeVirtualKeyCode:code,modifiers});await settle();
+  const keyCode={ArrowLeft:37,ArrowRight:39,Tab:9,Escape:27,Enter:13,Space:32,z:90}[key];
+  const event={key:key==='Space'?' ':key,code:key==='z'?'KeyZ':key,windowsVirtualKeyCode:keyCode,nativeVirtualKeyCode:keyCode,modifiers};
+  await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',...event,...(key==='Enter'?{text:'\r'}:key==='Space'?{text:' '}:{} )});
+  await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',...event});await settle();
 }
 async function quickAck(message,success=true,error) {
   const response={type:'quickDecisionResult',quickDecisionId:message.quickDecisionId,filePath:message.filePath,hunkId:message.hunkId,decision:message.decision,success,...(error?{error}:{})};
@@ -1389,8 +1643,7 @@ async function quickResolve(message) {
   await cdp.evaluate('(()=>{const next=structuredClone(window.__review),file=next.files.find(file=>file.path==='+JSON.stringify(message.filePath)+');file.hunks.find(hunk=>hunk.id==='+JSON.stringify(message.hunkId)+').decision='+JSON.stringify(message.decision)+';next.revision+="-decided";next.closed=file.hunks.every(hunk=>hunk.decision!=="pending");window.__setReview(next);})()');await settle();
 }
 
-function openingFixture() {
-  const filePath='examples/open-review.txt';
+function openingFixture(filePath = 'examples/open-review.txt') {
   const lines=Array.from({length:230},(_,index)=>'Original source line '+String(index+1).padStart(3,'0')+'.');
   const baseline=lines.join('\n')+'\n';
   const request=parseRequestDocument(JSON.stringify({path:filePath,request:[
@@ -1399,7 +1652,7 @@ function openingFixture() {
     {line:190,before:'Original',after:'Revised',status:'pending'}
   ]}));
   const review=resolveRequest(request,baseline,baseline);
-  return {...structuredClone(fixture),revision:'opening-fixture',requestName:'open-review.txt.rr',
+  return {...structuredClone(fixture),revision:'opening-fixture',requestName:path.basename(filePath) + '.rr',
     files:[{path:filePath,before:baseline,hunks:review.hunks.map(hunk=>({...hunk,decision:'pending',
       inlineChanges:computeInlineChanges(hunk,40,filePath)}))}]};
 }
@@ -1438,8 +1691,93 @@ async function assertOpeningChange(id,unified) {
   return view;
 }
 async function runOpenNavigationTests(width) {
+  await runTest(width + 'px unified: returning from the PDF button restores text wrapping, the scrollbar and the reading position', async () => {
+    const state = await freshOpeningFixture(width, true, openingFixture('examples/manuscript.tex'));
+    const file = state.files[0];
+    await clickOriginalLine(file.hunks[1].id, true);
+    assert.deepEqual(await cdp.evaluate('window.__messages.filter(message => message.type === "openTargetPdf")'),
+      [{type:'openTargetPdf', filePath:file.path, hunkId:file.hunks[1].id, revision:state.revision}]);
+    const before = await viewportSnapshot();
+    const geometry = () => cdp.evaluate(`(() => {
+      const scroll = document.querySelector('[data-scroll-area]');
+      const code = scroll.querySelector('.context.right .code-source').getBoundingClientRect();
+      const rail = document.querySelector('.change-scrollbar').getBoundingClientRect();
+      const view = scroll.getBoundingClientRect();
+      return {codeWidth: code.width, lineHeight: code.height, railHeight: rail.height,
+        viewportHeight: view.height, railTop: rail.top, viewTop: view.top};
+    })()`);
+    const original = await geometry();
+    await cdp.evaluate(`(() => {
+      const scroll = document.querySelector('[data-scroll-area]');
+      const pane = scroll.closest('.comparison-body') || scroll;
+      pane.style.width = '350px';
+      pane.style.flex = '0 0 32px';
+      window.__setReview(window.__review);
+    })()`);
+    await settle();
+    const small = await geometry();
+    assert.ok(small.codeWidth > 0 && small.codeWidth < original.codeWidth && small.viewportHeight <= 33,
+      'The intermediate pane has a narrow code column and a short but nonzero viewport: ' + JSON.stringify(small));
+    await cdp.evaluate(`(() => {
+      const scroll = document.querySelector('[data-scroll-area]');
+      const pane = scroll.closest('.comparison-body') || scroll;
+      pane.style.removeProperty('width');
+      pane.style.removeProperty('flex');
+      window.dispatchEvent(new MessageEvent('message', {data:{type:'previewVisible'}}));
+    })()`);
+    await settle();
+    const returned = await geometry();
+    assert.ok(Math.abs(returned.codeWidth - original.codeWidth) < 1, 'Returning should restore the available source width: ' + JSON.stringify({original, returned}));
+    assert.ok(Math.abs(returned.lineHeight - original.lineHeight) < 1, 'Text should wrap in the full code column again');
+    assert.ok(Math.abs(returned.railHeight - returned.viewportHeight) < 1 && Math.abs(returned.railTop - returned.viewTop) < 1,
+      'The scrollbar should cover the restored comparison: ' + JSON.stringify(returned));
+    await assertViewportPreserved(before);
+    assert.deepEqual((await openingSnapshot()).decisions, [], 'Returning from the PDF does not decide any changes');
+    assert.equal(await cdp.evaluate('window.__messages.filter(message => message.type === "ready").length'), 1,
+      'The original preview stays open rather than being re-created from the request');
+    return {original, small, returned};
+  });
   for(const unified of [false,true]) {
     const label=width+'px '+(unified?'unified':'side-by-side')+' opening';
+
+    await runTest(label + ': returning from the TeX tab preserves the visible row across a hidden refresh', async () => {
+      const next = openingFixture('examples/manuscript.tex');
+      await freshOpeningFixture(width, unified, next);
+      await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop = 3900');
+      await settle();
+      const before = await viewportSnapshot();
+      assert.ok(before.key && before.top > 3000);
+      next.files[0].hunks[0].decision = 'accepted'; // Shortens the document above the reading position.
+      await cdp.evaluate('document.getElementById("app").style.display = "none"');
+      await settle();
+      await cdp.evaluate('window.__setReview(' + JSON.stringify(next) + ')');
+      await cdp.evaluate('document.getElementById("app").style.display = ""');
+      await settle();
+      await assertViewportPreserved(before);
+      const endpoints = await cdp.evaluate(`(() => {
+        const scroll = document.querySelector('[data-scroll-area]');
+        return ['Original source line 001.', 'Original source line 230.'].map((text, index) => {
+          scroll.scrollTop = index === 0 ? 0 : scroll.scrollHeight;
+          const view = scroll.getBoundingClientRect();
+          return [...scroll.querySelectorAll('.code-text')].some(node => {
+            if (node.textContent !== text) return false;
+            const rect = node.getBoundingClientRect();
+            return rect.width > 24 && rect.bottom > view.top && rect.top < view.bottom;
+          });
+        });
+      })()`);
+      assert.deepEqual(endpoints, [true, true], 'The first and last source lines are readable by scrolling');
+    });
+    await runTest(label + ': a first change that becomes ready while hidden is revealed when the tab returns', async () => {
+      const next = openingFixture('examples/manuscript.tex');
+      await freshOpeningFixture(width, unified, {...next, busy: true});
+      await cdp.evaluate('document.getElementById("app").style.display = "none"');
+      await settle();
+      await cdp.evaluate('window.__setReview(' + JSON.stringify(next) + ')');
+      await cdp.evaluate('document.getElementById("app").style.display = ""');
+      await settle();
+      await assertOpeningChange(next.files[0].hunks[0].id, unified);
+    });
     await runTest(label+': initial and reloaded previews reveal the first changed row instead of saved scroll',async()=>{
       const next=await freshOpeningFixture(width,unified),first=next.files[0].hunks[0].id;
       let view=await assertOpeningChange(first,unified);assert.equal(view.selected.length,0);assert.equal(view.decisions.length,0);
@@ -1566,6 +1904,31 @@ async function runQuickReviewTests(width) {
       assert.equal(prevented,false,'Off mode does not intercept ordinary keys');assert.equal((await quickSnapshot()).decisions.length,0);
       await screenshot('quick-review-'+width+'-'+(unified?'unified':'split')+'-off');
     });
+    await runTest(label+': manual selection exits Quick Review before the normal action',async()=>{
+      for (const action of ['click','Enter','Space']) {
+        const next=await resetQuick(width,unified),id=next.files[0].hunks[0].id;
+        await clickReviewSurface('.quick-review-toggle');
+        assert.equal((await quickSnapshot()).enabled,true);
+        await quickKey('ArrowRight');
+        const before=(await quickSnapshot()).scroll.top;
+        if(action==='click') await clickReviewSurface('[data-quick-decision="ignored"][data-hunk="'+id+'"]');
+        else await quickKey(action);
+        const view=await quickSnapshot();
+        assert.equal(view.enabled,false);
+        assert.equal(view.modeMessages.at(-1).enabled,false);
+        assert.deepEqual(view.selected,[]);
+        assert.equal(view.decisions.length,1,action+" activates one normal decision");
+        assert.equal(view.decisions[0].hunkId,id);
+        assert.equal(view.decisions[0].decision,'ignored');
+        assert.equal(view.decisions[0].quickDecisionId,undefined,'The normal action has no quick advance');
+        assert.equal(view.scroll.top,before);
+      }
+      await resetQuick(width,unified);
+      await clickReviewSurface('.quick-review-toggle');
+      await clickReviewSurface('.quick-review-toggle');
+      assert.equal((await quickSnapshot()).enabled,false,'Clicking the active toggle does not re-enable it');
+      await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x:0,y:0});
+    });
     await runTest(label+': either arrow toggles only Accept and Ignore and Tab waits for acknowledged success',async()=>{
       const next=await resetQuick(width,unified),ids=next.files[0].hunks.map(h=>h.id);
       const offColors=(await quickSnapshot()).colors;await quickToggle();let view=await quickSnapshot();
@@ -1585,8 +1948,6 @@ async function runQuickReviewTests(width) {
       assert.equal((await quickSnapshot()).decisions.length,1,'Waiting and held Tab cannot submit twice');
       await quickResolve(sent);view=await quickSnapshot();assert.deepEqual(view.selected,[],'State before acknowledgement has no intermediate selection box');assert.notEqual(view.focused.id,ids[0],'Resolved Undo is never briefly focused');
       await quickKey('Tab');assert.equal((await quickSnapshot()).decisions.length,1,'State alone cannot authorize advancement');
-      await cdp.evaluate('(()=>{const control=[...document.querySelectorAll("button[data-quick-decision=accepted]")].find(node=>node.dataset.hunk==='+JSON.stringify(ids[1])+');control.click();})()');
-      assert.equal((await quickSnapshot()).decisions.length,1,'A mouse decision also waits for the first acknowledgement');
       await quickAck(sent);view=await quickSnapshot();assert.equal(view.selected[0].id,ids[1]);assert.equal(view.selected[0].decision,'accepted');assert.equal(view.focused.id,ids[1]);
       assert.ok(view.selected[0].rect.y>=view.scroll.rect.y-.7&&view.selected[0].rect.bottom<=view.scroll.rect.bottom+.7,'Next controls are visible');
       assert.ok(view.scroll.top<view.scroll.total-view.scroll.rect.height-50,'Advancement does not jump to the bottom');
@@ -1641,7 +2002,107 @@ async function runQuickReviewTests(width) {
       }
     });
 
-    await runTest(label+': errors preserve the item and selection, and mode exits after all decisions',async()=>{
+
+    await runTest(label+': Ctrl+Z and Cmd+Z restore only successful quick decisions in reverse order',async()=>{
+      const next=await resetQuick(width,unified),ids=next.files[0].hunks.map(h=>h.id);
+      const undoIds=()=>cdp.evaluate('window.__messages.filter(m=>m.type==="undo").map(m=>m.hunkId)');
+      const decisions=()=>cdp.evaluate('window.__review.files[0].hunks.map(h=>h.decision)');
+      await quickToggle(true);
+      await quickKey('Tab');
+      await quickKey('ArrowRight');
+      await quickKey('Tab');
+      assert.deepEqual(await decisions(),['accepted','ignored','pending','pending']);
+
+      await quickKey('z',10); // Ctrl+Shift+Z is redo.
+      await cdp.evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown",{key:"z",ctrlKey:true,repeat:true,bubbles:true,cancelable:true}))');
+      await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:{type:"busy",busy:true}}))');
+      await quickKey('z',2);
+      assert.deepEqual(await undoIds(),[]);
+      await cdp.evaluate('window.__setReview({...structuredClone(window.__review),busy:false})');
+      await settle();
+
+      await cdp.evaluate('window.__deferDecisions=true');
+      await quickKey('z',2);
+      const undo=await cdp.evaluate('window.__messages.filter(m=>m.type==="undo").at(-1)');
+      assert.equal(undo?.hunkId,ids[1]);
+      await quickKey('z',2);
+      assert.deepEqual(await undoIds(),[ids[1]],'Only one undo may be in flight');
+      await quickAck(undo,false,'Temporarily blocked');
+      await cdp.evaluate('window.__setReview(structuredClone(window.__review));window.__deferDecisions=false');
+      await settle();
+      await quickKey('z',2);
+      assert.deepEqual(await undoIds(),[ids[1],ids[1]],'An unsuccessful undo may be retried');
+      assert.deepEqual(await decisions(),['accepted','pending','pending','pending']);
+      assert.equal((await quickSnapshot()).focused.id,ids[1]);
+      await quickKey('z',4);
+      assert.deepEqual(await undoIds(),[ids[1],ids[1],ids[0]]);
+      assert.deepEqual(await decisions(),['pending','pending','pending','pending']);
+      assert.equal((await quickSnapshot()).focused.id,ids[0]);
+      await quickKey('z',2);
+      assert.equal((await undoIds()).length,3,'No further decision remains in the history');
+    });
+    await runTest(label+': draft undo and leaving Quick Review do not undo a review decision',async()=>{
+      const next=await resetQuick(width,unified),ids=next.files[0].hunks.map(h=>h.id);
+      await quickToggle(true);
+      await quickKey('Tab');
+      await openEdit(ids[1]);
+      assert.equal((await quickSnapshot()).enabled,false,'Clicking proposed code exits Quick Review');
+      const before=(await editSnapshot()).draft;
+      await nativeDraftReplace(0,0,'extra ');
+      await quickKey('z',2);
+      assert.equal((await editSnapshot()).draft,before,'The draft receives text undo');
+      await editorKey('Escape');
+      await quickToggle(false);
+      await quickKey('z',2);
+      await quickToggle(true);
+      await quickKey('z',2);
+      assert.equal(await cdp.evaluate('window.__messages.filter(m=>m.type==="undo").length'),0);
+      assert.equal(await cdp.evaluate('window.__review.files[0].hunks[0].decision'),'accepted');
+    });
+    await runTest(label+': decisions made inside a proposal editor stay available through their ordinary Undo buttons',async()=>{
+      await resetQuick(width,unified);
+      const lines=['Alpha.','Bravo.','Charlie.'],source=lines.join('\n')+'\n';
+      const request={path:'edits.txt',request:lines.map((before,i)=>({line:i+1,before,after:'Proposed '+before,status:'pending'}))};
+      const stateFor=revision=>{
+        const target=request.request.map(entry=>entry.status==='accepted'?entry.after:entry.before).join('\n')+'\n';
+        const review=resolveRequest(request,target,source);
+        return {...structuredClone(fixture),revision,requestIdentity:review.identity,
+          files:[{...review.file,before:source,hunks:review.hunks.map(h=>({...h,decision:request.request[h.index].status}))}]};
+      };
+      const show=async state=>{await cdp.evaluate('window.__setReview('+JSON.stringify(state)+')');await settle();};
+      const initial=stateFor('edits-1');
+      await show(initial);await quickToggle(true);await openEdit(initial.files[0].hunks[0].id);
+      const originalDraft=(await editSnapshot()).draft;
+      await nativeDraftReplace(0,0,'Changed ');
+      await quickKey('z',2);
+      assert.equal((await editSnapshot()).draft,originalDraft);
+      await nativeDraftReplace(0,0,'Edited ');
+      await editorKey('Enter',{ctrlKey:true});
+      const accepted=await cdp.evaluate('window.__messages.filter(m=>m.type==="editAndAccept").at(-1)');
+      assert.equal(accepted.draft,'Edited '+originalDraft);
+      Object.assign(request.request[0],{after:accepted.draft,status:'accepted'});
+      const changed=stateFor('edits-2'),[first,second]=changed.files[0].hunks;
+      assert.notEqual(first.id,accepted.hunkId);
+      assert.notEqual(changed.requestIdentity,initial.requestIdentity);
+      await show(changed);await editAck(accepted,{success:true,changed:true,revision:changed.revision});
+      assert.equal(await editSnapshot(),null);
+
+      await openEdit(second.id);
+      await cdp.evaluate("document.querySelector('[data-focus-key=\"edit:ignore\"]').click()");await settle();
+      const ignored=await cdp.evaluate('window.__messages.filter(m=>m.type==="ignoreEdited").at(-1)');
+      assert.equal(ignored.hunkId,second.id);
+      request.request[1].status='ignored';const reviewed=stateFor('edits-3');
+      await editAck(ignored,{success:true,changed:true,revision:reviewed.revision});await show(reviewed);
+      await quickKey('z',2);
+      assert.equal((await quickSnapshot()).enabled,false);
+      assert.deepEqual(await cdp.evaluate('window.__messages.filter(m=>m.type==="undo")'),[]);
+      await clickOpeningAction(second.id,'undo');
+      await clickOpeningAction(first.id,'undo');
+      assert.deepEqual(await cdp.evaluate('window.__messages.filter(m=>m.type==="undo").map(m=>m.hunkId)'),[second.id,first.id]);
+      assert.deepEqual(await cdp.evaluate('window.__review.files[0].hunks.map(h=>h.decision)'),['pending','pending','pending']);
+      assert.equal(await cdp.evaluate('window.__review.files[0].hunks[0].draftAfter'),accepted.draft);
+    });
+    await runTest(label+': failed decisions retain selection and the final decision can be undone at the completion prompt',async()=>{
       const next=await resetQuick(width,unified),ids=next.files[0].hunks.map(h=>h.id);
       await quickToggle(true);await quickKey('ArrowLeft');await cdp.evaluate('window.__deferDecisions=true');await quickKey('Tab');
       const failed=(await quickSnapshot()).decisions.at(-1);assert.equal(failed.decision,'ignored','Ignore was selected before the failed request');await quickAck({...failed,quickDecisionId:'obsolete'},true);
@@ -1651,27 +2112,40 @@ async function runQuickReviewTests(width) {
       let view=await quickSnapshot();assert.equal(view.selected[0].id,ids[0]);assert.equal(view.selected[0].decision,'ignored');assert.equal(view.decisions.length,1);
       await cdp.evaluate('(()=>{const next=structuredClone(window.__review);delete next.error;window.__setReview(next);window.__deferDecisions=false;})()');await settle();
       for(let i=0;i<ids.length;i++){await quickKey('Tab');await settle();}
-      view=await quickSnapshot();assert.equal(view.enabled,false);assert.equal(view.selected.length,0);assert.equal(view.modeMessages.at(-1).enabled,false);
+      view=await quickSnapshot();assert.equal(view.enabled,true);assert.equal(view.selected.length,0);assert.equal(view.modeMessages.at(-1).enabled,true);
       assert.equal(view.focused.id,undefined,'Completing Quick Review does not flash focus on the final Undo button');
       assert.deepEqual(await cdp.evaluate('window.__review.files[0].hunks.map(h=>h.decision)'),['ignored','accepted','accepted','accepted']);assert.equal(view.decisions.length,5);
+      const prompt={type:'completionPrompt',completionId:'quick-final',revision:next.revision,requestName:next.requestName};
+      await cdp.evaluate('window.__setReview({...structuredClone(window.__review),closed:true});window.dispatchEvent(new MessageEvent("message",{data:'+JSON.stringify(prompt)+'}))');
+      await settle();assert.ok(await completionSnapshot());
+      await quickKey('z',2);
+      assert.equal(await completionSnapshot(),null);
+      assert.equal((await quickSnapshot()).focused.id,ids.at(-1));
+      assert.deepEqual(await cdp.evaluate('window.__review.files[0].hunks.map(h=>h.decision)'),['ignored','accepted','accepted','pending']);
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>m.type==="deleteRequest"||m.type==="resolveCompletion"&&m.deleteRequest)'),false);
     });
-    await runTest(label+': menus, explanations and direct editing suspend quick shortcuts',async()=>{
-      const next=await resetQuick(width,unified),id=next.files[0].hunks[0].id;await quickToggle(true);await clickMore(id);
-      assert.equal((await quickSnapshot()).menu,true);await quickKey('ArrowRight');await quickKey('Tab');assert.equal((await quickSnapshot()).decisions.length,0);assert.equal((await quickSnapshot()).enabled,true);
-      if(!(await quickSnapshot()).menu)await clickMore(id);
-      await quickKey('Escape');let view=await quickSnapshot();assert.equal(view.menu,false);assert.equal(view.enabled,true);assert.equal(view.selected[0].id,id);
-      await clickWhy(id);assert.equal((await quickSnapshot()).why,true);await quickKey('ArrowRight');await quickKey('Tab');assert.equal((await quickSnapshot()).decisions.length,0);
-      await quickKey('Escape');assert.equal((await quickSnapshot()).why,false);assert.equal((await quickSnapshot()).enabled,true);
-      await openEdit(id);assert.ok(await editSnapshot());await quickKey('ArrowRight');await quickKey('Tab');assert.equal((await quickSnapshot()).decisions.length,0);
-      assert.ok(await editSnapshot(),'Tab remains an editor key');await editorKey('Escape');assert.equal(await editSnapshot(),null);assert.equal((await quickSnapshot()).enabled,true);
-      await quickKey('Escape');assert.equal((await quickSnapshot()).enabled,false);
+    await runTest(label+': menus, explanations and direct editing exit Quick Review',async()=>{
+      const next=await resetQuick(width,unified),id=next.files[0].hunks[0].id;
+      await quickToggle(true);await clickMore(id);
+      let view=await quickSnapshot();assert.equal(view.menu,true);assert.equal(view.enabled,false);
+      await quickKey('Escape');assert.equal((await quickSnapshot()).menu,false);
+      await quickToggle(true);await clickWhy(id);
+      view=await quickSnapshot();assert.equal(view.why,true);assert.equal(view.enabled,false);
+      await quickKey('Escape');assert.equal((await quickSnapshot()).why,false);
+      await quickToggle(true);await openEdit(id);
+      assert.ok(await editSnapshot());assert.equal((await quickSnapshot()).enabled,false);
+      await quickKey('ArrowRight');await quickKey('Tab');
+      assert.ok(await editSnapshot(),'Tab remains an editor key');
+      await editorKey('Escape');assert.equal(await editSnapshot(),null);
+      view=await quickSnapshot();assert.equal(view.enabled,false);assert.equal(view.decisions.length,0);
     });
     await runTest(label+': visible activation, external changes, layout changes and reloads never approve implicitly',async()=>{
       const next=await resetQuick(width,unified),ids=next.files[0].hunks.map(h=>h.id);
       await cdp.evaluate('(()=>{const row=[...document.querySelectorAll("[data-overview-hunk]")].find(node=>node.dataset.overviewHunk==='+JSON.stringify(ids[2])+');row.scrollIntoView({block:"start"});})()');await settle();
       const before=(await quickSnapshot()).scroll.top;await quickToggle(true);let view=await quickSnapshot();
       assert.equal(view.selected[0].id,ids[2]);assert.ok(Math.abs(view.scroll.top-before)<=12,'Activation allows only the small focus visibility inset');
-      await toggleLayout();view=await quickSnapshot();assert.equal(view.enabled,true);assert.equal(view.selected[0].id,ids[2]);await toggleLayout();
+      await toggleLayout();view=await quickSnapshot();assert.equal(view.enabled,false);assert.deepEqual(view.selected,[]);
+      await toggleLayout();await quickToggle(true);view=await quickSnapshot();assert.equal(view.selected[0].id,ids[2]);
       if(!unified) {const selection=view.selected[0].decision;await splitKey('ArrowRight');assert.equal((await quickSnapshot()).selected[0].decision,selection,'Divider arrows retain their own function');}
       await cdp.evaluate('(()=>{const next=structuredClone(window.__review);next.files[0].hunks=next.files[0].hunks.filter(h=>h.id!=='+JSON.stringify(ids[2])+');next.revision+="-external";window.__setReview(next);})()');await settle();
       view=await quickSnapshot();assert.equal(view.decisions.length,0);assert.ok(!view.selected.some(item=>item.id===ids[2]));
@@ -1694,14 +2168,17 @@ async function runQuickReviewTests(width) {
 async function originalLineSnapshot(id) {
   return cdp.evaluate(`(() => {
     const block=[...document.querySelectorAll('[data-overview-hunk]')].find(node=>node.dataset.overviewHunk===${JSON.stringify(id)});
-    const go=block?.querySelector('.original-line-button'),pdf=block?.querySelector('.original-pdf-button'),buttons=[...block.querySelectorAll('.inline-actions button')];
+    const go=block?.querySelector('.original-line-button'),pdf=block?.querySelector('.original-pdf-button');
+    const refresh=block?.querySelector('.original-refresh-button'),buttons=[...block.querySelectorAll('.inline-actions button')];
     const accept=buttons.find(node=>node.textContent==='Accept'),ignore=buttons.find(node=>node.textContent==='Ignore'),more=buttons.find(node=>node.classList.contains('review-menu-toggle'));
     const rect=node=>{if(!node)return null;const r=node.getBoundingClientRect();return{x:r.x,y:r.y,right:r.right,bottom:r.bottom,width:r.width,height:r.height};};
-    return {count:block.querySelectorAll('.original-line-button').length,pdfCount:block.querySelectorAll('.original-pdf-button').length,go:rect(go),pdf:rect(pdf),accept:rect(accept),ignore:rect(ignore),more:rect(more),
+    return {count:block.querySelectorAll('.original-line-button').length,pdfCount:block.querySelectorAll('.original-pdf-button').length,go:rect(go),pdf:rect(pdf),refresh:rect(refresh),accept:rect(accept),ignore:rect(ignore),more:rect(more),
       original:rect(go?.closest('.code-side')),proposed:rect(accept?.closest('.code-side')),
       text:go?.textContent,title:go?.title,disabled:go?.disabled,pdfText:pdf?.textContent,pdfTitle:pdf?.title,pdfDisabled:pdf?.disabled,
       firstRemoved:Boolean(go&&block.querySelector('.code-side.removed')===go.closest('.code-side')),
-      quickDecision:go?.dataset.quickDecision,pdfQuickDecision:pdf?.dataset.quickDecision};
+      quickDecision:go?.dataset.quickDecision,pdfQuickDecision:pdf?.dataset.quickDecision,
+      refreshDisabled:refresh?.disabled,refreshLabel:refresh?.getAttribute('aria-label'),
+      refreshQuickDecision:refresh?.dataset.quickDecision,refreshInFirstRemoved:refresh?.closest('.code-side')===block.querySelector('.code-side.removed')};
   })()`);
 }
 async function clickOriginalLine(id, pdf = false) {
@@ -1837,8 +2314,13 @@ async function runOriginalLineTests(width) {
     assert.ok(Math.abs(view.go.width-view.accept.width)<.7,'Source has the same width as Accept');
     assert.ok(Math.abs(view.pdf.width-view.ignore.width)<.7,'PDF has the same width as Ignore');
     assert.ok(Math.abs((view.pdf.x-view.go.right)-(view.ignore.x-view.accept.right))<.7,'Navigation and decision buttons use the same gap');
-    if(unified){assert.ok(Math.abs(view.go.x-view.accept.x)<.7,'Source starts directly above Accept');assert.ok(Math.abs(view.pdf.x-view.ignore.x)<.7,'PDF starts directly above Ignore');assert.ok(view.pdf.right<view.more.x,'The ellipsis slot stays empty above');}
-    assert.ok(view.go.x>=view.original.x-.7&&view.pdf.right<=view.original.right+.7,'Both controls stay inside the original pane');
+    if(unified){assert.ok(Math.abs(view.go.x-view.accept.x)<.7,'Source starts directly above Accept');assert.ok(Math.abs(view.pdf.x-view.ignore.x)<.7,'PDF starts directly above Ignore');assert.ok(Math.abs(view.refresh.x-view.more.x)<.7,'Refresh starts directly above the ellipsis');}
+    assert.ok(view.go.x>=view.original.x-.7&&view.refresh.right<=view.original.right+.7,'All controls stay inside the original pane');
+    assert.ok(view.refresh.x>view.pdf.right && Math.abs(view.refresh.width-view.more.width)<.7,'Refresh occupies the matching third slot');
+    assert.equal(view.refresh.height,view.more.height);
+    assert.equal(view.refreshInFirstRemoved,true);
+    assert.equal(view.refreshQuickDecision,undefined);
+    assert.match(view.refreshLabel,/Refresh original for change/);
     assert.equal(view.quickDecision,undefined,'Source navigation is excluded from Quick Review decisions');
     assert.equal(view.pdfQuickDecision,undefined,'PDF navigation is excluded from Quick Review decisions');
   };
@@ -1852,6 +2334,37 @@ async function runOriginalLineTests(width) {
       assert.equal(await cdp.evaluate('window.__messages.some(message=>["decide","decideFile","editPending","editAndAccept","ignoreEdited"].includes(message.type))'),false);
       await screenshot('original-line-'+width+'-'+(unified?'unified':'split'));
     });
+    await runTest(label+': original refresh targets a pending red row even when the block conflicts',async()=>{
+      await reset(unified);
+      const selector = '[data-overview-hunk="grow"] .original-refresh-button';
+      const payloads = () => cdp.evaluate('window.__messages.filter(message=>message.type==="refreshOriginal")');
+      for (const mode of ['untrusted','busy','file-issue','draft']) {
+        await reset(unified);
+        if (mode === 'draft') {
+          await openEdit('shrink');
+          assert.equal((await originalLineSnapshot('shrink')).refreshDisabled,true);
+        } else {
+          await cdp.evaluate('(() => {const next=structuredClone(window.__review); const mode='+JSON.stringify(mode)+'; if(mode==="untrusted") next.trusted=false; else if(mode==="busy") next.busy=true; else next.files[0].issue="Original file unavailable."; window.__setReview(next);})()');
+          await settle();
+        }
+        assert.equal((await originalLineSnapshot('grow')).refreshDisabled,true);
+        await clickReviewSurface(selector);assert.deepEqual(await payloads(),[]);
+      }
+      await reset(unified);
+      await cdp.evaluate('(()=>{const next=structuredClone(window.__review);next.rawRevision="current-rr-json";next.files[0].hunks[0].conflict="This pending block overlaps a manual edit.";window.__setReview(next);})()');
+      await settle();
+      const view=await originalLineSnapshot('grow');
+      assert.equal(view.disabled,true);assert.equal(view.pdfDisabled,true);assert.equal(view.refreshDisabled,false);
+      await quickToggle(true);
+      await clickReviewSurface(selector);
+      assert.deepEqual(await payloads(),[{type:'refreshOriginal',filePath:fixture.files[0].path,hunkId:'grow',rawRevision:'current-rr-json'}]);
+      assert.equal((await quickSnapshot()).enabled,false);
+      assert.ok(await cdp.evaluate('window.__review.files[0].hunks.every(hunk=>hunk.decision==="pending")'));
+      assert.equal((await originalLineSnapshot('shrink')).refreshDisabled,true,'Awaiting refresh locks other proposals');
+      await cdp.evaluate('(() => {const next=structuredClone(window.__review); delete next.files[0].hunks[0].conflict; window.__setReview(next);})()');
+      await settle();
+      assert.equal((await originalLineSnapshot('grow')).refreshDisabled,false);
+    });
     await runTest(label+': editing preserves draft and selection when either navigation control is clicked',async()=>{
       await reset(unified);await openEdit('shrink');await writeDraft('Unsaved replacement.\nSecond proposed line.');
       const before=await editSnapshot(),view=await originalLineSnapshot('shrink');assertSize(view,unified);
@@ -1862,11 +2375,11 @@ async function runOriginalLineTests(width) {
       assert.equal(await cdp.evaluate('window.__messages.some(message=>["editPending","editAndAccept","ignoreEdited"].includes(message.type))'),false,'Navigation never saves or accepts the draft');
     });
     await runTest(label+': additions omit navigation while pure deletion keeps both controls',async()=>{
-      await reset(unified);let view=await originalLineSnapshot('insert');assert.equal(view.count,0);assert.equal(view.pdfCount,0);
+      await reset(unified);let view=await originalLineSnapshot('insert');assert.equal(view.count,0);assert.equal(view.pdfCount,0);assert.equal(view.refresh,null);
       view=await originalLineSnapshot('delete');assertSize(view,unified);
       if(unified)assert.ok(view.go.bottom<=view.accept.y+.7,'Deletion keeps navigation above its decision controls');
       await clickOriginalLine('delete');await clickOriginalLine('delete',true);await clickDecision('delete','ignore');
-      view=await originalLineSnapshot('delete');assert.equal(view.count,0);assert.equal(view.pdfCount,0,'Resolved changes no longer show navigation');
+      view=await originalLineSnapshot('delete');assert.equal(view.count,0);assert.equal(view.pdfCount,0,'Resolved changes no longer show navigation');assert.equal(view.refresh,null);
       assert.equal((await navigationMessages()).length,2);
     });
     await runTest(label+': stale source and per-block conflicts disable both navigation controls',async()=>{
@@ -2353,11 +2866,52 @@ async function runNavigationTests(width) {
     assert.equal(await cdp.evaluate("window.__messages.filter(message=>['decide','undo','editAndAccept'].includes(message.type)).length"),0,'Rail navigation cannot submit review decisions');
     await screenshot('comparison-'+width+'-change-scrollbar');
     await cdp.evaluate("document.querySelector('[data-scroll-area]').scrollTop=0");await settle();
-    await clickDecision('grow','accept');
-    assert.equal((await overviewSnapshot()).markers.some(item=>item.id==='grow'),false,'Resolving a hunk removes its pending markers');
-    await clickUndo('grow');assert.equal((await overviewSnapshot()).markers.filter(item=>item.id==='grow').length,2);
     await resetFixture(width);
   });
+  for (const unified of [false, true]) {
+    if (unified) await toggleLayout();
+    await runTest(width+'px '+(unified?'unified':'side-by-side')+': the change rail shows Accept in green, Ignore in red, and restores pending markers on Undo', async () => {
+      const pending = await overviewSnapshot();
+      const pendingKinds = id => pending.markers.filter(marker => marker.id === id).map(marker => marker.kind);
+      const slots = Object.fromEntries(['removed','added'].map(kind => [kind, pending.markers.find(marker => marker.kind === kind)]));
+      const assertResolvedMarker = async (id, kind) => {
+        const markers = (await overviewSnapshot()).markers.filter(marker => marker.id === id);
+        assert.deepEqual(markers.map(marker => marker.kind), [kind]);
+        assert.equal(markers[0].color, slots[kind].color, 'Resolved markers use the original red or green color');
+        assert.equal(markers[0].rect.x, slots[kind].rect.x, 'Resolved markers stay in their color channel');
+        assert.equal(markers[0].rect.width, slots[kind].rect.width);
+      };
+      for (const [id, decision, kind] of [
+        ['grow','accept','added'], ['grow','ignore','removed'],
+        ['delete','accept','added'], ['insert','ignore','removed']
+      ]) {
+        await clickDecision(id, decision);
+        await assertResolvedMarker(id, kind);
+        await clickUndo(id);
+        assert.deepEqual((await overviewSnapshot()).markers.filter(marker => marker.id === id).map(marker => marker.kind), pendingKinds(id));
+      }
+      await clickDecision('grow','accept');
+      await clickDecision('delete','accept');
+      await clickDecision('insert','ignore');
+      await clickDecision('shrink','ignore');
+      const currentText = (await originalProjection()) + '\n';
+      await cdp.evaluate("window.__setReview({...window.__review, closed:true, files:[{...window.__review.files[0], currentText:" + JSON.stringify(currentText) + "}]});document.querySelector('[data-scroll-area]').scrollTop=document.querySelector('[data-scroll-area]').scrollHeight;window.__messages=[]");
+      await settle();
+      assert.deepEqual((await overviewSnapshot()).markers.map(marker => marker.id + ':' + marker.kind).sort(),
+        ['delete:added','grow:added','insert:removed','shrink:removed']);
+      const marker = (await overviewSnapshot()).markers.find(item => item.id === 'shrink');
+      const point = {x: marker.rect.x + marker.rect.width / 2, y: marker.rect.y + marker.rect.height / 2};
+      assert.equal(await cdp.evaluate('document.elementFromPoint('+point.x+','+point.y+').dataset.overviewTarget'), 'shrink');
+      await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+      await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+      await settle();
+      const offset = await cdp.evaluate("document.querySelector('[data-overview-hunk=shrink]').getBoundingClientRect().top-document.querySelector('[data-scroll-area]').getBoundingClientRect().top");
+      assert.ok(Math.abs(offset-40)<1.1, 'Clicking a marker still locates its change after review is complete');
+      assert.equal(await cdp.evaluate("window.__messages.filter(message=>['decide','undo','editAndAccept'].includes(message.type)).length"),0);
+      await resetFixture(width);
+    });
+    if (unified) await toggleLayout();
+  }
 }
 
 async function toggleLayout() {
@@ -2754,7 +3308,7 @@ async function runLayoutTests() {
       assert.deepEqual(actual.message, { type: 'openTarget', filePath: fixture.files[0].path });
     });
     await runTest(width + 'px: hostile request strings render literally without injected elements', async () => {
-      const actual = await cdp.evaluate(`({ xss: window.__xss, injected: Array.from(document.querySelectorAll('#app img, #app svg, #app script')).filter(node=>!node.matches('.quick-review-toggle > svg.quick-review-icon')).length,
+      const actual = await cdp.evaluate(`({ xss: window.__xss, injected: Array.from(document.querySelectorAll('#app img, #app svg, #app script')).filter(node=>!node.matches('.quick-review-toggle > svg.quick-review-icon, .original-refresh-button > svg.original-refresh-icon')).length,
         titleElements: document.querySelectorAll('.request-title').length, titleVisible: document.getElementById('app').textContent.includes(window.__fixture.title),
         descriptionVisible: document.getElementById('app').textContent.includes(window.__fixture.description),
         code: document.querySelector('.code-side.left .code-text').textContent })`);
@@ -3067,6 +3621,10 @@ async function runPdfReviewTests(width) {
       await set({...pdf,available:true});
       assert.deepEqual(await labels(),['Generate PDF from RR','Import review from PDF']);
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status").textContent'),'PDF created.');
+      await event({type:'pdfGenerationResult',outcome:'created',warnings:['Some references or citations are unresolved in the review PDF.','Citation smith is undefined.']});
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-warnings").hidden'),false);
+      assert.match(await cdp.evaluate('document.querySelector(".pdf-generation-status").textContent'),/unresolved/);
+      assert.match(await cdp.evaluate('document.querySelector(".pdf-generation-warnings li").textContent'),/smith/);
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-spinner").hidden'),true);
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-generate").getAttribute("aria-busy")'),'false');
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-elapsed").textContent'),'');
@@ -3092,7 +3650,7 @@ async function runPdfReviewTests(width) {
         assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-error img")'),null);
         await click('.pdf-review-generate');
         assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-spinner").hidden'),false);
-        assert.deepEqual(await sent(),[{type:'regenerateReviewPdf',revision:fixture.revision},{type:'regenerateReviewPdf',revision:fixture.revision}]);
+        assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'generateReviewPdf',revision:fixture.revision}]);
         await event({type:'pdfGenerationResult',outcome:'cancelled'});await set({...pdf,available:true});
       }
     });
@@ -3184,7 +3742,7 @@ async function runPdfReviewTests(width) {
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-error img")'),null);
       assert.ok(await cdp.evaluate('[...document.querySelectorAll(".file-actions button")].filter(node=>!node.dataset.focusKey.endsWith(":undoFile")).every(node=>!node.disabled)'));
       await cdp.evaluate('window.__messages=[]');await click('.pdf-review-generate');
-      assert.deepEqual(await sent(),[{type:'regenerateReviewPdf',revision:fixture.revision}]);
+      assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision}]);
     });
     await runTest(width+'px '+mode+': PDF imports require trust while opening a companion remains available',async()=>{
       await set(pdf,{trusted:false});assert.ok(await cdp.evaluate('document.querySelector(".pdf-review-generate").disabled'));
@@ -3272,6 +3830,299 @@ async function runPendingAllTests(width) {
   }
 }
 
+function notebookFixture() {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7XkAAAAASUVORK5CYII=';
+  const code = source => ({kind:'code',source,outputs:[{kind:'text',text:'Saved result: 1\n'}, {kind:'image',mime:'image/png',base64:png}]});
+  const markdown = source => ({kind:'markdown',source,outputs:[]});
+  return {type:'state',revision:'notebook-v1',requestName:'analysis.ipynb.rr',trusted:true,busy:false,closed:false,
+    files:[{path:'examples/analysis.ipynb',notebook:{
+      cells:[
+        {id:'context',before:{kind:'code',source:Array.from({length:40},(_,i)=>'# Unchanged context '+i).join('\n')},after:{kind:'code',source:Array.from({length:40},(_,i)=>'# Unchanged context '+i).join('\n')}},
+        {id:'markdown',groupId:'math',before:markdown('# Energy\n\nOriginal $x^2$.\n\n<script>window.__xss=20</script>'),after:markdown('# Energy\n\nProposed $x^3$.\n\n[unsafe](javascript:window.__xss=21)\n\n![remote](https://example.invalid/image.png)')},
+        {id:'code-a',groupId:'linked',before:code('result = 1\nprint(result)'),after:code('result = 2\nprint(result)')},
+        {id:'code-b',groupId:'linked',before:code('other = 1'),after:code('other = 2')},
+        {id:'inserted',groupId:'added',after:markdown('## Added cell')},
+        {id:'deleted',groupId:'removed',before:{kind:'raw',source:'Obsolete cell'}},
+        {id:'metadata',kind:'metadata',groupId:'meta'}
+      ],
+      groups:[{id:'math',decision:'pending',explanation:'Use the cubic expression.'},{id:'linked',decision:'pending'},
+        {id:'added',decision:'accepted'},{id:'removed',decision:'ignored'},{id:'meta',decision:'pending'}]
+    }}]};
+}
+
+async function runNotebookTests(width) {
+  const decisions = () => cdp.evaluate('window.__messages.filter(message=>["decideNotebookCell","decideFile","undoFile"].includes(message.type))');
+  const control = (id,decision) => '[data-focus-key="notebook:'+id+':'+decision+'"]';
+  const click = async selector => {await cdp.evaluate('document.querySelector('+JSON.stringify(selector)+')?.click()');await settle();};
+  for (const unified of [false,true]) {
+    const label = width+'px '+(unified?'unified':'side-by-side')+' notebook';
+    const set = async change => {
+      const next=notebookFixture(); if(change)change(next);
+      await cdp.evaluate('window.__deferDecisions=true;window.__setReview('+JSON.stringify(next)+');window.__messages=[]');
+      await settle(); return next;
+    };
+    const reset = async change => {
+      await resetFixture(width);
+      if(await cdp.evaluate('document.querySelector(".review-app").classList.contains("layout-unified")')!==unified) {
+        await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:{type:"toggleLayout"}}))');await settle();
+      }
+      return set(change);
+    };
+    await runTest(label+': cell cards render Markdown math and saved output without the text editor',async()=>{
+      await reset();
+      await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:{type:"revealFirstChange"}}))');await settle();
+      const view=await cdp.evaluate(`(() => {
+        const scroll=document.querySelector('[data-scroll-area]'),first=document.querySelector('[data-notebook-group="math"]');
+        return {cells:document.querySelectorAll('.rr-notebook-cell').length,groups:document.querySelectorAll('[data-notebook-group]').length,
+          labels:Array.from(document.querySelectorAll('.summary .badge'),node=>node.textContent),math:document.querySelectorAll('.rr-notebook-markdown math').length,
+          heading:document.querySelector('.rr-notebook-markdown h1')?.textContent,linked:document.querySelectorAll('[data-notebook-group="linked"] .rr-notebook-actions').length,
+          linkedLater:document.querySelectorAll('[data-notebook-linked-group="linked"] .rr-notebook-actions').length,
+          nativeText:document.querySelectorAll('.paired-document,.pending-editor,.quick-review-toggle,.change-scrollbar,.pane-splitter').length,
+          unsafe:document.querySelectorAll('.rr-notebook-markdown script,.rr-notebook-markdown a[href],.rr-notebook-markdown img[src^="http"]').length,
+          top:scroll.scrollTop,firstOffset:first.getBoundingClientRect().top-scroll.getBoundingClientRect().top,
+          overflow:document.documentElement.scrollWidth>innerWidth,scrollbar:getComputedStyle(scroll).scrollbarWidth,
+          previousOutput:document.querySelector('[data-notebook-group="linked"] .rr-notebook-output-note')?.textContent,xss:window.__xss};
+      })()`);
+      assert.equal(view.cells,7);assert.equal(view.groups,5);assert.deepEqual(view.labels,['3 pending','1 accepted','1 ignored']);
+      assert.ok(view.math>=2);assert.equal(view.heading,'Energy');assert.equal(view.linked,1);assert.equal(view.linkedLater,0);
+      assert.equal(view.nativeText,0);assert.equal(view.unsafe,0);assert.equal(view.xss,0);assert.equal(view.overflow,false);
+      assert.ok(view.top>500);assert.ok(Math.abs(view.firstOffset-8)<2);assert.equal(view.scrollbar,'thin');
+      assert.match(view.previousOutput,/does not run cells/);
+      await screenshot('notebook-'+width+'-'+(unified?'unified':'split'));
+      const image=await cdp.evaluate(`(async()=>{
+        const image=document.querySelector('.rr-notebook-output-image');image.scrollIntoView({block:'center'});await image.decode();
+        const rect=image.getBoundingClientRect();return{width:image.naturalWidth,height:image.naturalHeight,visible:rect.width>0&&rect.height>0,src:image.src};
+      })()`);
+      assert.ok(image.width>0&&image.height>0&&image.visible);assert.match(image.src,/^data:image\/png;base64,/);
+      assert.deepEqual(await decisions(),[]);
+    });
+    await runTest(label+': a linked cell decision posts once and preserves the scroll and focus through the host response',async()=>{
+      const next=await reset();
+      await cdp.evaluate('(()=>{const button=document.querySelector('+JSON.stringify(control('linked','accepted'))+');button.scrollIntoView({block:"center"});button.focus({preventScroll:true});})()');
+      await settle();
+      const top=await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop');
+      await click(control('linked','accepted'));await click(control('linked','accepted'));
+      assert.deepEqual(await decisions(),[{type:'decideNotebookCell',filePath:next.files[0].path,groupId:'linked',decision:'accepted',revision:next.revision}]);
+      assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll(".rr-notebook-actions button,.file-actions button")).every(button=>button.disabled)'),true);
+      assert.equal(await cdp.evaluate('window.__review.files[0].notebook.groups.find(group=>group.id==="linked").decision'),'pending');
+      next.revision='notebook-v2';next.files[0].notebook.groups[1].decision='accepted';
+      await cdp.evaluate('window.__setReview('+JSON.stringify(next)+')');await settle();
+      assert.ok(Math.abs(await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop')-top)<2);
+      assert.equal(await cdp.evaluate('document.activeElement.dataset.focusKey'),'notebook:linked:pending');
+      await click(control('linked','pending'));
+      assert.deepEqual((await decisions()).at(-1),{type:'decideNotebookCell',filePath:next.files[0].path,groupId:'linked',decision:'pending',revision:next.revision});
+    });
+    await runTest(label+': trust, busy, global issues, conflicts and blocked Undo guard cell and batch actions',async()=>{
+      await reset();
+      for(const patch of [state=>state.trusted=false,state=>state.busy=true,state=>state.files[0].issue='Original cannot be verified',state=>state.files[0].notebook.issue='Notebook cannot be reconstructed']) {
+        await set(patch);
+        assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll(".rr-notebook-actions button,.file-actions button")).every(button=>button.disabled)'),true);
+        await click(control('math','accepted'));await click(control('math','ignored'));
+        assert.deepEqual(await decisions(),[]);
+      }
+      const next=await set(state=>{state.files[0].notebook.groups[0].conflict='This cell changed externally';state.files[0].notebook.groups[2].undoBlocked='Accepted cell changed externally';});
+      assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(control('math','accepted'))+').disabled'),true);
+      assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(control('math','ignored'))+').disabled'),false);
+      assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(control('added','pending'))+').disabled'),true);
+      await click(control('math','ignored'));
+      assert.deepEqual(await decisions(),[{type:'decideNotebookCell',filePath:next.files[0].path,groupId:'math',decision:'ignored',revision:next.revision}]);
+    });
+    await runTest(label+': stale callbacks cannot approve newer content and Quick Review stays disarmed',async()=>{
+      await reset();
+      await cdp.evaluate('window.__originalNotebookRender=window.rrNotebook.render;window.rrNotebook.render=(...args)=>{window.__notebookCallback=args[2];return window.__originalNotebookRender(...args);};');
+      const next=await set();
+      await cdp.evaluate('window.__staleNotebookCallback=window.__notebookCallback');
+      next.revision='notebook-newer';await cdp.evaluate('window.__setReview('+JSON.stringify(next)+');window.__messages=[];window.__staleNotebookCallback("math","accepted");window.dispatchEvent(new MessageEvent("message",{data:{type:"toggleQuickReview",enabled:true}}));');await settle();
+      assert.deepEqual(await decisions(),[]);
+      assert.equal(await cdp.evaluate('document.querySelector(".review-app").classList.contains("quick-review-active")'),false);
+      await cdp.evaluate('window.rrNotebook.render=window.__originalNotebookRender');
+    });
+    await runTest(label+': batch controls retain host transport and closed or mixed groups retain Undo',async()=>{
+      await reset();
+      for(const [key,type,decision] of [['acceptFile','decideFile','accepted'],['ignoreFile','decideFile','ignored'],['undoFile','undoFile',undefined]]) {
+        const next=await set();await click('[data-focus-key="'+next.files[0].path+':'+key+'"]');
+        assert.deepEqual(await decisions(),[{type,filePath:next.files[0].path,...(decision?{decision}:{}),revision:next.revision}]);
+      }
+      const next=await set(state=>{state.closed=true;for(const group of state.files[0].notebook.groups)group.decision='accepted';});
+      assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(control('math','pending'))+').disabled'),false);
+      await click(control('math','pending'));
+      assert.deepEqual(await decisions(),[{type:'decideNotebookCell',filePath:next.files[0].path,groupId:'math',decision:'pending',revision:next.revision}]);
+      await set(state=>{for(const group of state.files[0].notebook.groups)group.decision='mixed';});
+      assert.deepEqual(await cdp.evaluate('Array.from(document.querySelectorAll(".summary .badge"),node=>node.textContent)'),['0 pending','0 accepted','0 ignored','5 mixed']);
+      assert.equal(await cdp.evaluate('document.querySelector(".file-actions .button-accept").disabled'),true);
+      await click(control('linked','pending'));assert.equal((await decisions())[0].decision,'pending');
+    });
+    await runTest(label+': missing or failed notebook renderer leaves a source fallback and text files still work',async()=>{
+      await reset();
+      await cdp.evaluate('window.__notebookRenderer=window.rrNotebook;window.rrNotebook=undefined');await set();
+      assert.equal(await cdp.evaluate('Boolean(document.querySelector(".notebook-render-error"))'),true);
+      assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll(".file-actions button")).every(button=>button.disabled)'),true);
+      await click('[data-focus-key="notebook:source"]');
+      assert.equal(await cdp.evaluate('window.__messages.at(-1).type'),'openSource');assert.deepEqual(await decisions(),[]);
+      await cdp.evaluate('window.rrNotebook={render(){throw new Error("Synthetic renderer failure")}}');await set();
+      assert.equal(await cdp.evaluate('Boolean(document.querySelector(".notebook-render-error"))'),true);
+      assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll(".file-actions button")).every(button=>button.disabled)'),true);
+      await cdp.evaluate('window.rrNotebook=window.__notebookRenderer;window.__deferDecisions=false');
+      await resetFixture(width);
+      assert.equal(await cdp.evaluate('document.querySelectorAll(".rr-notebook,.notebook-scroll").length'),0);
+      assert.ok(await cdp.evaluate('document.querySelectorAll(".paired-document .diff-row").length')>100);
+      await assertTextProjection();
+    });
+  }
+}
+
+function notebookLineFixture() {
+  const state = notebookFixture();
+  const notebook = state.files[0].notebook;
+  const code = notebook.cells.find(cell=>cell.id==='code-a');
+  code.groupId = 'code-lines';
+  code.sourceRows = [
+    {id:'replace',beforeLine:1,afterLine:1,before:'alpha = 1',after:'alpha = 2',actionId:'replace'},
+    {id:'context',beforeLine:2,afterLine:2,before:'unchanged = True',after:'unchanged = True'},
+    {id:'delete',beforeLine:3,before:'remove_me()',actionId:'delete'},
+    {id:'insert',afterLine:3,after:'added()',actionId:'insert'},
+    {id:'blank',afterLine:4,after:'',actionId:'blank'},
+    {id:'repeat-context',beforeLine:4,afterLine:5,before:'same()',after:'same()'},
+    {id:'repeat-change',beforeLine:5,afterLine:6,before:'same()',after:'other()',actionId:'repeat'},
+    {id:'block-a',beforeLine:6,afterLine:7,before:'block_a = 1',after:'block_a = 2',actionId:'block'},
+    {id:'block-b',beforeLine:7,afterLine:8,before:'block_b = 1',after:'block_b = 2',actionId:'block'},
+    {id:'tail',beforeLine:8,afterLine:9,before:'keep = 5',after:'keep = 5'},
+  ];
+  code.sourceActions = ['replace','delete','insert','blank','repeat','block'].map(id=>({id,hunkIds:[id],decision:'pending',kind:id==='block'?'block':'line',pendingCount:1,reviewedCount:0}));
+  code.before.source=code.sourceRows.filter(row=>row.before!==undefined).map(row=>row.before).join('\n');
+  code.after.source=code.sourceRows.filter(row=>row.after!==undefined).map(row=>row.after).join('\n');
+  notebook.groups.push({id:'code-lines',decision:'pending',pendingCount:6,reviewedCount:0});
+  const math=notebook.cells.find(cell=>cell.id==='markdown');
+  math.before.source='# Energy\n\n$x^2$';math.after.source='# Energy\n\n$x^3$';
+  math.sourceRows=[{id:'title',beforeLine:1,afterLine:1,before:'# Energy',after:'# Energy'},
+    {id:'gap',beforeLine:2,afterLine:2,before:'',after:''},
+    {id:'math',beforeLine:3,afterLine:3,before:'$x^2$',after:'$x^3$',actionId:'math-line'}];
+  math.sourceActions=[{id:'math-line',hunkIds:['math-line'],decision:'pending',kind:'line',pendingCount:1,reviewedCount:0}];
+  Object.assign(notebook.groups.find(group=>group.id==='math'),{pendingCount:1,reviewedCount:0});
+  return state;
+}
+
+async function runNotebookLineTests(width) {
+  const sent=()=>cdp.evaluate('window.__messages.filter(message=>["decideNotebookCell","decideNotebookLine"].includes(message.type))');
+  const selector=(action,decision,group='code-lines')=>'[data-focus-key="notebook-line:'+group+':'+action+':'+decision+'"]';
+  const click=async css=>{await cdp.evaluate('document.querySelector('+JSON.stringify(css)+')?.click()');await settle();};
+  for(const unified of [false,true]) {
+    const label=width+'px '+(unified?'unified':'side-by-side')+' notebook source lines';
+    const show=async(state=notebookLineFixture())=>{await cdp.evaluate('window.__deferDecisions=true;window.__setReview('+JSON.stringify(state)+');window.__messages=[]');await settle();return state;};
+    const reset=async()=>{
+      await resetFixture(width);
+      if(await cdp.evaluate('document.querySelector(".review-app").classList.contains("layout-unified")')!==unified) {
+        await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:{type:"toggleLayout"}}))');await settle();
+      }
+      return show();
+    };
+    await runTest(label+': independent line actions preserve unchanged gaps and align insertion/deletion spacers',async()=>{
+      await reset();
+      const actual=await cdp.evaluate(`(()=>{
+        const cell=document.querySelector('[data-notebook-cell="code-a"]');cell.scrollIntoView({block:'start'});
+        const lines=Array.from(cell.querySelectorAll('[data-notebook-source-row]'));
+        const pair=id=>lines.filter(row=>row.dataset.notebookSourceRow===id).map(row=>({top:row.getBoundingClientRect().top,height:row.getBoundingClientRect().height,number:row.querySelector('.rr-notebook-line-number').textContent,spacer:row.classList.contains('rr-notebook-source-spacer')}));
+        return {headers:Array.from(cell.querySelectorAll('.rr-notebook-cell-actions button'),button=>button.textContent),
+          actions:Array.from(cell.querySelectorAll('[data-notebook-source-action]'),row=>row.dataset.notebookSourceAction),
+          blockLabels:Array.from(cell.querySelectorAll('[data-notebook-source-action="block"] button'),button=>button.textContent),
+          context:lines.filter(row=>['context','repeat-context','tail'].includes(row.dataset.notebookSourceRow)).map(row=>({changed:row.classList.contains('rr-notebook-line-added')||row.classList.contains('rr-notebook-line-removed'),buttons:row.querySelectorAll('button').length})),
+          pairs:['replace','delete','insert','blank','block-a','block-b'].map(pair),
+          blanks:pair('blank'),overflow:document.documentElement.scrollWidth>innerWidth};
+      })()`);
+      assert.deepEqual(actual.headers,['Accept all in this cell','Ignore all in this cell']);
+      assert.equal(new Set(actual.actions).size,6);assert.equal(actual.actions.length,6);
+      assert.deepEqual(actual.blockLabels,['Accept block','Ignore block']);
+      assert.ok(actual.context.every(row=>!row.changed&&row.buttons===0));assert.equal(actual.overflow,false);
+      assert.equal(actual.blanks[0].spacer,true);assert.equal(actual.blanks[1].spacer,false);assert.equal(actual.blanks[1].number,'4');
+      if(!unified)for(const [left,right]of actual.pairs){assert.ok(Math.abs(left.top-right.top)<1);assert.ok(Math.abs(left.height-right.height)<1);}
+      await screenshot('notebook-lines-'+width+'-'+(unified?'unified':'split'));
+      assert.deepEqual(await sent(),[]);
+    });
+    await runTest(label+': replacement, deletion, insertion and blank-line actions send one precise guarded command',async()=>{
+      await reset();
+      for(const action of ['replace','delete','insert','blank','repeat','block']) {
+        const state=await show();await click(selector(action,'accepted'));await click(selector(action,'accepted'));
+        assert.deepEqual(await sent(),[{type:'decideNotebookLine',filePath:state.files[0].path,groupId:'code-lines',actionId:action,decision:'accepted',revision:state.revision}]);
+        assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll(".rr-notebook-actions button,.file-actions button")).every(button=>button.disabled)'),true);
+      }
+    });
+    await runTest(label+': partial cell review preserves line Undo and exposes remaining-pending bulk actions',async()=>{
+      const state=await reset();const notebook=state.files[0].notebook,cell=notebook.cells.find(item=>item.id==='code-a');
+      await cdp.evaluate('(()=>{const button=document.querySelector('+JSON.stringify(selector('replace','accepted'))+');button.scrollIntoView({block:"center"});button.focus({preventScroll:true});})()');
+      await click(selector('replace','accepted'));
+      Object.assign(cell.sourceActions[0],{decision:'accepted',pendingCount:0,reviewedCount:1});
+      Object.assign(notebook.groups.find(group=>group.id==='code-lines'),{decision:'mixed',pendingCount:5,reviewedCount:1});state.revision='notebook-partial';
+      await show(state);
+      assert.equal(await cdp.evaluate('document.activeElement.dataset.focusKey'),'notebook-line:code-lines:replace:pending');
+      assert.deepEqual(await cdp.evaluate('Array.from(document.querySelectorAll("[data-notebook-cell=code-a] .rr-notebook-cell-actions button"),button=>button.textContent)'),
+        ['Accept all in this cell','Ignore all in this cell','Undo all in this cell']);
+      assert.equal(await cdp.evaluate('document.querySelector("[data-notebook-source-action=replace]").classList.contains("rr-notebook-line-added")'),false);
+      assert.equal(await cdp.evaluate('document.querySelector("[data-notebook-source-action=replace] .rr-notebook-line-status").textContent'),'Accepted');
+      await click('[data-focus-key="notebook:code-lines:accepted"]');
+      assert.deepEqual(await sent(),[{type:'decideNotebookCell',filePath:state.files[0].path,groupId:'code-lines',decision:'accepted',revision:state.revision}]);
+      await show(state);await click(selector('replace','pending'));
+      assert.deepEqual(await sent(),[{type:'decideNotebookLine',filePath:state.files[0].path,groupId:'code-lines',actionId:'replace',decision:'pending',revision:state.revision}]);
+      assert.equal(cell.sourceActions[1].decision,'pending');
+    });
+    await runTest(label+': Markdown math and expanded source remain visible through line decisions',async()=>{
+      const state=await reset();
+      assert.equal(await cdp.evaluate('Array.from(document.querySelectorAll("[data-notebook-cell=markdown] .rr-notebook-source-details")).every(details=>details.open)'),true);
+      assert.ok(await cdp.evaluate('document.querySelectorAll("[data-notebook-cell=markdown] math").length')>=2);
+      await cdp.evaluate('(()=>{const details=document.querySelector("[data-notebook-cell=markdown] .rr-notebook-source-details");details.open=false;details.dispatchEvent(new Event("toggle"));})()');
+      await click(selector('math-line','ignored','math'));
+      const math=state.files[0].notebook.cells.find(cell=>cell.id==='markdown');
+      Object.assign(math.sourceActions[0],{decision:'ignored',pendingCount:0,reviewedCount:1});
+      Object.assign(state.files[0].notebook.groups.find(group=>group.id==='math'),{decision:'ignored',pendingCount:0,reviewedCount:1});state.revision='notebook-math-ignored';
+      await show(state);
+      assert.deepEqual(await cdp.evaluate('Array.from(document.querySelectorAll("[data-notebook-cell=markdown] .rr-notebook-source-details"),details=>details.open)'),[false,true]);
+      assert.ok(await cdp.evaluate('document.querySelectorAll("[data-notebook-cell=markdown] math").length')>=2);
+      assert.equal(await cdp.evaluate('document.querySelectorAll(".rr-notebook-output-image").length')>0,true);
+      await cdp.evaluate('(()=>{const details=document.querySelector("[data-notebook-cell=markdown] .rr-notebook-source-details");details.open=true;details.dispatchEvent(new Event("toggle"));})()');
+    });
+    await runTest(label+': conflict and stale callback guards are scoped to the exact line action',async()=>{
+      await reset();
+      const state=notebookLineFixture(),cell=state.files[0].notebook.cells.find(item=>item.id==='code-a');
+      cell.sourceActions[0].conflict='This source line changed externally';
+      Object.assign(cell.sourceActions[1],{decision:'accepted',pendingCount:0,reviewedCount:1,undoBlocked:'Accepted line changed externally'});
+      await show(state);
+      assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(selector('replace','accepted'))+').disabled'),true);
+      assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(selector('replace','ignored'))+').disabled'),false);
+      assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(selector('delete','pending'))+').disabled'),true);
+      await click(selector('insert','accepted'));assert.equal((await sent())[0].actionId,'insert');
+      await cdp.evaluate('window.__lineOriginalRender=window.rrNotebook.render;window.rrNotebook.render=(...args)=>{window.__lineCallback=args[2];return window.__lineOriginalRender(...args);};');
+      await show();await cdp.evaluate('window.__staleLineCallback=window.__lineCallback');
+      state.revision='notebook-new-lines';await show(state);
+      await cdp.evaluate('window.__staleLineCallback("code-lines","accepted","insert");window.__lineCallback("code-lines","accepted","unknown");window.rrNotebook.render=window.__lineOriginalRender');await settle();
+      assert.deepEqual(await sent(),[]);
+    });
+    await runTest(label+': mixed-cell counters and first-pending navigation include its remaining line changes',async()=>{
+      const state=await reset();const notebook=state.files[0].notebook;
+      for(const group of notebook.groups)Object.assign(group,{decision:'accepted',pendingCount:0,reviewedCount:1,acceptedCount:1,ignoredCount:0});
+      Object.assign(notebook.groups.find(group=>group.id==='code-lines'),{decision:'mixed',pendingCount:5,reviewedCount:1,acceptedCount:1,ignoredCount:0});
+      Object.assign(notebook.cells.find(cell=>cell.id==='code-a').sourceActions[0],{decision:'accepted',pendingCount:0,reviewedCount:1});
+      Object.assign(notebook.cells.find(cell=>cell.id==='markdown').sourceActions[0],{decision:'accepted',pendingCount:0,reviewedCount:1});
+      await show(state);
+      await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:{type:"revealFirstChange"}}))');await settle();
+      const view=await cdp.evaluate(`(()=>{
+        const scroll=document.querySelector('[data-scroll-area]'),cell=document.querySelector('[data-notebook-group="code-lines"]');
+        return {badges:Array.from(document.querySelectorAll('.summary .badge'),node=>node.textContent),
+          offset:cell.getBoundingClientRect().top-scroll.getBoundingClientRect().top,
+          acceptDisabled:document.querySelector('.file-actions .button-accept').disabled};
+      })()`);
+      assert.deepEqual(view.badges,['5 pending','6 accepted','0 ignored']);
+      assert.ok(Math.abs(view.offset-8)<2);assert.equal(view.acceptDisabled,false);assert.deepEqual(await sent(),[]);
+    });
+    await runTest(label+': atomic structural cells keep accurately scoped controls without synthetic source-line actions',async()=>{
+      await reset();
+      assert.deepEqual(await cdp.evaluate('Array.from(document.querySelectorAll("[data-notebook-cell=inserted] .rr-notebook-cell-actions button"),button=>button.textContent)'),['Undo all in this cell']);
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-notebook-cell=inserted] .rr-notebook-line-actions,[data-notebook-cell=deleted] .rr-notebook-line-actions,[data-notebook-cell=metadata] .rr-notebook-line-actions").length'),0);
+      const state=notebookLineFixture();state.files[0].notebook.cells.find(cell=>cell.id==='code-a').groupId='linked';await show(state);
+      assert.equal(await cdp.evaluate('document.querySelector("[data-notebook-group=linked] .rr-notebook-cell-actions button").textContent'),'Accept all in linked cells');
+      await cdp.evaluate('window.__deferDecisions=false');await resetFixture(width);await assertTextProjection();
+    });
+  }
+}
+
 async function main() {
   const ignore = await fs.readFile(path.join(root, '.gitignore'), 'utf8');
   assert.ok(ignore.split(/\r?\n/).some(line => /^\/?\.codex-\*\/?$/.test(line.trim()) || /^\/?\.codex-test-ui\/?$/.test(line.trim())),
@@ -3284,6 +4135,8 @@ async function main() {
       bundle:true,platform:'node',format:'cjs',external:['vscode'],logLevel:'silent'})));
   await require('esbuild').build({entryPoints:[path.join(root,'src','reviewHighlight.ts')],outfile:path.join(runDir,'review-highlight.js'),
     bundle:true,platform:'browser',format:'iife',globalName:'RRHighlight',logLevel:'silent'});
+  await require('esbuild').build({entryPoints:[path.join(root,'src','notebookMarkdown.ts')],outfile:path.join(runDir,'notebook-markdown.js'),
+    bundle:true,platform:'browser',format:'iife',globalName:'rrNotebookMarkdown',logLevel:'silent'});
   ({computeInlineChanges, computeFileInlineChanges} = require(corePath));
   ({parseRequestDocument,resolveRequest} = require(requestPath));
   ({applyReviewAction,getReviewActions} = require(actionsPath));
@@ -3297,7 +4150,11 @@ async function main() {
   const url = await startServer();
   console.log('Browser: ' + executable); console.log('Artifacts: ' + runDir);
   await startBrowser(executable, url);
-  if (process.env.RR_UI_TEST_GROUP === 'pending-all') {
+  if (process.env.RR_UI_TEST_GROUP === 'notebook') {
+    for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}
+  } else if (process.env.RR_UI_TEST_GROUP === 'find') {
+    for (const width of [1200,620]) await runFindTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'pending-all') {
     for (const width of [1200,620]) {await runPendingAllTests(width);await runQuickReviewTests(width);}
   } else if (process.env.RR_UI_TEST_GROUP === 'header') {
     for (const width of [1200,845,620]) {await runHeaderStabilityTests(width);await runUnifiedTests(width);}
@@ -3332,6 +4189,8 @@ async function main() {
   } else if (process.env.RR_UI_TEST_GROUP === 'multicursor') {
     for (const width of [1600, 620]) {await runMulticursorTests(width);await runEditorDecisionTests(width);}
   } else {
+    for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}
+    for (const width of [1200,620]) await runFindTests(width);
     for (const width of [1200,620]) await runPendingAllTests(width);
     await runDefaultLayoutTests();
     await runLayoutTests();

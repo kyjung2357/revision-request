@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderAccepted, computeHunks, type Decision } from '../src/core';
-import { resolveRequest, type RequestEntry, type RevisionRequest } from '../src/request';
+import { parseRequestDocument, resolveRequest, type RequestEntry, type RevisionRequest } from '../src/request';
 import { createTrackedReview, rebaseTrackedReview, transitionTrackedReview, reconfigureTrackedReview,
-  projectTrackedReview, validateTrackedReview, type TrackedReview } from '../src/reviewRebase';
+  projectTrackedReview, refreshPendingOriginal, validateTrackedReview, type TrackedReview } from '../src/reviewRebase';
 const entry = (line: number, before: string | null, after: string | null, status: Decision = 'pending'): RequestEntry => ({line, before, after, status});
 function fixture(text: string, entries: RequestEntry[]) {
   const request: RevisionRequest = {path: 'sample.tex', request: entries};
@@ -19,6 +19,18 @@ function consistent(review: TrackedReview) {
   assert.deepEqual(computeHunks(projection.file), projection.hunks);
   return projection;
 }
+
+test('projected line numbers follow the proposed text across pending, resolved and rebased hunks', () => {
+  const {tracked} = fixture('head\r\none\r\ntwo\r\nthree\r\nfour\r\nfive', [
+    entry(2, null, 'A\nB'), entry(3, 'two', null), entry(4, 'three', 'THREE', 'ignored'),
+    entry(5, 'four', 'FOUR\nmore', 'accepted'), entry(6, 'five', 'FIVE')
+  ]);
+  const review = rebaseTrackedReview(tracked, 'pre\r\nhead\r\none\r\ntwo\r\nthree\r\nFOUR\r\nmore\r\nfive');
+  const projected = consistent(review);
+  assert.deepEqual(projected.hunks.map(h => [h.oldStart, h.newStart]), [[3, 3], [4, 6], [5, 6], [6, 7], [8, 9]]);
+  const append = fixture('one', [entry(2, null, 'two'), entry(2, null, 'three')]);
+  assert.deepEqual(consistent(append.tracked).hunks.map(h => h.newStart), [2, 3]);
+});
 
 test('unrelated saved edits update positions and survive a later Accept without changing original hunk identity', () => {
   const {tracked, ids} = fixture('intro\nold\ntail\n', [entry(2, 'old', 'new')]);
@@ -238,4 +250,84 @@ test('a large review maps many gray edits without scanning the whole source for 
     assert.equal(hunk.before, rows[index * 3 + 1] + '\n');
   });
   assert.equal(accept(rebased, ids[499]!).text, saved.replace(rows[1498]! + '\n', 'Proposed row 499.\n'));
+});
+
+
+test('refreshing a pending original keeps the displayed proposal, current source and other decisions', () => {
+  const baseline = '\uFEFFIntro\r\noriginal = old;\r\nContext\r\nsecond old\r\nContext two\r\naccepted old';
+  const {tracked, request, ids} = fixture(baseline, [
+    {...entry(2, 'old', 'new'), reason: 'Keep this reason.'},
+    entry(4, 'second old', 'second proposal'),
+    entry(6, 'accepted old', 'accepted result', 'accepted')
+  ]);
+  const source = '\uFEFFIntro\r\nmanual original = edited;\r\nContext\r\nsecond manual\r\nManual context two\r\naccepted result';
+  const conflicted = rebaseTrackedReview(tracked, source);
+  const raw = JSON.stringify(request, null, 2).replace(/\n/g, '\r\n');
+  const result = refreshPendingOriginal(raw, baseline, conflicted, ids[0]!);
+  const saved = parseRequestDocument(result.text);
+  assert.equal(result.tracking.text, source);
+  assert.equal(result.baseline, baseline.replace('original = old;', 'manual original = edited;'));
+  assert.deepEqual(saved.request[0], {...entry(2, 'manual original = edited;', 'original = new;'), reason: 'Keep this reason.'});
+  assert.deepEqual(saved.request.slice(1), request.request.slice(1));
+  assert.ok(!/[^\r]\n/.test(result.text), 'The request keeps its CRLF layout.');
+  assert.equal(result.tracking.entries[0]!.conflict, undefined);
+  assert.equal(result.tracking.entries[1]!.conflict, conflicted.entries[1]!.conflict);
+  assert.equal(result.tracking.entries[2]!.decision, 'accepted');
+  const accepted = accept(result.tracking, result.tracking.entries[0]!.hunk.id);
+  assert.equal(accepted.text, source.replace('manual original = edited;', 'original = new;'));
+  const reverted = undo(accepted, result.tracking.entries[0]!.hunk.id);
+  assert.equal(reverted.text, source, 'Undo restores the manually updated original.');
+  assert.equal(undo(reverted, result.tracking.entries[2]!.hunk.id).text, source.replace('accepted result', 'accepted old'));
+});
+
+test('refresh can expand a precisely located original block and shifts the later stored line numbers', () => {
+  const baseline = 'intro\nold\nseparator\nother\n';
+  const {tracked, request, ids} = fixture(baseline, [entry(4, 'other', 'OTHER', 'accepted'), entry(2, 'old', 'proposal')]);
+  const source = 'intro\nmanual one\nmanual two\nseparator\nOTHER\n';
+  const result = refreshPendingOriginal(JSON.stringify(request), baseline, rebaseTrackedReview(tracked, source), ids[0]!);
+  assert.deepEqual(parseRequestDocument(result.text).request, [
+    entry(5, 'other', 'OTHER', 'accepted'), entry(2, 'manual one\nmanual two', 'proposal')
+  ]);
+  assert.equal(accept(result.tracking, result.tracking.entries[0]!.hunk.id).text, 'intro\nproposal\nseparator\nOTHER\n');
+});
+
+test('refresh removes a proposal already present in the source without accepting it', () => {
+  const baseline = 'intro\nold\nseparator\nother\n';
+  const {tracked, request, ids} = fixture(baseline, [entry(4, 'other', 'OTHER', 'ignored'), entry(2, 'old', 'proposal')]);
+  const source = 'intro\nproposal\nseparator\nother\n';
+  const result = refreshPendingOriginal(JSON.stringify(request), baseline, rebaseTrackedReview(tracked, source), ids[0]!);
+  assert.deepEqual(parseRequestDocument(result.text).request, [request.request[0]]);
+  assert.equal(result.tracking.text, source);
+  assert.equal(result.tracking.entries[0]!.decision, 'ignored');
+});
+
+test('refresh keeps a deletion and rejects an ambiguous or cross-block source edit', () => {
+  const baseline = 'head\nfirst\nsecond\ntail\n';
+  const {tracked, request, ids} = fixture(baseline, [entry(2, 'first', null), entry(3, 'second', 'SECOND')]);
+  const before = 'head\nfirst manual\nsecond\ntail\n';
+  const updated = refreshPendingOriginal(JSON.stringify(request), baseline, rebaseTrackedReview(tracked, before), ids[0]!);
+  assert.deepEqual(parseRequestDocument(updated.text).request[0], entry(2, 'first manual', null));
+  assert.equal(accept(updated.tracking, updated.tracking.entries[0]!.hunk.id).text, 'head\nsecond\ntail\n');
+  const crossed = rebaseTrackedReview(tracked, 'head\ncombined\ntail\n');
+  for (const id of ids) assert.throws(() => refreshPendingOriginal(JSON.stringify(request), baseline, crossed, id), /cannot be located safely/);
+
+  const repeated = 'same\nsame\ntail\n';
+  const ambiguous = fixture(repeated, [entry(1, 'same', 'new')]);
+  const conflicting = rebaseTrackedReview(ambiguous.tracked, 'same\ntail\n');
+  assert.throws(() => refreshPendingOriginal(JSON.stringify(ambiguous.request), repeated, conflicting, ambiguous.ids[0]!), /cannot be located safely/);
+});
+
+test('refresh can clear a sticky conflict when the original bytes were restored', () => {
+  const baseline = 'head\nold\ntail\n';
+  const {tracked, request, ids} = fixture(baseline, [entry(2, 'old', 'proposal')]);
+  const raw = JSON.stringify(request);
+  assert.equal(refreshPendingOriginal(raw, baseline, tracked, ids[0]!).tracking, tracked);
+  const conflicting = rebaseTrackedReview(tracked, 'head\nchanged\ntail\n');
+  const restored = rebaseTrackedReview(conflicting, baseline);
+  assert.ok(restored.entries[0]!.conflict);
+  const result = refreshPendingOriginal(raw, baseline, restored, ids[0]!);
+  assert.equal(result.text, raw);
+  assert.equal(result.baseline, baseline);
+  assert.equal(result.tracking.text, baseline);
+  assert.equal(result.tracking.entries[0]!.conflict, undefined);
 });

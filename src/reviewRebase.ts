@@ -1,8 +1,9 @@
 import { diffArrays } from 'diff';
 import { computeHunks, renderAccepted, type Decision, type Hunk, type RequestFile } from './core';
+import { parseRequestDocument, patchRequestOriginalBlock, resolveRequest } from './request';
 
 const MAX_BYTES = 5 * 1024 * 1024;
-const CONFLICT = 'The original changed inside this pending block. Review a fresh proposal or ignore this change.';
+const CONFLICT = 'The original changed inside this pending block. Refresh its original, ignore the change, or create a fresh request.';
 const AMBIGUOUS = 'The current position of this change is ambiguous after an original edit.';
 const UNDO_BLOCKED = 'This part of the original was edited directly after the decision. Undo is unavailable.';
 
@@ -137,24 +138,29 @@ function mappedRange(entry: TrackedEntry, edits: Edit[]): [number, number] {
   const start = point(entry.start, edits, true);
   return [start, Math.max(start, point(entry.end, edits, entry.start === entry.end))];
 }
-/** Adopt saved external edits while keeping the original proposal and decisions immutable. */
-export function rebaseTrackedReview(value: TrackedReview, currentText: string, timeBudgetMs = 200): TrackedReview {
-  const review = validateTrackedReview(value); checkText(currentText);
-  if (review.text === currentText) return review;
-  if (review.text.startsWith('\uFEFF') !== currentText.startsWith('\uFEFF')) throw new Error('The original UTF-8 BOM changed. Create a fresh request.');
-  const offset = review.text.startsWith('\uFEFF') ? 1 : 0;
-  const before = physicalLines(review.text.slice(offset)), after = physicalLines(currentText.slice(offset));
+function compareSourceEdits(previousText: string, currentText: string, timeBudgetMs: number) {
+  if (previousText.startsWith('\uFEFF') !== currentText.startsWith('\uFEFF')) throw new Error('The original UTF-8 BOM changed. Create a fresh request.');
+  const offset = previousText.startsWith('\uFEFF') ? 1 : 0;
+  const before = physicalLines(previousText.slice(offset)), after = physicalLines(currentText.slice(offset));
   const deadline = Date.now() + Math.max(0, timeBudgetMs);
   const addBom = (edit: Edit): Edit => ({oldStart: edit.oldStart + offset, oldEnd: edit.oldEnd + offset, newStart: edit.newStart + offset, newEnd: edit.newEnd + offset});
   const edits = editsFromDiff(before, after, deadline - Date.now()).map(addBom);
   // A reversed comparison chooses the opposite alignment of repeated equal lines.
   // Disagreeing coordinates are not sufficient evidence for an automatic rebase.
-  const oldLength = review.text.length - offset, newLength = currentText.length - offset;
+  const oldLength = previousText.length - offset, newLength = currentText.length - offset;
   const reverse = editsFromDiff([...before].reverse(), [...after].reverse(), deadline - Date.now()).map(edit => addBom({
     oldStart: oldLength - edit.oldEnd, oldEnd: oldLength - edit.oldStart,
     newStart: newLength - edit.newEnd, newEnd: newLength - edit.newStart
   })).reverse();
-  let previousEnd = offset;
+  return {edits, reverse};
+}
+
+/** Adopt saved external edits while keeping the original proposal and decisions immutable. */
+export function rebaseTrackedReview(value: TrackedReview, currentText: string, timeBudgetMs = 200): TrackedReview {
+  const review = validateTrackedReview(value); checkText(currentText);
+  if (review.text === currentText) return review;
+  const {edits, reverse} = compareSourceEdits(review.text, currentText, timeBudgetMs);
+  let previousEnd = review.text.startsWith('\uFEFF') ? 1 : 0;
   review.entries = review.entries.map(entry => {
     let [start, end] = mappedRange(entry, edits);
     const alternate = mappedRange(entry, reverse);
@@ -226,6 +232,62 @@ export function reconfigureTrackedReview(value: TrackedReview, file: RequestFile
   }
   return transitionTrackedReview({...review, entries}, decisions);
 }
+/** Use the current source for one pending block after proving both of its boundaries. */
+export function refreshPendingOriginal(text: string, baseline: string, tracking: TrackedReview, hunkId: string):
+  {text: string; baseline: string; tracking: TrackedReview} {
+  const current = validateTrackedReview(tracking);
+  const selected = current.entries.find(entry => entry.hunk.id === hunkId);
+  if (!selected || selected.decision !== 'pending' || !selected.hunk.oldLines) throw new Error('Only an original block of a pending change can be refreshed.');
+  if (!selected.conflict) return {text, baseline, tracking};
+
+  const request = parseRequestDocument(text);
+  const previous = resolveRequest(request, '', baseline);
+  const expected = createTrackedReview(previous.file, previous.decisions);
+  const anchor = expected.entries.find(entry => entry.hunk.id === hunkId);
+  const selectedIndex = previous.entryIndexByHunkId[hunkId];
+  const unclear = 'The current original block cannot be located safely. Create a fresh request.';
+  if (!anchor || anchor.decision !== 'pending' || selectedIndex === undefined || current.path !== request.path || selected.start === selected.end) {
+    throw new Error(unclear);
+  }
+  const {edits, reverse} = compareSourceEdits(expected.text, current.text, 200);
+  for (const alignment of [edits, reverse]) {
+    const [start, end] = mappedRange(anchor, alignment);
+    if (start !== selected.start || end !== selected.end || alignment.some(edit =>
+      edit.oldStart < anchor.end && edit.oldEnd > anchor.start &&
+      (edit.oldStart < anchor.start || edit.oldEnd > anchor.end))) {
+      throw new Error(unclear);
+    }
+  }
+
+  const savedBlock = current.text.slice(selected.start, selected.end);
+  const oldBlock = anchor.hunk;
+  const nextBaseline = baseline.slice(0, oldBlock.start) + savedBlock + baseline.slice(oldBlock.end);
+  const before = savedBlock.replace(/\r\n|\r/g, '\n').replace(/\n$/, '');
+  const after = request.request[selectedIndex]!.after === null ? null : oldBlock.draftAfter;
+  if (after === undefined) throw new Error('The proposed text is unavailable. Reopen the request before refreshing.');
+  const updated = patchRequestOriginalBlock(text, selectedIndex, oldBlock.oldLines, countLines(savedBlock), before, after);
+  const next = resolveRequest(parseRequestDocument(updated), '', nextBaseline);
+  const removed = before === after;
+  const oldByIndex = new Map(current.entries.map(entry => [previous.entryIndexByHunkId[entry.hunk.id], entry]));
+  const entries = next.hunks.map(hunk => {
+    const index = next.entryIndexByHunkId[hunk.id]!;
+    const oldIndex = removed && index >= selectedIndex ? index + 1 : index;
+    const entry = oldByIndex.get(oldIndex);
+    if (!entry || next.decisions[hunk.id] !== entry.decision) throw new Error('Refreshing this block would change another review decision.');
+    if (oldIndex === selectedIndex) {
+      if (hunk.start !== oldBlock.start || hunk.before !== savedBlock || hunk.draftAfter !== oldBlock.draftAfter) {
+        throw new Error(unclear);
+      }
+      return {...entry, hunk, conflict: undefined};
+    }
+    if (hunk.before !== entry.hunk.before || hunk.after !== entry.hunk.after) {
+      throw new Error('Refreshing this block would change another proposal. Create a fresh request.');
+    }
+    return {...entry, hunk};
+  });
+  return {text: updated, baseline: nextBaseline, tracking: validateTrackedReview({...current, entries})};
+}
+
 function lineStarts(text: string): number[] {
   const starts = [0];
   for (const match of text.matchAll(/\r\n|\r|\n/g)) starts.push(match.index + match[0].length);
@@ -254,5 +316,14 @@ export function projectTrackedReview(value: TrackedReview): TrackedProjection {
   });
   const decisions = Object.fromEntries(hunks.map(hunk => [hunk.id, hunk.decision]));
   const after = renderAccepted(review.text, hunks, Object.fromEntries(hunks.map(hunk => [hunk.id, 'accepted' as Decision])));
+  const proposedStarts = lineStarts(after);
+  let offset = 0;
+  for (const hunk of hunks) {
+    // An append to an unterminated line owns the separator before its first
+    // displayed row. All other rows start at the projected hunk boundary.
+    const separator = hunk.displayAfter === undefined ? 0 : hunk.after.length - hunk.displayAfter.length;
+    hunk.newStart = upperBound(proposedStarts, hunk.start + offset + separator, value => value);
+    offset += hunk.after.length - hunk.before.length;
+  }
   return {file: {path: review.path, before: review.text, after, reviewHunks: hunks}, hunks, decisions};
 }

@@ -7,6 +7,10 @@ description: Create .rr proposals and check their review status with the Revisio
 
 Create reviewable proposals for existing UTF-8 text files while keeping the target unchanged. The user normally reviews them with Accept, Ignore, and Undo in VS Code.
 
+Keep one `.rr` per original in the workspace. Before creating a proposal, check the original's `existingRequestPaths` from `rr_read_target`. With an older host, list workspace requests and check their target paths and the intended output. For direct authoring, inspect the saved `path` in workspace `.rr` files, even in other folders or under another filename. A retained, completed request still counts.
+
+If a request exists or creation returns `REQUEST_EXISTS`, tell the user the existing path and ask whether to keep it or revise that same request. Wait for their answer. When several already exist, show all known paths and ask which one to keep. Do not overwrite, append to, move or delete requests without the user's choice, or create a second copy under a new name.
+
 ## Create a proposal through MCP
 
 1. Call `rr_diagnose` to check the selected workspace and compatibility warnings, then `rr_get_format` (or read `rr://format`) for the running adapter's current format. The live format takes precedence over this installed skill's cached reference. Read any diagnostic warnings and confirm required features against the live format; a release-number difference alone does not mean a feature is unsupported. Follow the recovery step when the required capability is missing or cannot be verified.
@@ -22,7 +26,7 @@ Create reviewable proposals for existing UTF-8 text files while keeping the targ
    - `after: null` deletes the whole original block, so `before` contains its complete lines with LF separators and no final physical line ending.
    - `""` means empty text; both values cannot be null.
    - `reason` is optional. Omit it or use `""` unless an explanation helps the reviewer. Do not generate reasons for every entry by default. Saved line endings and the BOM are preserved separately.
-4. Call `rr_create_request` with `path`, the returned hash as `expectedHash`, a fresh `clientRequestId`, and `request: [{line, before, after, reason?}]`. Do not send `time` or `status`; the server supplies them. Retry the same ID only with the identical payload. Inspect an existing request instead of overwriting it.
+4. Call `rr_create_request` with `path`, the returned hash as `expectedHash`, a fresh `clientRequestId`, and `request: [{line, before, after, reason?}]`. Do not send `time` or `status`; the server supplies them. Retry the same ID only with the identical payload.
 5. Call `rr_open_preview` with the returned `requestId` to hand off the proposal. It opens at the first pending change. Report the proposal as pending and identify the target/request. Creating or opening it is not acceptance.
 6. Use `rr_get_request_status` later when review results are needed; do not repeatedly reopen the preview to poll, because reopening moves it to the first pending change. Report returned counts and stale/unavailable states accurately. A missing request file does not prove acceptance. User decisions keep the request ID stable, but edits to proposal content create a new generation; refresh discovery/status before acting on changed proposals.
 

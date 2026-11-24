@@ -103,6 +103,7 @@ test('Python RR automatically previews once per open source document, including 
   const {editor, uri, document} = setup(t); current.previewMode = 'once';
   editor.autoPreview({document}); await tick();
   assert.equal(current.attempts, 1);
+  assert.equal(current.created[0].webview.options.enableFindWidget, true);
   assert.match(current.created[0].webview.html, /data-request-uri="[^"]*inventory_report\.py\.rr"/);
   current.created[0].dispose();
   editor.autoPreview({document});
@@ -683,6 +684,50 @@ test('quick decisions acknowledge only the correlated completed operation and re
   assert.match(panel.webview.messages.find(item=>item.type==='state').error,/request changed/);
   assert.equal(panel.webview.messages.some(item=>item.type==='completionPrompt'),false);
 });
+test('Quick Review undo acknowledges the guarded operation before its final refresh', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0], gate = deferred(), calls = [];
+  service.undo = async (...args) => {calls.push(args); await gate.promise;};
+  const base = {type: 'undo', filePath: 'inventory_report.py', hunkId: 'reviewed', revision: 'current'};
+  const quick = {...base, decision: 'pending', quickDecisionId: 'undo-1'};
+  panel.webview.messages = [];
+  const undoing = receive(quick); await tick();
+  assert.deepEqual(calls, [[uri, base.filePath, base.hunkId, base.revision]]);
+  assert.deepEqual(panel.webview.messages, []);
+  gate.resolve(); await undoing;
+  assert.deepEqual(panel.webview.messages.map(item => item.type), ['quickDecisionResult', 'state']);
+  assert.deepEqual(panel.webview.messages[0], {type: 'quickDecisionResult', quickDecisionId: 'undo-1',
+    filePath: base.filePath, hunkId: base.hunkId, decision: 'pending', success: true, error: undefined});
+
+  panel.webview.messages = [];
+  await receive(base);
+  assert.deepEqual(panel.webview.messages.map(item => item.type), ['state'], 'Clicking the ordinary Undo button only refreshes the preview');
+
+  service.undo = async () => {throw Error('The source changed before undo.');};
+  panel.webview.messages = [];
+  await receive({...quick, quickDecisionId: 'undo-2'});
+  assert.deepEqual(panel.webview.messages.map(item => item.type), ['quickDecisionResult', 'state']);
+  assert.equal(panel.webview.messages[0].quickDecisionId, 'undo-2');
+  assert.equal(panel.webview.messages[0].success, false);
+  assert.match(panel.webview.messages[0].error, /source changed/);
+});
+
+test('invalid Quick Review undo messages cannot change any decisions', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri); await tick();
+  let calls = 0;
+  service.undo = async () => {calls++;};
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  const base = {type: 'undo', filePath: 'inventory_report.py', hunkId: 'reviewed', revision: 'now', decision: 'pending'};
+  for (const message of [...['', 42, 'a'.repeat(129)].map(quickDecisionId => ({...base, quickDecisionId})),
+    {...base, quickDecisionId: 'undo-1', decision: 'accepted'}, {...base, quickDecisionId: 'undo-1', decision: undefined}]) {
+    panel.webview.messages = [];
+    await receive(message);
+    assert.match(panel.webview.messages.find(item => item.type === 'state').error, /Invalid undo action/);
+  }
+  assert.equal(calls, 0);
+});
 test('malformed quick decisions cannot reach the review service', async t => {
   const {editor,uri,service} = setup(t);
   await editor.openPreview(uri); await tick();
@@ -825,6 +870,32 @@ test('normal opening jumps to first change after ready; focus and updates do not
   assert.equal(panel.webview.messages.filter(message => message.type === 'revealFirstChange').length, 2);
 });
 
+test('a retained preview requests layout on visibility or focus return without reading or navigating', async t => {
+  const {editor, uri} = setup(t);
+  await editor.openPreview(uri);
+  const panel = current.created[0];
+  const receive = [...panel.received.listeners][0];
+  await receive({type: 'ready'});
+  const messages = panel.webview.messages.length, reads = current.requests.length;
+  const setView = (active, visible) => {
+    panel.active = active;
+    panel.visible = visible;
+    panel.changed.fire({webviewPanel: panel});
+  };
+  setView(false, true); // A PDF in another group takes focus while the preview stays visible.
+  assert.equal(panel.webview.messages.length, messages);
+  setView(true, true);
+  setView(true, true); // Repeated view events do not trigger another measurement.
+  assert.deepEqual(panel.webview.messages.slice(messages), [{type: 'previewVisible'}]);
+  setView(false, false); // A PDF in the same group hides this preview.
+  setView(false, false);
+  setView(false, true); // A group can be visible before it receives focus.
+  setView(true, true);
+  await tick();
+  assert.deepEqual(panel.webview.messages.slice(messages), Array.from({length: 3}, () => ({type: 'previewVisible'})));
+  assert.equal(current.requests.length, reads);
+});
+
 test('an explicitly configured legacy true preserves once behavior without changing settings', async t => {
   const {editor, document} = setup(t); current.previewOnOpen = true;
   editor.autoPreview({document}); await tick();
@@ -881,6 +952,35 @@ for (const type of ['openTargetLine', 'openTargetPdf']) test(type + ' messages b
 });
 
 
+test('refresh original binds the block to its preview and accepts only its saved .rr revision', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri);
+  await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];
+  service.refreshOriginal = async (...args) => {calls.push(args);};
+  service.decide = async () => assert.fail('Refreshing the original must not choose a review decision');
+  const message = {type: 'refreshOriginal', filePath: 'inventory_report.py', hunkId: 'a'.repeat(24), rawRevision: 'b'.repeat(64)};
+
+  panel.webview.messages = [];
+  await receive(message);
+  assert.deepEqual(calls, [[uri, message.filePath, message.hunkId, message.rawRevision]]);
+  assert.deepEqual(panel.webview.messages.map(item => item.type), ['state']);
+
+  for (const malformed of [
+    {...message, hunkId: ''},
+    {...message, filePath: ''},
+    {...message, rawRevision: undefined},
+    {...message, revision: 'tracked-source-revision'},
+    {...message, path: 'other.rr'},
+    {...message, decision: 'accepted'},
+  ]) {
+    panel.webview.messages = [];
+    await receive(malformed);
+    assert.equal(calls.length, 1);
+    assert.match(panel.webview.messages.find(item => item.type === 'state')?.error || '', /Invalid.*refresh/i);
+  }
+});
+
 for (const edited of [false, true]) test('acceptThrough routes one inclusive-prefix action'+(edited?' with its current draft':''), async t => {
   const {editor,uri,service}=setup(t);await editor.openPreview(uri);await tick();
   const panel=current.created[0],receive=[...panel.received.listeners][0],calls=[];
@@ -921,6 +1021,45 @@ test('malformed acceptThrough ranges cannot reach file operations', async t => {
   ]){panel.webview.messages=[];await receive(message);assert.equal(panel.webview.messages.some(item=>item.type==='completionPrompt'),false);const error=panel.webview.messages.find(item=>item.type==='editResult')?.error||panel.webview.messages.find(item=>item.type==='state')?.error;assert.match(error,/Invalid acceptance range/);}
 });
 
+for (const decision of ['accepted', 'ignored', 'pending']) test('notebook line ' + decision + ' routes the bound action and refreshes before completion', async t => {
+  const {editor, uri, service} = setup(t); await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];
+  const completionPrompt = {completionId: 'notebook-done', revision: 'after-line', requestName: 'source.ipynb.rr'};
+  service.decide = service.decideNotebookCell = async () => assert.fail('A line action must use its dedicated atomic operation');
+  service.decideNotebookLine = async (...args) => {calls.push(args); return decision === 'pending' ? undefined : {completionPrompt};};
+  service.getState = async () => ({type: 'state', files: [], revision: 'after-line'});
+  panel.webview.messages = [];
+  await receive({type: 'decideNotebookLine', filePath: 'source.ipynb', groupId: 'cell', actionId: 'parent:line:1', decision, revision: 'before'});
+  assert.deepEqual(calls, [[uri, 'source.ipynb', 'cell', 'parent:line:1', decision, 'before']]);
+  assert.deepEqual(panel.webview.messages.map(message => message.type), decision === 'pending' ? ['state'] : ['state', 'completionPrompt']);
+});
+
+test('malformed notebook source-line messages cannot choose arbitrary entries or requests', async t => {
+  const {editor, uri, service} = setup(t); await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  service.decideNotebookLine = async () => assert.fail('Malformed notebook line action reached service');
+  const base = {type: 'decideNotebookLine', filePath: 'source.ipynb', groupId: 'cell', actionId: 'line', decision: 'accepted', revision: 'before'};
+  for (const message of [
+    {...base, filePath: ''}, {...base, groupId: ''}, {...base, actionId: ''}, {...base, actionId: 0},
+    {...base, revision: ''}, {...base, decision: 'apply'}, {...base, uri: 'file:///other.rr'},
+    {...base, hunkIds: ['arbitrary']}, {...base, split: {parentId: 'other', childIndex: 20}}, {...base, quickDecisionId: 'unexpected'}
+  ]) {
+    panel.webview.messages = []; await receive(message);
+    assert.match(panel.webview.messages.find(item => item.type === 'state')?.error || '', /Invalid notebook source-line action/);
+    assert.equal(panel.webview.messages.some(item => item.type === 'completionPrompt'), false);
+  }
+});
+
+test('notebook source-line failures refresh with an error and no completion prompt', async t => {
+  const {editor, uri, service} = setup(t); await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  service.decideNotebookLine = async () => {throw Error('The notebook line changed.');};
+  panel.webview.messages = [];
+  await receive({type: 'decideNotebookLine', filePath: 'source.ipynb', groupId: 'cell', actionId: 'line', decision: 'accepted', revision: 'before'});
+  assert.match(panel.webview.messages.find(item => item.type === 'state')?.error || '', /line changed/);
+  assert.equal(panel.webview.messages.some(item => item.type === 'completionPrompt'), false);
+});
+
 
 for (const type of ['generateReviewPdf', 'regenerateReviewPdf', 'importPdfReview', 'applyPdfReview']) test(type + ' binds the PDF action to its preview request and refreshes after completion', async t => {
   const {editor, uri, service} = setup(t); await editor.openPreview(uri); await tick();
@@ -933,7 +1072,7 @@ for (const type of ['generateReviewPdf', 'regenerateReviewPdf', 'importPdfReview
   panel.webview.messages = [];
   await receive({type, revision: 'before-pdf', ...(type === 'applyPdfReview' ? {pdfHash: 'a'.repeat(64)} : {})});
   const expected = type === 'applyPdfReview' ? ['apply', uri, 'before-pdf', 'a'.repeat(64)]
-    : type === 'importPdfReview' ? ['import', uri, 'before-pdf'] : ['generate', uri, 'before-pdf', type === 'regenerateReviewPdf'];
+    : type === 'importPdfReview' ? ['import', uri, 'before-pdf'] : ['generate', uri, 'before-pdf'];
   assert.deepEqual(calls, [expected]);
   assert.deepEqual(panel.webview.messages.map(item => item.type), ['importPdfReview', 'applyPdfReview'].includes(type) ? ['state', 'completionPrompt'] : ['state']);
 });

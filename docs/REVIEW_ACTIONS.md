@@ -6,11 +6,23 @@ The preview defaults to unified view, with removed text followed by proposed tex
 
 Opening a request or using **Open Preview** moves to its first pending change, starting with the removed rows in unified view. A request with none pending starts at the top. Ordinary Accept, Ignore, Undo, and refreshes preserve your place. Reopening preserves an unsaved draft but does not leave a hidden editor or old decision button focused.
 
-The 15px scrollbar marks pending changes in red and green. Click a marker to jump to it, or drag its thumb to scroll. In side-by-side view, drag the divider immediately left of the scrollbar to resize the columns; double-click it to restore equal widths. Both code areas keep the same wrapping width.
+Press **Ctrl+F** (**Cmd+F** on macOS) to search the original and proposed text in either layout. In the search box, **Enter** moves to the next match, **Shift+Enter** moves to the previous match, and **Esc** closes the search.
+
+The 15px scrollbar marks pending removals in red and additions in green. Accepted blocks keep only a green marker and ignored blocks keep only a red one. Undo restores the pending markers. Click a marker to jump to its block, or drag the thumb to scroll. In side-by-side view, drag the divider immediately left of the scrollbar to resize the columns; double-click it to restore equal widths. Both code areas keep the same wrapping width.
 
 **TeX** on the first removed row opens the actual source file at the start of that change. **PDF** uses that same source location for LaTeX Workshop forward SyncTeX, even when the preview has focus. PDF navigation requires a trusted workspace, LaTeX Workshop, and a compiled PDF with SyncTeX data. It opens the existing PDF without starting a build and, with the default tab viewer, brings the PDF to the front after forwarding, including when TeX and PDF share one editor group. Other file types show **Source** in place of TeX, and PDF is disabled.
 
 Earlier accepted changes and tracked manual insertions and deletions are included when locating the current line. Both buttons work in either layout and while editing a proposal; they do not apply or discard the draft. Insertions without original rows have no navigation buttons. Unsaved source edits must be saved or undone first; navigation is unavailable for a conflicting or unverifiable entry.
+
+## Notebook review
+
+For `.ipynb.rr` requests, both layouts keep the notebook cell view: Markdown and math are rendered alongside code, saved text output, and saved graphs. Python `.py` files continue to use the regular text review.
+
+Each independently reviewable changed source line has **Accept**, **Ignore**, and **Undo** controls. A line decision applies or undoes only that source change and preserves the other decisions in that cell. Accepting, ignoring, or undoing a source change may safely split an eligible multiline entry; opening the preview never does. The cell header's **Accept all in this cell** and **Ignore all in this cell** decide only its remaining pending changes; they do not replace earlier accepted or ignored decisions.
+
+Whole-cell additions and deletions remain atomic. Inseparable JSON changes can link multiple cells into one decision. A multiline JSON chunk that cannot be split safely, or several decoded source lines stored in one JSON string on a single physical line, can remain a block with one decision. The [notebook authoring rules](FORMAT.md#structure) explain how separate source JSON lines support individual decisions without changing the request schema.
+
+The preview does not run cells. It shows outputs saved in the notebook and labels unchanged saved output when the proposed code differs from the original.
 
 ## Edit the original during review
 
@@ -22,6 +34,8 @@ Once the extension has verified a local review, you can edit the original direct
 | An accepted or ignored area | Keep the manual text and its decision badge; disable Undo for that entry. |
 | A pending original block, its insertion anchor, or an ambiguous location | Mark that entry as conflicting. Accept, proposal editing, Keep original as comments, and source/PDF navigation are unavailable for it. Other entries remain reviewable. |
 
+On a pending change with original text, click **Refresh original** beside **PDF** to use the latest saved text as that block’s baseline. The proposal stays pending with the same proposed text, and its `.rr` entry is updated. If the saved text already matches the proposal, the entry is removed. Refresh requires a verified local review and a block whose boundaries can be mapped safely. Later Undo restores the refreshed baseline.
+
 The complete original block of a pending entry is protected, including common characters without stronger highlights. Manually typing the proposed result does not mark the entry Accepted. Ignore can discard a conflicting proposal without changing your current source. Accept all is unavailable while any pending conflict remains; Ignore all still discards all pending proposals. Quick Review stops at a conflict instead of silently skipping or deciding it. Conflicts remain pending and do not trigger completion cleanup.
 
 Unsaved original edits pause application until saved or undone. Source changes also invalidate older review actions; the extension checks the latest source again immediately before writing. A prior local review record is required for automatic tracking. A newly received request still uses exact line and fragment validation, and a mismatch is not automatically relocated.
@@ -32,7 +46,8 @@ Click proposed code to edit it in place, in either layout. Multiline blocks rema
 
 | Control | Result |
 | --- | --- |
-| **Click outside the code** | Save the edited proposal to the `.rr` file and return to review. Click a line number, row margin, or another row; clicking inside the code still moves the cursor. The original stays unchanged until Accept. |
+| **Click another pending proposal** | Save any edits to the current proposal and continue typing in the clicked proposal. |
+| **Finish editing**, or click a line number, row margin, or unchanged text | Return to review. If you edited the proposal, the preview saves it to the `.rr` file. Choose **Accept** to apply it to the original. |
 | **Accept** | Apply and save the current edited proposal to the original, with no separate Save step. |
 | **Ctrl+Enter** / **Cmd+Enter** | Accept from the editor. Change or disable this with `revisionRequest.acceptShortcut` in [Settings](SETTINGS.md). |
 | **Ignore** | Discard the draft and ignore that proposal without changing the original. |
@@ -62,7 +77,7 @@ For example, replacing `old` with `new` in a LaTeX sentence produces:
 The value is new.
 ```
 
-The action edits the pending draft in either layout. Click outside the code to save the proposal and return to review; **Accept** applies it to the original. You can edit the result, discard unsaved changes with Escape, or undo the transformation with the editor undo shortcut.
+The action edits the pending draft in either layout. Click another pending proposal to continue editing there, or click a row margin to return to review. Both save the edited proposal. **Accept** applies it to the original. You can edit the result, discard unsaved changes with Escape, or undo the transformation with the editor undo shortcut.
 
 | File type | Comment syntax |
 | --- | --- |
@@ -84,11 +99,12 @@ Quick Review starts off when a preview is created or reloaded. While off, the bu
 | --- | --- |
 | **Left** or **Right arrow** | Toggle between Accept and Ignore; both arrows cycle between those two choices. The **⋯** menu is excluded. |
 | **Tab** | Execute the selected decision. After it succeeds, select Accept on the next pending change and center that block in the viewport. For a block taller than the viewport, center its proposed action row. Scrolling stops at the file boundaries. |
-| **Escape** | Close an open menu or explanation first; otherwise turn Quick Review off. |
+| **Ctrl+Z** (**Cmd+Z** on macOS) | Return the last individual Accept or Ignore in this Quick Review session to pending and focus its Accept button. Press again to undo earlier decisions in reverse order. Inside a proposal editor, this shortcut undoes typing. |
+| **Escape** | Turn Quick Review off. |
 
 Enabling the mode selects Accept for the first visible or nearest pending block. Opening a request through the sidebar starts at the first pending change. Toggling the current preview does not reset it to the beginning.
 
-Mouse review remains available. Quick Review pauses on a conflicting item; use its Ignore action or review another item explicitly. Keys pause while a menu, explanation, confirmation, or code editor is active; editing uses its configured Accept shortcut. A decision must finish before another can run. A failed decision keeps the same selection, and finishing all pending changes turns the mode off.
+Clicking in the preview, activating a control with Enter or Space, editing a proposal, or switching the comparison layout exits Quick Review. The selected action still runs. On a conflicting item, use an arrow to select Ignore and Tab to apply it. A decision must finish before another can run. A failed decision keeps the same selection. After the last decision, you can still undo it while the request is open, including at the deletion prompt. Exiting Quick Review or reloading the preview clears this shortcut’s history.
 
 ## Portable PDF review
 

@@ -33,7 +33,7 @@ class Panel {
   dispose() {if (!this.disposed) {this.disposed = true; void this.closed.fire();}}
 }
 let current;
-const vscode = {Uri, workspace: {
+const vscode = {Uri, window: {showErrorMessage(message) {current.errors.push(message);}}, workspace: {
   get isTrusted() {return current.trusted;},
   getWorkspaceFolder(uri) {
     if (current.claimEveryPath) return {uri: current.workspace};
@@ -59,11 +59,15 @@ async function setup(t, options = {}) {
   fs.mkdirSync(scratch, {recursive: true});
   const folder = fs.mkdtempSync(path.join(scratch, 'host-')), workspace = path.join(folder, 'workspace');
   fs.mkdirSync(workspace);
-  current = {workspace: Uri.file(workspace), trusted: options.trusted !== false};
+  current = {workspace: Uri.file(workspace), trusted: options.trusted !== false, errors: []};
   const uri = Uri.joinPath(current.workspace, 'sample.tex.rr.pdf'), panel = new Panel(), changed = [];
   const store = {
-    state: snapshot(), loads: [], saves: [], flushes: [],
-    async load(filename) {this.loads.push(filename); return this.onLoad ? this.onLoad(filename) : this.state;},
+    state: snapshot(), loads: [], knownHashes: [], saves: [], flushes: [],
+    async load(filename, knownPdfHash) {
+      this.loads.push(filename); this.knownHashes.push(knownPdfHash);
+      const latest = this.onLoad ? await this.onLoad(filename) : this.state;
+      return latest.review.pdfHash === knownPdfHash ? undefined : latest;
+    },
     async saveDecision(...args) {
       this.saves.push(args);
       if (this.onSave) return this.onSave(...args);
@@ -86,7 +90,7 @@ async function setup(t, options = {}) {
 test('ready loads the document bytes, verified manifest and existing choices into a local-only webview', async t => {
   const {panel, store, uri, messages} = await setup(t);
   assert.equal(PDF_REVIEW_VIEW, 'revisionRequest.pdfReview');
-  assert.deepEqual(store.loads, [uri.fsPath, uri.fsPath]);
+  assert.deepEqual(store.loads, [uri.fsPath], 'Only one parser is needed to open the review');
   assert.equal(messages('pdfState').length, 1);
   const state = messages('pdfState')[0];
   assert.deepEqual(Buffer.from(state.base64, 'base64'), store.state.bytes);
@@ -115,6 +119,43 @@ test('Accept up to here forwards only a validated true flag', async t => {
   const {panel, store, uri, choice} = await setup(t);
   await panel.send(choice({through: true}));
   assert.deepEqual(store.saves, [[uri.fsPath, A, 'change-0', 'accepted', true]]);
+});
+
+test('closing during rapid choices drains their host queue before import', async t => {
+  const {editor, store, panel, uri, choice} = await setup(t);
+  const write = deferred();
+  store.onSave = async (_file, hash, id, decision) => {
+    assert.equal(hash, store.state.review.pdfHash);
+    if (id === 'change-0') await write.promise;
+    store.state = snapshot(hash === A ? B : C, {...store.state.review.decisions, [id]: decision});
+    return store.state;
+  };
+  const first = panel.send(choice()), second = panel.send(choice({sequence: 2, afterSequence: 1, entryId: 'change-1', decision: 'accepted'}));
+  panel.dispose();
+  let flushed = false;
+  const flushing = editor.flush(uri).then(() => {flushed = true;});
+  await until(() => store.saves.length === 1);
+  assert.equal(flushed, false);
+  write.resolve();
+  await Promise.all([first, second, flushing]);
+  assert.deepEqual(store.saves.map(([, hash]) => hash), [A, B]);
+  assert.deepEqual(store.state.review.decisions, {'change-0': 'accepted', 'change-1': 'accepted'});
+});
+
+test('a failed queued choice blocks later writes and import after the tab closes', async t => {
+  const {editor, store, panel, uri, choice} = await setup(t);
+  const write = deferred();
+  store.onSave = () => write.promise;
+  const first = panel.send(choice()), second = panel.send(choice({sequence: 2, afterSequence: 1, entryId: 'change-1'}));
+  panel.dispose();
+  const flushing = assert.rejects(editor.flush(uri), /PDF changed externally/);
+  await until(() => store.saves.length === 1);
+  write.reject(new Error('PDF changed externally'));
+  await Promise.all([first, second, flushing]);
+  assert.equal(store.saves.length, 1);
+  assert.deepEqual(store.flushes, []);
+  assert.equal(current.errors.length, 1);
+  await assert.rejects(editor.flush(uri), /PDF changed externally/);
 });
 
 test('forged metadata, unsupported fields and malformed decisions cannot choose a path or reach the store', async t => {
@@ -242,11 +283,11 @@ test('own save watcher events cannot replace the client state or reset existing 
   const saving = panel.send(choice());
   await until(() => store.saves.length === 1);
   editor.pdfChanged(uri); await sleep(130);
-  assert.equal(store.loads.length, 2, 'Do not reload in the middle of a save');
+  assert.equal(store.loads.length, 1, 'Do not reload in the middle of a save');
   store.state = snapshot(B, {'change-0': 'accepted', 'change-1': 'ignored'});
   write.resolve(store.state); await saving;
   editor.pdfChanged(uri); await sleep(150);
-  assert.equal(store.loads.length, 3, 'A late watcher event checks the saved hash');
+  assert.deepEqual(store.knownHashes, [undefined, B], 'A late watcher event checks the saved hash');
   assert.equal(messages('pdfState').length, 1, 'An own-save hash must not repaint or replace the client queue');
   store.state = snapshot(C, {'change-0': 'ignored', 'change-1': 'ignored'});
   editor.pdfChanged(uri); await until(() => messages('pdfState').length === 2);
@@ -258,7 +299,7 @@ test('a load begun before a completed save cannot overwrite the new acknowledged
   const loading = deferred(), oldSnapshot = store.state;
   store.onLoad = () => loading.promise;
   editor.pdfChanged(uri);
-  await until(() => store.loads.length === 3);
+  await until(() => store.loads.length === 2);
   await panel.send(choice());
   assert.equal(messages('pdfSaved')[0].pdfHash, B);
   loading.resolve(oldSnapshot); await sleep(20);
@@ -267,15 +308,29 @@ test('a load begun before a completed save cannot overwrite the new acknowledged
   assert.equal(messages('pdfSaved').length, 2, 'The next choice must use the new acknowledged hash');
 });
 
+test('a second external change during a pending watcher read is checked after it settles', async t => {
+  const {editor, store, uri, messages} = await setup(t);
+  const loading = deferred();
+  store.onLoad = () => loading.promise;
+  editor.pdfChanged(uri);
+  await until(() => store.loads.length === 2);
+  store.state = snapshot(C);
+  editor.pdfChanged(uri); await sleep(140);
+  delete store.onLoad;
+  loading.resolve(snapshot(A));
+  await until(() => messages('pdfState').length === 2);
+  assert.equal(messages('pdfState')[1].pdfHash, C);
+});
+
 test('dispose suppresses late load responses and cancels scheduled watcher reloads', async t => {
   const {editor, store, panel, uri, messages} = await setup(t, {ready: false});
   const loading = deferred(); store.onLoad = () => loading.promise;
   const ready = panel.send({type: 'ready'});
-  await until(() => store.loads.length === 2);
+  await until(() => store.loads.length === 1);
   editor.pdfChanged(uri); panel.dispose();
   loading.resolve(store.state); await ready; await sleep(130);
   assert.equal(messages('pdfState').length, 0);
-  assert.equal(store.loads.length, 2);
+  assert.equal(store.loads.length, 1);
 });
 
 test('only local RR PDFs inside the real workspace and outside Git metadata can be opened', async t => {
@@ -295,7 +350,7 @@ test('only local RR PDFs inside the real workspace and outside Git metadata can 
 test('a failed stale load cannot hide a successful save behind an obsolete PDF error', async t => {
   const {editor, store, panel, uri, messages, choice} = await setup(t);
   const loading = deferred(); store.onLoad = () => loading.promise;
-  editor.pdfChanged(uri); await until(() => store.loads.length === 3);
+  editor.pdfChanged(uri); await until(() => store.loads.length === 2);
   await panel.send(choice());
   loading.reject(new Error('Obsolete load failed')); await sleep(20);
   assert.equal(messages('pdfSaved')[0].pdfHash, B);
