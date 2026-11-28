@@ -43,6 +43,9 @@
   let overview = null;
   let scrollFrame = 0;
   let layoutDeferred = false;
+  let previewSuspended = false;
+  let layoutRecovery = null;
+  let measuredLayout = null;
   let observedScroll;
   const layoutObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(updateLayout) : null;
   let fontMetricKey = null;
@@ -1605,11 +1608,17 @@
     if (quickPending) {active?.blur(); updateQuickPresentation();}
   }
   function canMeasure(scroll) {
-    return scroll && !document.hidden && scroll.clientWidth > 0 && scroll.clientHeight > 0;
+    return scroll && !previewSuspended && !document.hidden && scroll.clientWidth > 0 && scroll.clientHeight > 0;
   }
-  function captureViewport() {
+  function captureViewport(navigation = false) {
     const scroll = root.querySelector('[data-scroll-area]');
-    if (!canMeasure(scroll) || layoutDeferred || !viewRows.length) return; // Keep the last visible row while the tab is hidden.
+    if (!canMeasure(scroll) || layoutDeferred || (layoutRecovery && !navigation) || !viewRows.length) return;
+    if (measuredLayout && (measuredLayout.scroll !== scroll || measuredLayout.width !== scroll.clientWidth || measuredLayout.height !== scroll.clientHeight)) {
+      // Layout has changed but its observer may not have fired yet. Do not save
+      // an anchor from temporarily rewrapped rows over the last readable one.
+      layoutDeferred = true;
+      return;
+    }
     const top = scroll.getBoundingClientRect().top;
     let lo = 0, hi = viewRows.length;
     while (lo < hi) {
@@ -1661,7 +1670,7 @@
       quickFocusRequested = Boolean(item);
       quickScrollRequested = false;
     }
-    captureViewport();
+    captureViewport(true);
     updateOverviewThumb();
   }
   function onComparisonScroll() {
@@ -1673,6 +1682,7 @@
   function updateOverviewThumb() {
     if (!overview) return;
     const {scroll, rail, thumb} = overview;
+    if (!canMeasure(scroll) || !rail.clientHeight) return;
     const max = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
     const height = rail.clientHeight;
     const thumbHeight = Math.min(height, Math.max(24, height * scroll.clientHeight / Math.max(1, scroll.scrollHeight)));
@@ -1919,6 +1929,7 @@
       layoutDeferred = true;
       return;
     }
+    if (measuredLayout && (measuredLayout.scroll !== scroll || measuredLayout.width !== scroll.clientWidth || measuredLayout.height !== scroll.clientHeight)) layoutDeferred = true;
     const documentView = root.querySelector('.paired-document');
     if (documentView) {
       const style = getComputedStyle(documentView);
@@ -1933,11 +1944,57 @@
       }
     }
     applySplit();
+    measuredLayout = {scroll, width: scroll.clientWidth, height: scroll.clientHeight};
     if (layoutDeferred) {
       layoutDeferred = false;
       restoreViewport();
       revealFirstChange();
     }
+  }
+  function cancelLayoutRecovery() {
+    if (!layoutRecovery) return;
+    clearTimeout(layoutRecovery.timer);
+    cancelAnimationFrame(layoutRecovery.frame);
+    layoutRecovery = null;
+  }
+  function suspendLayout() {
+    if (previewSuspended) return;
+    captureEditor(); captureViewport(); saveViewState();
+    cancelLayoutRecovery();
+    previewSuspended = true;
+    layoutDeferred = true;
+  }
+  function recoverLayout() {
+    cancelLayoutRecovery();
+    previewSuspended = false;
+    layoutDeferred = true;
+    const recovery = layoutRecovery = {timer: 0, frame: 0, step: 0};
+    // A retained iframe can receive visibility/focus before its actual size.
+    // ResizeObserver is not guaranteed to notify again after it resumes. Retry
+    // for a bounded interval, retaining the last readable row, not temporary geometry.
+    const delays = [0, 40, 80, 160, 320, 640];
+    const schedule = () => {
+      recovery.timer = setTimeout(() => {
+        if (layoutRecovery !== recovery) return;
+        recovery.frame = requestAnimationFrame(() => {
+          if (layoutRecovery !== recovery) return;
+          updateLayout();
+          if (canMeasure(root.querySelector('[data-scroll-area]'))) {
+            restoreViewport(); revealFirstChange(); refreshOverview();
+          }
+          if (++recovery.step < delays.length) schedule();
+          else {
+            cancelLayoutRecovery(); captureViewport(); saveViewState();
+          }
+        });
+      }, delays[recovery.step]);
+    };
+    schedule();
+  }
+  function endLayoutRecoveryForInput() {
+    if (!layoutRecovery) return;
+    cancelLayoutRecovery();
+    updateLayout(); captureViewport(); saveViewState();
   }
   function observeComparison(scroll) {
     if (scroll === observedScroll) return;
@@ -2268,7 +2325,11 @@
     const message = event.data;
     if (!message) return;
     if (message.type === 'previewVisible') {
-      requestAnimationFrame(updateLayout);
+      recoverLayout();
+      return;
+    }
+    if (message.type === 'previewHidden') {
+      suspendLayout();
       return;
     }
     if (message.type === 'revealFirstChange') {
@@ -2513,8 +2574,14 @@
     if (control && !control.disabled) decide({type:'decide',filePath:quickSelection.filePath,hunkId:quickSelection.hunkId,decision:quickSelection.decision});
   });
   window.addEventListener('blur', () => endSplitDrag(true, false));
-  window.addEventListener('pagehide', () => { if (pdfGenerationTimer !== null) clearInterval(pdfGenerationTimer); endSplitDrag(false, false); captureEditor(); captureViewport(); saveViewState(); });
-  document.addEventListener('visibilitychange', updateLayout);
+  window.addEventListener('pagehide', () => { if (pdfGenerationTimer !== null) clearInterval(pdfGenerationTimer); endSplitDrag(false, false); suspendLayout(); });
+  window.addEventListener('pageshow', () => { if (state) recoverLayout(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) suspendLayout(); else recoverLayout();
+  });
+  for (const event of ['pointerdown', 'wheel', 'keydown']) {
+    window.addEventListener(event, endLayoutRecoveryForInput, {capture: true, passive: true});
+  }
   window.addEventListener('resize', updateLayout);
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { fontMetricKey = null; updateLayout(); });
   post({type:'quickReviewState',enabled:false,initial:true});

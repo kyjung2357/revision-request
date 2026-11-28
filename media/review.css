@@ -30,7 +30,7 @@ button { font: inherit; }
 button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--rr-focus); outline-offset: -2px; }
 button:disabled { cursor: not-allowed; opacity: .45; }
 h1, h2, h3, p { margin: 0; }
-#app, .review-app { height: 100vh; }
+html, body, #app, .review-app { width: 100%; height: 100%; }
 .review-app { position: relative; display: flex; flex-direction: column; min-width: 360px; }
 .summary, .file-actions, .inline-actions { display: flex; align-items: center; }
 .diff-pair, .diff-row { display: grid; grid-template-columns: minmax(0, var(--rr-left-width, 50%)) minmax(0, 1fr); align-items: stretch; }
@@ -68,6 +68,9 @@ h1, h2, h3, p { margin: 0; }
 .button-ghost:hover:not(:disabled) { color: var(--rr-fg); background: var(--rr-hover); }
 .comparison-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
 .comparison-scroll { min-width: 0; overflow-y: auto; overflow-x: hidden; flex: 1; min-height: 0; padding: 8px 0 24px; scrollbar-width: none; overflow-anchor: none; }
+/* Give retained webviews a definite viewport instead of sizing the scroll box
+   from the temporarily wrapped document while an editor tab is hidden. */
+.comparison-body > .comparison-scroll { position: absolute; inset: 0; }
 .paired-document { font-family: var(--vscode-editor-font-family, Consolas, monospace); font-size: var(--rr-code-font-size); line-height: var(--rr-row-height); tab-size: 4; }
 .code-side { display: grid; grid-template-columns: 46px 20px var(--rr-code-width, minmax(0, 1fr)) minmax(0, 1fr); min-width: 0; min-height: var(--rr-row-height); line-height: var(--rr-row-height); }
 .code-side.right, .code-side.with-original-action { grid-template-columns: 46px 20px var(--rr-code-width, minmax(0, 1fr)) minmax(0, 1fr) var(--rr-action-gutter); }
@@ -185,7 +188,7 @@ h1, h2, h3, p { margin: 0; }
 .change-scrollbar-thumb { position: absolute; z-index: 1; top: 0; left: 0; width: 100%; background: var(--vscode-scrollbarSlider-background, #79797966); border: 1px solid var(--vscode-scrollbarSlider-hoverBackground, #aaa8); border-radius: 2px; cursor: grab; }
 .change-scrollbar-thumb:hover { background: var(--vscode-scrollbarSlider-hoverBackground, #aaa8); }
 .change-scrollbar-thumb:active { cursor: grabbing; }
-.change-scrollbar-marker { position: absolute; width: 50%; min-height: 3px; cursor: pointer; }
+.change-scrollbar-marker { position: absolute; z-index: 2; width: 50%; min-height: 3px; cursor: pointer; }
 .change-scrollbar-marker.removed { left: 0; background: var(--rr-red); }
 .change-scrollbar-marker.added { right: 0; background: var(--rr-green); }
 .change-scrollbar-marker:hover { filter: brightness(1.35); }

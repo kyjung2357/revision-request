@@ -3,6 +3,7 @@ import test from 'node:test';
 import {computeInlineChanges, computeFileInlineChanges, type Decision} from '../src/core';
 import {resolveRequest, type RequestEntry} from '../src/request';
 import {createInlineDiffContext} from '../src/inlineDiffContext';
+import {inlineDiffRulesFor, inlineComparisonKeys} from '../src/inlineDiffRules';
 
 const changed = (segments: Array<{text: string; changed: boolean}>) => segments.filter(part => part.changed).map(part => part.text);
 function check(path: string | undefined, before: string, after: string, oldChanged: string[], newChanged: string[]) {
@@ -14,6 +15,68 @@ function check(path: string | undefined, before: string, after: string, oldChang
   assert.deepEqual(changed(rows[0]!.after), newChanged, path + ': ' + after);
 }
 const entry = (line: number, before: string | null, after: string | null): RequestEntry => ({line, before, after, status: 'pending'});
+
+test('TeX review wrappers do not mark the retained formula as added or borrow a later closing delimiter', () => {
+  const before = String.raw`& {\color{blue} \sout{$7.105\times10^{-15}$}$1.043\times10^{-2}$}`;
+  const after = String.raw`& $7.105\times10^{-15}$`;
+  const removed = [String.raw`{\color{blue} \sout{`, String.raw`}$1.043\times10^{-2}$}`];
+  for (const target of ['paper.tex', 'paper.ltx', 'paper.LaTeX']) {
+    check(target, before, after, removed, []);
+    check(target, after, before, [], removed);
+  }
+});
+
+test('TeX nested wrappers preserve identical argument groups and math boundaries in both directions', () => {
+  const examples: [string, string, string[]][] = [
+    [String.raw`\sout{\frac{x+y}{2}}`, String.raw`\frac{x+y}{2}`, [String.raw`\sout{`, '}']],
+    [String.raw`\textbf{\emph{value}}`, 'value', [String.raw`\textbf{\emph{`, '}}']],
+    [String.raw`\sout{$x + y$}`, '$x + y$', [String.raw`\sout{`, '}']],
+    [String.raw`\sout{$$x+y$$}`, '$$x+y$$', [String.raw`\sout{`, '}']],
+    [String.raw`\sout{\$7.105}`, String.raw`\$7.105`, [String.raw`\sout{`, '}']],
+  ];
+  for (const [before, after, removed] of examples) {
+    check('paper.tex', before, after, removed, []);
+    check('paper.tex', after, before, [], removed);
+  }
+});
+
+test('TeX repeated formulas keep complete matching boundaries without swallowing neighbors', () => {
+  check('paper.tex', '$x$ + $x$', '$x$', [' + $x$'], []);
+  check('paper.tex', '$x^{12}$ + $x^{13}$', '$x^{13}$', ['$x^{12}$ + '], []);
+  check('paper.tex', '$blue$ blue', '$blue$', [' blue'], []);
+  check('paper.tex', '$$x+y$$', '$x+y$', ['$$', '$$'], ['$', '$']);
+  check('paper.tex', '$(x - y)$', '$(x + y)$', ['-'], ['+']);
+  check('paper.tex', '(x + y)', '(x + f(y))', [], ['f(', ')']);
+});
+
+test('TeX partial or malformed groups retain every character without fabricating a math group', () => {
+  const rules = inlineDiffRulesFor('paper.tex');
+  for (const before of [String.raw`\sout{$x + y}`, '$([x)}', String.raw`\$x`, '$$x$']) {
+    const after = before.replace('x', 'y');
+    const row = computeInlineChanges({before, after}, 1000, 'paper.tex')[0]!;
+    assert.equal(row.before.map(part => part.text).join(''), before);
+    assert.equal(row.after.map(part => part.text).join(''), after);
+    assert.ok(changed(row.before).join('').includes('x'));
+    assert.ok(changed(row.after).join('').includes('y'));
+    assert.ok(!(rules.tokenize(before).balancedGroups ?? []).some(group =>
+      rules.tokenize(before).tokens[group.open]!.text.startsWith('$')));
+  }
+});
+
+test('TeX group anchors handle deep nesting iteratively and keep timeout fallback', () => {
+  const before = '{'.repeat(1500) + '$x^{12}$' + '}'.repeat(1500);
+  const after = '$x^{12}$';
+  const rules = inlineDiffRulesFor('paper.tex');
+  const a = rules.tokenize(before), b = rules.tokenize(after);
+  const [aKeys, bKeys] = inlineComparisonKeys(a, b);
+  assert.equal(aKeys.length, a.tokens.length);
+  assert.equal(bKeys.length, b.tokens.length);
+  assert.deepEqual(aKeys.slice(1500, aKeys.length - 1500), bKeys);
+  const row = computeInlineChanges({before, after}, 0, 'paper.tex')[0]!;
+  assert.deepEqual(changed(row.before), [before]);
+  assert.deepEqual(changed(row.after), [after]);
+});
+
 function review(path: string, source: string, entries: RequestEntry[], statuses: Decision[] = []) {
   const resolved = resolveRequest({path, request: entries}, source);
   const decisions = Object.fromEntries(resolved.hunks.map((hunk, i) => [hunk.id, statuses[i] ?? 'pending']));

@@ -1866,6 +1866,77 @@ async function runOpenNavigationTests(width) {
   await quickToggle(false);await resetFixture(width);if((await unifiedSnapshot()).unified)await toggleLayout();
 }
 
+async function runRetainedLayoutTests(width) {
+  const injected = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {source: `
+    const NativeObserver = window.ResizeObserver;
+    window.ResizeObserver = class extends NativeObserver {
+      constructor(callback) { super((...args) => { if (!window.__suppressLayoutSignals) callback(...args); }); }
+    };
+  `});
+  try {
+    for (const unified of [false, true]) for (const intermediate of ['hidden', 'small']) {
+      await runTest(width+'px '+(unified?'unified':'side-by-side')+': retained preview recovers after an early '+intermediate+' notification without another resize event', async () => {
+        await freshOpeningFixture(width, unified, openingFixture('examples/manuscript.tex'));
+        await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop=3900'); await settle();
+        const before = await viewportSnapshot();
+        const geometry = () => cdp.evaluate(`(() => {
+          const scroll=document.querySelector('[data-scroll-area]'),rail=document.querySelector('.change-scrollbar'),thumb=rail.querySelector('.change-scrollbar-thumb');
+          const code=scroll.querySelector('.right.context .code-source');
+          return {code:code.getBoundingClientRect().width,rail:rail.clientHeight,thumb:thumb.getBoundingClientRect().height,total:scroll.scrollHeight,height:scroll.clientHeight,markers:[...rail.querySelectorAll('.change-scrollbar-marker')].map(node=>({top:parseFloat(node.style.top),height:parseFloat(node.style.height)}))};
+        })()`);
+        const initial = await geometry();
+        await cdp.evaluate(`(() => {
+          window.__suppressLayoutSignals=true;
+          window.dispatchEvent(new MessageEvent('message',{data:{type:'previewHidden'}}));
+          const pane=document.querySelector('.comparison-body');
+          pane.style.width='350px';pane.style.flex='0 0 32px';
+          ${intermediate === 'hidden' ? "document.getElementById('app').style.display='none';window.__setReview(window.__review);" : ''}
+          window.dispatchEvent(new MessageEvent('message',{data:{type:'previewVisible'}}));
+        })()`);
+        await delay(120); // The host notification precedes the actual retained-webview size.
+        await cdp.evaluate(`(() => {const pane=document.querySelector('.comparison-body');pane.style.removeProperty('width');pane.style.removeProperty('flex');document.getElementById('app').style.display='';})()`);
+        await delay(700); await settle();
+        const restored=await geometry();
+        assert.ok(Math.abs(restored.code-initial.code)<1, 'Full source width is restored without another host/resize event: '+JSON.stringify({initial,restored}));
+        assert.ok(Math.abs(restored.total-initial.total)<2, 'All document rows return to their original wrapping');
+        assert.ok(Math.abs(restored.thumb-initial.thumb)<1, 'Thumb uses the restored viewport, not a hidden or temporary size');
+        assert.deepEqual(restored.markers,initial.markers, 'Minimap markers are remeasured after resuming');
+        await assertViewportPreserved(before);
+        await cdp.evaluate('window.__suppressLayoutSignals=false');
+      });
+    }
+  } finally {
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument',{identifier:injected.identifier});
+    await cdp.evaluate('window.__suppressLayoutSignals=false');
+  }
+}
+
+async function runCoveredOverviewTests(width) {
+  for (const unified of [false,true]) {
+    await resetFixture(width); if ((await unifiedSnapshot()).unified!==unified) await toggleLayout();
+    await runTest(width+'px '+(unified?'unified':'side-by-side')+': Accept and Ignore markers remain visible and clickable over the scrollbar thumb', async () => {
+      await cdp.evaluate('document.documentElement.style.setProperty("--vscode-scrollbarSlider-background","#222222");document.documentElement.style.setProperty("--vscode-scrollbarSlider-hoverBackground","#333333")');
+      for (const [decision,kind] of [['accept','added'],['ignore','removed']]) {
+        await clickDecision('grow',decision);
+        await cdp.evaluate(`(() => {const scroll=document.querySelector('[data-scroll-area]'),block=document.querySelector('[data-overview-hunk="grow"]');scroll.scrollTop+=block.getBoundingClientRect().top-scroll.getBoundingClientRect().top-scroll.clientHeight/2;})()`); await settle();
+        const snap=await overviewSnapshot(), markers=snap.markers.filter(node=>node.id==='grow');
+        assert.deepEqual(markers.map(node=>node.kind),[kind]);
+        const marker=markers[0], y=Math.max(marker.rect.y,snap.thumb.y)+1;
+        assert.ok(y<Math.min(marker.rect.bottom,snap.thumb.bottom),'The resolved marker overlaps the thumb');
+        const point={x:marker.rect.x+marker.rect.width/2,y};
+        assert.equal(await cdp.evaluate('document.elementFromPoint('+point.x+','+point.y+').dataset.overviewTarget'),'grow','The marker must paint above even an opaque thumb');
+        await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+        await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point}); await settle();
+        const offset=await cdp.evaluate('document.querySelector("[data-overview-hunk=grow]").getBoundingClientRect().top-document.querySelector("[data-scroll-area]").getBoundingClientRect().top');
+        assert.ok(Math.abs(offset-40)<1.1,'A covered marker still jumps to its reviewed change');
+        await clickUndo('grow');
+        assert.deepEqual((await overviewSnapshot()).markers.filter(node=>node.id==='grow').map(node=>node.kind),['removed','added']);
+      }
+      await cdp.evaluate('document.documentElement.style.removeProperty("--vscode-scrollbarSlider-background");document.documentElement.style.removeProperty("--vscode-scrollbarSlider-hoverBackground")');
+    });
+  }
+}
+
 function assertHeaderRows(view, requireSingleRow = false, split = false) {
   const first=view.badges[0],actions=[view.toggle,...view.bulk];
   assert.ok(Math.abs(first.y-view.row.y)<.7,'The header starts with populated content, without a blank row');
@@ -4150,7 +4221,11 @@ async function main() {
   const url = await startServer();
   console.log('Browser: ' + executable); console.log('Artifacts: ' + runDir);
   await startBrowser(executable, url);
-  if (process.env.RR_UI_TEST_GROUP === 'notebook') {
+  if (process.env.RR_UI_TEST_GROUP === 'retained-layout') {
+    for (const width of [1200,620]) await runRetainedLayoutTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'covered-overview') {
+    for (const width of [1200,620]) await runCoveredOverviewTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'notebook') {
     for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}
   } else if (process.env.RR_UI_TEST_GROUP === 'find') {
     for (const width of [1200,620]) await runFindTests(width);
@@ -4189,6 +4264,7 @@ async function main() {
   } else if (process.env.RR_UI_TEST_GROUP === 'multicursor') {
     for (const width of [1600, 620]) {await runMulticursorTests(width);await runEditorDecisionTests(width);}
   } else {
+    for (const width of [1200,620]) {await runRetainedLayoutTests(width);await runCoveredOverviewTests(width);}
     for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}
     for (const width of [1200,620]) await runFindTests(width);
     for (const width of [1200,620]) await runPendingAllTests(width);

@@ -1887,6 +1887,8 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
         // A PDF in another editor group can take focus without hiding this preview.
         if (visible && (!panelWasVisible || (active && !panelWasActive))) {
           void panel.webview.postMessage({type: 'previewVisible'});
+        } else if (!visible && panelWasVisible) {
+          void panel.webview.postMessage({type: 'previewHidden'});
         }
         panelWasVisible = visible;
         panelWasActive = active;
@@ -1935,6 +1937,8 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
           actionError = undefined; pdfActionError = undefined;
           switch (message.type) {
             case 'ready':
+              // Reloads can miss the hide event sent to the previous webview context.
+              if (!panel.visible) await panel.webview.postMessage({type: 'previewHidden'});
               this.readyCount++;
               this.quickReview.get(panel)!.ready = true;
               {

@@ -6,7 +6,8 @@ export interface InlineToken { text: string; start: number; end: number; delimit
 export interface InlineHighlight { text: string; changed: boolean }
 export interface InlineHighlightPair { before: InlineHighlight[]; after: InlineHighlight[] }
 interface AtomicGroup { open: number; atom: number; close: number }
-export interface InlineTokenization { tokens: InlineToken[]; groups: AtomicGroup[] }
+interface BalancedGroup { open: number; close: number }
+export interface InlineTokenization { tokens: InlineToken[]; groups: AtomicGroup[]; balancedGroups?: BalancedGroup[] }
 export interface InlineTokenizer { tokenize(text: string): InlineTokenization }
 export interface InlineDiffRules extends InlineTokenizer { createTokenizer?(): InlineTokenizer }
 
@@ -23,31 +24,38 @@ function singleAtom(text: string): boolean {
   const iterator = graphemes.segment(text)[Symbol.iterator]();
   return !iterator.next().done && Boolean(iterator.next().done);
 }
-const closing: Record<string, string> = {'(': ')', '[': ']', '{': '}'};
+const closing: Record<string, string> = {'(': ')', '[': ']', '{': '}', '$': '$', '$$': '$$'};
 const texRules: InlineDiffRules = {
   tokenize(text) {
     // Retain whitespace-delimited chunks between commands and literal delimiters.
     // Thus i+1 is one chunk, whereas x - y consists of three chunks.
-    const tokens = tokensFrom(text, /\\(?:[A-Za-z]+|[\s\S])?|[()[\]{}]|[^\s\\()[\]{}]+/gu);
-    const stack: number[] = [], groups: AtomicGroup[] = [];
+    const tokens = tokensFrom(text, /\\(?:[A-Za-z]+|[\s\S])?|\$\$?|[()[\]{}]|[^\s\\()[\]{}$]+/gu);
+    const stack: number[] = [];
+    const groups: AtomicGroup[] = [], balancedGroups: BalancedGroup[] = [];
     for (let index = 0; index < tokens.length; index++) {
       const token = tokens[index]!;
-      if (Object.hasOwn(closing, token.text)) {stack.push(index); continue;}
-      if (![')', ']', '}'].includes(token.text)) continue;
+      const math = token.text === '$' || token.text === '$$';
+      const top = stack.at(-1);
+      if (Object.hasOwn(closing, token.text) && !(math && top !== undefined && tokens[top]!.text === token.text)) {
+        stack.push(index); continue;
+      }
+      if (!math && ![')', ']', '}'].includes(token.text)) continue;
       const openIndex = stack.pop();
       if (openIndex === undefined || closing[tokens[openIndex]!.text] !== token.text) {
         // Malformed nesting must not pair delimiters across the mismatch.
         stack.length = 0; continue;
       }
       tokens[openIndex]!.delimiterDepth = token.delimiterDepth = stack.length;
+      balancedGroups.push({open: openIndex, close: index});
       // Exactly one token between the delimiters; nesting cannot swallow an inner group.
-      if (index !== openIndex + 2) continue;
+      // Math boundaries anchor matches but never expand a changed atom to the whole formula.
+      if (math || index !== openIndex + 2) continue;
       const atom = tokens[openIndex + 1]!;
       if (!singleAtom(atom.text)) continue;
       if (/\S/u.test(text.slice(tokens[openIndex]!.end, atom.start)) || /\S/u.test(text.slice(atom.end, token.start))) continue;
       groups.push({open: openIndex, atom: openIndex + 1, close: index});
     }
-    return {tokens, groups};
+    return {tokens, groups, balancedGroups};
   }
 };
 
@@ -73,16 +81,48 @@ export function inlineDiffRulesFor(targetPath?: string): InlineDiffRules {
   return plainRules;
 }
 
-/** Anchor identical atoms before diffing; keep whitespace outside the comparison keys. */
+/** Intern group structure bottom-up, visiting each direct child once (no quadratic nested slices). */
+function balancedGroupIds(side: InlineTokenization, identities: Map<string, number>): Map<number, number> {
+  const groups = side.balancedGroups ?? [];
+  const byOpen = new Map(groups.map(group => [group.open, group]));
+  const ids = new Map<number, number>();
+  // Tokenizers emit completed groups in closing order, so child IDs already exist.
+  for (const group of groups) {
+    const parts: Array<string | number> = [side.tokens[group.open]!.text];
+    for (let index = group.open + 1; index < group.close; index++) {
+      const child = byOpen.get(index);
+      if (child && child.close < group.close) {
+        parts.push(ids.get(index)!); index = child.close;
+      } else parts.push(side.tokens[index]!.text);
+    }
+    parts.push(side.tokens[group.close]!.text);
+    const key = JSON.stringify(parts);
+    let id = identities.get(key);
+    if (id === undefined) {id = identities.size; identities.set(key, id);}
+    ids.set(group.open, id);
+  }
+  return ids;
+}
+
+/** Anchor identical groups before diffing; keep whitespace outside the comparison keys. */
 export function inlineComparisonKeys(before: InlineTokenization, after: InlineTokenization): [string[], string[]] {
+  const identities = new Map<string, number>();
+  const oldGroups = balancedGroupIds(before, identities), newGroups = balancedGroupIds(after, identities);
+  const oldIds = new Set(oldGroups.values()), newIds = new Set(newGroups.values());
   const identity = (side: InlineTokenization, group: AtomicGroup) => JSON.stringify([
     side.tokens[group.open]!.text, side.tokens[group.atom]!.text, side.tokens[group.close]!.text
   ]);
   const beforeAtoms = new Set(before.groups.map(group => identity(before, group)));
   const afterAtoms = new Set(after.groups.map(group => identity(after, group)));
-  const keys = (side: InlineTokenization, other: Set<string>) => {
+  const keys = (side: InlineTokenization, own: Map<number, number>, otherIds: Set<number>, other: Set<string>) => {
     const result = side.tokens.map(token => token.delimiterDepth === undefined
       ? JSON.stringify(['text', token.text]) : JSON.stringify(['delimiter', token.delimiterDepth, token.text]));
+    for (const group of side.balancedGroups ?? []) {
+      const id = own.get(group.open)!;
+      if (!otherIds.has(id)) continue;
+      result[group.open] = JSON.stringify(['group', id, 'open']);
+      result[group.close] = JSON.stringify(['group', id, 'close']);
+    }
     for (const group of side.groups) {
       const atom = identity(side, group);
       if (!other.has(atom)) continue;
@@ -92,7 +132,7 @@ export function inlineComparisonKeys(before: InlineTokenization, after: InlineTo
     }
     return result;
   };
-  return [keys(before, afterAtoms), keys(after, beforeAtoms)];
+  return [keys(before, oldGroups, newIds, afterAtoms), keys(after, newGroups, oldIds, beforeAtoms)];
 }
 
 function changedNonWhitespace(segments: readonly InlineHighlight[], start: number, end: number): boolean {

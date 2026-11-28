@@ -892,8 +892,20 @@ test('a retained preview requests layout on visibility or focus return without r
   setView(false, true); // A group can be visible before it receives focus.
   setView(true, true);
   await tick();
-  assert.deepEqual(panel.webview.messages.slice(messages), Array.from({length: 3}, () => ({type: 'previewVisible'})));
+  assert.deepEqual(panel.webview.messages.slice(messages), [
+    {type: 'previewVisible'}, {type: 'previewHidden'}, {type: 'previewVisible'}, {type: 'previewVisible'}
+  ]);
   assert.equal(current.requests.length, reads);
+});
+
+test('a webview reloaded while hidden receives its visibility before the initial review state', async t => {
+  const {editor, uri} = setup(t);
+  await editor.openPreview(uri);
+  const panel = current.created[0]; panel.visible = false; panel.active = false;
+  panel.webview.messages.length = 0;
+  await [...panel.received.listeners][0]({type: 'ready'});
+  assert.equal(panel.webview.messages[0].type, 'previewHidden');
+  assert.ok(panel.webview.messages.some(message => message.type === 'state'));
 });
 
 test('an explicitly configured legacy true preserves once behavior without changing settings', async t => {

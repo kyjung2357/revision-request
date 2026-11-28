@@ -43,6 +43,18 @@ test('every edit rebuilds Python, JavaScript and Markdown context from the full 
   }
 });
 
+test('live TeX edits preserve a formula when its formatting wrappers are removed', () => {
+  const before = String.raw`& {\color{blue} \sout{$7.105\times10^{-15}$}$1.043\times10^{-2}$}`;
+  const draft = String.raw`& $7.105\times10^{-15}$`;
+  const value = input({path: 'paper.tex', before: before + '\n', draft});
+  const row = compute(value, 1000)[0]!;
+  assert.deepEqual(changed(row.before), [String.raw`{\color{blue} \sout{`, String.raw`}$1.043\times10^{-2}$}`]);
+  assert.deepEqual(row.after, [{text: draft, changed: false}]);
+  const restored = compute({...value, draft: before}, 1000)[0]!;
+  assert.deepEqual(changed(restored.before), []);
+  assert.deepEqual(changed(restored.after), []);
+});
+
 test('visible sides retain distinct grammar after earlier proposal decisions', () => {
   for (const [target, left, right] of [
     ['README.md', '~~~unknown\n', '~~~python\n'],
@@ -94,4 +106,9 @@ test('browser IIFE exposes the shared engine without Node globals or built-in im
   runInNewContext(bundle.outputFiles[0]!.text, global);
   assert.equal(typeof global.RRHighlight?.compute, 'function');
   assert.deepEqual(JSON.parse(JSON.stringify(global.RRHighlight!.compute(input()))), compute(input(), 1000));
+  const tex = input({path: 'paper.tex', before: String.raw`\sout{$x^{12}$}` + '\n', draft: '$x^{12}$'});
+  const actual = JSON.parse(JSON.stringify(global.RRHighlight!.compute(tex, 1000)));
+  assert.deepEqual(actual, compute(tex, 1000));
+  assert.deepEqual(changed(actual[0].before), [String.raw`\sout{`, '}']);
+  assert.deepEqual(changed(actual[0].after), []);
 });
