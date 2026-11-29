@@ -200,10 +200,32 @@ async function findRoot(input:LatexReviewPdfInput):Promise<string>{
   return matches[0]!;
 }
 
-async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,snapshot:string,assets:string,frozenInputs:Map<string,Buffer>,allowedInputs?:ReadonlySet<string>):Promise<string>{
+async function readEpsConversion(file:string,eps:Buffer,maximum:number):Promise<{file:string;bytes:Buffer}> {
+  const converted=file.replace(/\.eps$/i,'-eps-converted-to.pdf');
+  const hint='EPS figure "'+path.basename(file)+'" needs a current "'+path.basename(converted)+'". Compile the original document to convert the figure, then generate the review PDF again.';
+  let epsStat, pdfStat;
+  try { [epsStat,pdfStat]=await Promise.all([fs.stat(file),fs.lstat(converted)]); }
+  catch(error) {if((error as NodeJS.ErrnoException).code==='ENOENT')throw new Error(hint);throw error;}
+  if(!pdfStat.isFile()||pdfStat.isSymbolicLink())throw new Error('The EPS conversion must be a regular, non-symbolic-link PDF: '+path.basename(converted));
+  if(pdfStat.mtimeMs<epsStat.mtimeMs)throw new Error(hint);
+  const bytes=await readBounded(converted,Math.min(MAX_PDF,maximum),'EPS conversion PDF');
+  if(bytes.subarray(0,5).toString('ascii')!=='%PDF-')throw new Error('Invalid EPS conversion PDF. '+hint);
+  // An image editor may save while the two snapshots are prepared. Do not pair
+  // a PDF with EPS bytes from a different revision or a partially written PDF.
+  const [currentEps,currentPdfStat]=await Promise.all([readBounded(file,eps.length,'EPS figure'),fs.lstat(converted)]);
+  if(!currentEps.equals(eps)||currentPdfStat.isSymbolicLink()||!currentPdfStat.isFile()||
+      currentPdfStat.dev!==pdfStat.dev||currentPdfStat.ino!==pdfStat.ino||currentPdfStat.size!==pdfStat.size||
+      currentPdfStat.mtimeMs!==pdfStat.mtimeMs||currentPdfStat.ctimeMs!==pdfStat.ctimeMs) {
+    throw new Error('The EPS figure or its conversion changed while preparing the review. Try again after saving.');
+  }
+  return {file:converted,bytes};
+}
+
+async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,snapshot:string,assets:string,frozenInputs:Map<string,Buffer>,epsConversions:Map<string,Buffer>,allowedInputs?:ReadonlySet<string>):Promise<string>{
   const queue=[root],done=new Map<string,string>(),graphicDirs:string[]=[];let total=0;
+  const assetPath=(file:string)=>path.join(assets,createHash('sha256').update(file).digest('hex').slice(0,16),path.basename(file).replace(/\.eps$/i,'-eps-converted-to.pdf'));
   const localPath=(file:string)=>path.join(snapshot,inside(input.workspaceRoot,file)?path.relative(input.workspaceRoot,file):path.join('_external',createHash('sha256').update(file).digest('hex').slice(0,16),path.basename(file)));
-  while(queue.length){const file=queue.shift()!;if(done.has(file))continue;if(allowedInputs&&!allowedInputs.has(file))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');if(done.size>=MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');
+  while(queue.length){const file=queue.shift()!;if(done.has(file))continue;if(allowedInputs&&!allowedInputs.has(file))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');if(done.size+epsConversions.size>=MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');
     // Share exact dependency bytes across both sides, even if the user edits a
     // root, macro, or asset while the disposable snapshots are being prepared.
     let raw:Buffer;
@@ -217,8 +239,22 @@ async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,
     }
     total+=raw.length;if(total>MAX_PROJECT)throw new Error('The LaTeX project exceeds the PDF review size limit.');
     const textFile=/\.(tex|ltx|latex|sty|cls|txt)$/i.test(file);let content=raw;
-    const destination=textFile?localPath(file):path.join(assets,createHash('sha256').update(file).digest('hex').slice(0,16),path.basename(file));done.set(file,destination);
-    if(textFile){let text=raw.toString('utf8');const refs=await references(text,file,path.dirname(root),graphicDirs);for(const ref of refs.sort((a,b)=>b.start-a.start)){if(allowedInputs&&!allowedInputs.has(ref.target))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');queue.push(ref.target);const target=/\.(tex|ltx|latex|sty|cls|txt)$/i.test(ref.target)?localPath(ref.target):path.join(assets,createHash('sha256').update(ref.target).digest('hex').slice(0,16),path.basename(ref.target));let replacement=texPath(path.relative(/\.(tex|ltx|latex|txt)$/i.test(ref.target)&&!/\.(sty|cls)$/i.test(file)?path.dirname(localPath(root)):path.dirname(assets),target));if(/\.(sty|cls|bst)$/i.test(ref.target))replacement=replacement.replace(/\.(sty|cls|bst)$/i,'');text=text.slice(0,ref.start)+replacement+text.slice(ref.end);}content=Buffer.from(text,'utf8');}
+    const destination=textFile?localPath(file):assetPath(file);done.set(file,destination);
+    if(/\.eps$/i.test(file)) {
+      // TeX runs with shell escape disabled. Reuse only a fresh conversion from
+      // the trusted original; never execute PostScript or enable shell escape.
+      let pdf=epsConversions.get(file);
+      if(!pdf) {
+        if(done.size+epsConversions.size>=MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');
+        const converted=await readEpsConversion(file,raw,MAX_PROJECT-total);
+        const key=await fs.realpath(converted.file),previous=frozenInputs.get(key);
+        if(previous&&!previous.equals(converted.bytes))throw new Error('The EPS conversion changed after it was copied for this review. Try again after saving.');
+        pdf=converted.bytes;epsConversions.set(file,pdf);frozenInputs.set(key,pdf);
+      }
+      total+=pdf.length;if(total>MAX_PROJECT)throw new Error('The LaTeX project exceeds the PDF review size limit.');
+      content=pdf;
+    }
+    if(textFile){let text=raw.toString('utf8');const refs=await references(text,file,path.dirname(root),graphicDirs);for(const ref of refs.sort((a,b)=>b.start-a.start)){if(allowedInputs&&!allowedInputs.has(ref.target))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');queue.push(ref.target);const target=/\.(tex|ltx|latex|sty|cls|txt)$/i.test(ref.target)?localPath(ref.target):assetPath(ref.target);let replacement=texPath(path.relative(/\.(tex|ltx|latex|txt)$/i.test(ref.target)&&!/\.(sty|cls)$/i.test(file)?path.dirname(localPath(root)):path.dirname(assets),target));if(/\.(sty|cls|bst)$/i.test(ref.target))replacement=replacement.replace(/\.(sty|cls|bst)$/i,'');text=text.slice(0,ref.start)+replacement+text.slice(ref.end);}content=Buffer.from(text,'utf8');}
     await fs.mkdir(path.dirname(destination),{recursive:true});await fs.writeFile(destination,content);
   }
   if(!done.has(input.targetPath))throw new Error('The selected LaTeX root does not include the request target.');
@@ -385,11 +421,11 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const normalized={...input,workspaceRoot:rootDir,targetPath:target};
   const marked=prepareReviewSources(input.source,input.entries),root=await findRoot(normalized);
   const rootBytes=root===target?Buffer.from(input.source,'utf8'):await readBounded(root,MAX_TEXT,'LaTeX root');
-  const frozenInputs=new Map<string,Buffer>([[root,rootBytes]]);
+  const frozenInputs=new Map<string,Buffer>([[root,rootBytes]]),epsConversions=new Map<string,Buffer>();
   const rootText=rootBytes.toString('utf8');
   if(/\\(?:newcommand|renewcommand|providecommand)\s*\{?\\DIF(?:add|del)/.test(rootText))throw new Error('An existing latexdiff document cannot be used as a fresh review source.');
-  const before=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.before),path.join(output,'before'),path.join(output,'assets'),frozenInputs);
-  const after=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.after),path.join(output,'after'),path.join(output,'assets'),frozenInputs,new Set([target,...frozenInputs.keys()]));
+  const before=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.before),path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions);
+  const after=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.after),path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,new Set([target,...frozenInputs.keys()]));
   const preamble=await fs.readFile(path.join(__dirname,'..','media','review-preamble.tex'),'utf8');
   await writeReviewComparison(before, after, output, preamble, input, onProgress);
   const program=/^\s*%\s*!TEX\s+(?:program|TS-program)\s*=\s*([\w-]+)/im.exec(rootText)?.[1]?.toLowerCase()??'pdflatex';

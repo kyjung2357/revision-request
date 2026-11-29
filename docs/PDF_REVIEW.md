@@ -34,6 +34,8 @@ Overleaf does not generate this review PDF. Its current [uploaded-PDF renderer](
 
 Install a LaTeX distribution with **latexdiff**, its Perl runtime, and the project's compiler on PATH. The generator supports pdfLaTeX, XeLaTeX, and LuaLaTeX root directives; bibliography processing also requires BibTeX or Biber when used. No tools or TeX packages are downloaded automatically.
 
+EPS figures require an existing `<name>-eps-converted-to.pdf` beside the EPS, at least as recent as the EPS file. If it is missing or older, compile the original document to update the conversion first. The review copy references that PDF directly; generation does not run an EPS converter or enable shell escape.
+
 The generator uses the TeX distribution's fast variant of latexdiff when a compatible diff tool is available. It compares auxiliary files and compiler warnings between passes to determine whether the document needs a third pass.
 
 The generator rebuilds the bibliography from the review copy when the project's bibliography database is available. When only a compiled bibliography (a `.bbl` file) is supplied, the generator uses it and reports this in the review preview.

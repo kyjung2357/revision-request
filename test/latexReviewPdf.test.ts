@@ -245,6 +245,133 @@ test('real subfile root resolves copied dependencies and leaves originals unchan
   assert.equal(result.anchors.length,1);assert.equal(await fs.readFile(target,'utf8'),source);assert.equal(await fs.readFile(path.join(workspace,'main.tex'),'utf8'),root);
 });
 
+const minimalEps = '%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\nnewpath 0 0 moveto 40 40 lineto stroke\nshowpage\n%%EOF\n';
+async function epsReviewFixture(twoFigures = false) {
+  const base=path.resolve('.codex-test-latex-review');await fs.mkdir(base,{recursive:true});
+  const workspace=await fs.mkdtemp(path.join(base,'eps-assets-')),target=path.join(workspace,'paper.tex');
+  const source=['\\documentclass{article}','\\usepackage{graphicx}',...(twoFigures?['\\graphicspath{{right/}}']:[]),'\\begin{document}',
+    'The old statement.',...twoFigures?['\\includegraphics[width=1cm]{left/figure.eps}','\\includegraphics[width=1cm]{figure.eps}']:['\\includegraphics[width=1cm]{figure.eps}'],
+    '\\end{document}',''].join('\n');
+  const figures=[];
+  for(const [index,directory] of (twoFigures?['left','right']:['']).entries()) {
+    const folder=path.join(workspace,directory);await fs.mkdir(folder,{recursive:true});
+    const eps=path.join(folder,'figure.eps'),pdf=path.join(folder,'figure-eps-converted-to.pdf');
+    const document=await PDFDocument.create();document.addPage([40+index,40+index]);const bytes=Buffer.from(await document.save());
+    await fs.writeFile(eps,minimalEps);await fs.writeFile(pdf,bytes);
+    await fs.utimes(eps,new Date('2024-01-01T00:00:00Z'),new Date('2024-01-01T00:00:00Z'));
+    await fs.utimes(pdf,new Date('2024-01-01T00:00:05Z'),new Date('2024-01-01T00:00:05Z'));
+    figures.push({eps,pdf,bytes});
+  }
+  await fs.writeFile(target,source);
+  const input={workspaceRoot:workspace,targetPath:target,source,entries:[entry(source,'old','new')],outputDirectory:path.join(workspace,'.codex-review-output')};
+  return {workspace,target,source,figures,input};
+}
+function graphicReferences(source:string) {
+  return [...source.matchAll(/\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}/g)].map(match=>match[1]!);
+}
+
+test('real EPS figures reuse fresh converted PDFs with graphicspath and same basenames without shell conversion',
+  {skip:process.env.RR_TEST_LATEX!=='1'},async()=>{
+  const item=await epsReviewFixture(true),childProcess=require('node:child_process') as typeof import('node:child_process');
+  const spawn=childProcess.spawn,calls:{command:string;args:readonly string[]}[]=[];
+  const mock=test.mock.method(childProcess,'spawn',((command:string,args:readonly string[],options:Parameters<typeof spawn>[2])=>{
+    calls.push({command,args});return spawn(command,args,options);
+  }) as typeof spawn);
+  try {
+    const result=await generateLatexReviewPdf(item.input);assert.equal(result.anchors.length,1);assert.ok(result.pdf.length>1000);
+  } finally {mock.mock.restore();}
+  const before=graphicReferences(await fs.readFile(path.join(item.input.outputDirectory,'before','paper.tex'),'utf8'));
+  const after=graphicReferences(await fs.readFile(path.join(item.input.outputDirectory,'after','paper.tex'),'utf8'));
+  assert.equal(before.length,2);assert.deepEqual(after,before);assert.equal(new Set(before).size,2,'Same basename figures retain their separate directories');
+  const copied=[];
+  for(const ref of before){assert.match(ref,/assets\/[^/]+\/figure-eps-converted-to\.pdf$/);copied.push(await fs.readFile(path.resolve(item.input.outputDirectory,ref)));}
+  assert.deepEqual(copied.map(bytes=>bytes.toString('hex')).sort(),item.figures.map(figure=>figure.bytes.toString('hex')).sort());
+  assert.ok(!calls.some(call=>/epstopdf|epspdf|ps2pdf|(?:^|[\\/])gs(?:win\d+c)?(?:\.exe)?$/i.test(call.command)),'No converter process is launched');
+  const compilations=calls.filter(call=>call.args.includes('review.tex'));assert.ok(compilations.length>0);
+  assert.ok(compilations.every(call=>call.args.includes('-no-shell-escape')),'Shell escape remains disabled');
+  assert.equal(await fs.readFile(item.target,'utf8'),item.source);
+  for(const figure of item.figures){assert.equal(await fs.readFile(figure.eps,'utf8'),minimalEps);assert.deepEqual(await fs.readFile(figure.pdf),figure.bytes);}
+});
+
+test('EPS figures reject missing stale invalid and symlink conversion PDFs before any tool runs',async()=>{
+  const io=require('node:fs/promises') as typeof fs,childProcess=require('node:child_process') as typeof import('node:child_process');
+  for(const kind of ['missing','stale','invalid','symlink']) {
+    const item=await epsReviewFixture(),figure=item.figures[0]!;let spawned=0;
+    if(kind==='missing')await fs.unlink(figure.pdf);
+    if(kind==='stale')await fs.utimes(figure.pdf,new Date('2023-12-31T23:59:00Z'),new Date('2023-12-31T23:59:00Z'));
+    if(kind==='invalid')await fs.writeFile(figure.pdf,'This is not a PDF.');
+    const lstat=io.lstat;
+    const statMock=kind==='symlink'?test.mock.method(io,'lstat',(async(...args:Parameters<typeof fs.lstat>)=>{
+      const value=await lstat(...args);return args[0]===figure.pdf?Object.assign(Object.create(value),{isSymbolicLink:()=>true}):value;
+    }) as typeof fs.lstat):undefined;
+    const spawnMock=test.mock.method(childProcess,'spawn',(()=>{spawned++;throw Error('Unexpected subprocess before EPS validation');}) as typeof childProcess.spawn);
+    try {await assert.rejects(generateLatexReviewPdf(item.input),(error:unknown)=>{assert.ok(error instanceof Error);assert.match(error.message,/EPS.*(?:convert|PDF)|(?:convert|PDF).*EPS/i);if(kind==='missing'||kind==='stale')assert.match(error.message,/Compile the original document/i);return true;});} finally {spawnMock.mock.restore();statMock?.mock.restore();}
+    assert.equal(spawned,0,'Invalid '+kind+' conversion must fail before compiler or diff tools');
+    await assert.rejects(fs.access(path.join(item.input.outputDirectory,'review.pdf')),{code:'ENOENT'});
+    assert.equal(await fs.readFile(item.target,'utf8'),item.source);assert.equal(await fs.readFile(figure.eps,'utf8'),minimalEps);
+  }
+});
+
+test('real EPS conversion PDF bytes stay frozen across before and after snapshots',
+  {skip:process.env.RR_TEST_LATEX!=='1'},async()=>{
+  const item=await epsReviewFixture(),figure=item.figures[0]!,io=require('node:fs/promises') as typeof fs;
+  const open=io.open,writeFile=io.writeFile;let reads=0,replaced=false;
+  const openMock=test.mock.method(io,'open',(async(...args:Parameters<typeof fs.open>)=>{if(args[0]===figure.pdf)reads++;return open(...args);}) as typeof fs.open);
+  const writeMock=test.mock.method(io,'writeFile',(async(...args:Parameters<typeof fs.writeFile>)=>{
+    await writeFile(...args);
+    if(!replaced&&typeof args[0]==='string'&&args[0].startsWith(path.join(item.input.outputDirectory,'assets')+path.sep)&&args[0].endsWith('figure-eps-converted-to.pdf')) {
+      replaced=true;await writeFile(figure.pdf,'Changed externally after the first snapshot captured this PDF');
+    }
+  }) as typeof fs.writeFile);
+  try {assert.equal((await generateLatexReviewPdf(item.input)).anchors.length,1);} finally {writeMock.mock.restore();openMock.mock.restore();}
+  assert.equal(replaced,true);assert.equal(reads,1,'Both snapshot sides use one frozen companion read');
+  const before=graphicReferences(await fs.readFile(path.join(item.input.outputDirectory,'before','paper.tex'),'utf8'));
+  const after=graphicReferences(await fs.readFile(path.join(item.input.outputDirectory,'after','paper.tex'),'utf8'));
+  assert.deepEqual(before,after);assert.equal(before.length,1);
+  assert.deepEqual(await fs.readFile(path.resolve(item.input.outputDirectory,before[0]!)),figure.bytes);
+  assert.equal(await fs.readFile(item.target,'utf8'),item.source);assert.equal(await fs.readFile(figure.eps,'utf8'),minimalEps);
+  assert.match(await fs.readFile(figure.pdf,'utf8'),/^Changed externally/,'Generation never restores or overwrites the user dependency');
+});
+
+test('EPS conversion cannot replace a companion already frozen through a direct PDF reference',async()=>{
+  const item=await epsReviewFixture(),figure=item.figures[0]!,io=require('node:fs/promises') as typeof fs;
+  const source=item.source.replace('\\includegraphics[width=1cm]{figure.eps}',
+    '\\includegraphics[width=1cm]{figure.eps}\n\\includegraphics[width=1cm]{figure-eps-converted-to.pdf}');
+  await fs.writeFile(item.target,source);
+  const input={...item.input,source,entries:[entry(source,'old','new')]};
+  const replacement=await PDFDocument.create();replacement.addPage([80,80]);const replacementBytes=Buffer.from(await replacement.save());
+  const childProcess=require('node:child_process') as typeof import('node:child_process'),open=io.open;let reads=0,spawned=0;
+  const mock=test.mock.method(io,'open',(async(...args:Parameters<typeof fs.open>)=>{
+    const handle=await open(...args);
+    if(args[0]===figure.pdf&&++reads===1) {const close=handle.close.bind(handle);handle.close=async()=>{await close();await fs.writeFile(figure.pdf,replacementBytes);};}
+    return handle;
+  }) as typeof fs.open);
+  const spawnMock=test.mock.method(childProcess,'spawn',(()=>{spawned++;throw Error('Unexpected subprocess before EPS capture completes');}) as typeof childProcess.spawn);
+  try {await assert.rejects(generateLatexReviewPdf(input),/changed/i);} finally {mock.mock.restore();spawnMock.mock.restore();}
+  assert.equal(reads,2,'The direct PDF reference freezes bytes before the EPS conversion reads its companion');assert.equal(spawned,0);
+  const assets=path.join(item.input.outputDirectory,'assets'),folders=await fs.readdir(assets);
+  assert.equal(folders.length,1,'A conflicting EPS capture never installs another snapshot asset');
+  assert.deepEqual(await fs.readFile(path.join(assets,folders[0]!,'figure-eps-converted-to.pdf')),figure.bytes);
+  assert.deepEqual(await fs.readFile(figure.pdf),replacementBytes);assert.equal(await fs.readFile(figure.eps,'utf8'),minimalEps);
+  assert.equal(await fs.readFile(item.target,'utf8'),source);
+});
+
+test('EPS conversion capture refuses an EPS or companion changed while it is being read',async()=>{
+  const io=require('node:fs/promises') as typeof fs,childProcess=require('node:child_process') as typeof import('node:child_process');
+  for(const kind of ['eps','pdf']) {
+    const item=await epsReviewFixture(),figure=item.figures[0]!,open=io.open;let changed=false,spawned=0;
+    const mock=test.mock.method(io,'open',(async(...args:Parameters<typeof fs.open>)=>{
+      const handle=await open(...args);
+      if(args[0]===figure.pdf&&!changed) {const close=handle.close.bind(handle);handle.close=async()=>{await close();changed=true;await fs.writeFile(kind==='eps'?figure.eps:figure.pdf,'Changed while capture was in progress');};}
+      return handle;
+    }) as typeof fs.open);
+    const spawnMock=test.mock.method(childProcess,'spawn',(()=>{spawned++;throw Error('Unexpected subprocess before EPS capture completes');}) as typeof childProcess.spawn);
+    try {await assert.rejects(generateLatexReviewPdf(item.input),/changed|EPS|conversion/i);} finally {mock.mock.restore();spawnMock.mock.restore();}
+    assert.equal(changed,true);assert.equal(spawned,0);assert.equal(await fs.readFile(item.target,'utf8'),item.source);
+    await assert.rejects(fs.access(path.join(item.input.outputDirectory,'review.pdf')),{code:'ENOENT'});
+  }
+});
+
 test('real PDF renders display fractions, inserted/deleted environments, labels and local assets',{skip:process.env.RR_TEST_LATEX!=='1'},async()=>{
   const base=path.resolve('.codex-test-latex-review');await fs.mkdir(base,{recursive:true});
   const workspace=await fs.mkdtemp(path.join(base,'paths $() ; spaced-')),target=path.join(workspace,'paper name.tex');

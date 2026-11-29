@@ -1,6 +1,6 @@
 {
   "name": "revision-request",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Prepare revision requests for human review in VS Code before changing source files.",
   "author": {
     "name": "Kiyuob Jung",
