@@ -342,6 +342,7 @@
     marker.setAttribute('aria-hidden', 'true');
     const source = element('span', 'code-source');
     const code = element('span', 'code-text');
+    if (!content) code.dataset.emptyLine = 'true';
     if (kind === 'added' || kind === 'removed') {
       appendInlineText(code, content, inlineChanges);
       if (!content) code.append(document.createTextNode('\u200b'));
@@ -350,6 +351,30 @@
     cell.append(number, marker, source);
     if (side === 'right') cell.append(element('span', 'action-gutter'));
     return cell;
+  }
+  // Copy source characters, not line numbers, buttons, wrapping, or spacer glyphs.
+  // In split view a DOM range can cross nodes from both columns; retain its column.
+  function selectedCodeText() {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
+    const range = selection.getRangeAt(0);
+    const sourceAt = node => (node instanceof Element ? node : node?.parentElement)?.closest('.code-text');
+    const first = sourceAt(range.startContainer), last = sourceAt(range.endContainer);
+    const documentView = first?.closest('.paired-document');
+    if (!documentView || !root.contains(documentView) || last?.closest('.paired-document') !== documentView ||
+        first.closest('[inert]') || last.closest('[inert]')) return null;
+    const unified = documentView.closest('.layout-unified');
+    const side = first.closest('.code-side')?.classList.contains('left') ? 'left' : 'right';
+    if (!unified && !last.closest('.code-side')?.classList.contains(side)) return null;
+    const parts = [];
+    for (const code of documentView.querySelectorAll(unified ? '.code-text' : '.code-side.' + side + ' .code-text')) {
+      if (!range.intersectsNode(code) || code.closest('[inert],.code-side.empty') || !code.getClientRects().length) continue;
+      const part = document.createRange(); part.selectNodeContents(code);
+      if (code.contains(range.startContainer)) part.setStart(range.startContainer,range.startOffset);
+      if (code.contains(range.endContainer)) part.setEnd(range.endContainer,range.endOffset);
+      parts.push(code.dataset.emptyLine === 'true' ? '' : part.toString());
+    }
+    return parts.length ? parts.join('\n') : null;
   }
   function addOriginalNavigation(cell, file, hunk, busy) {
     const gutter = element('span', 'action-gutter original-action-gutter');
@@ -877,15 +902,17 @@
       pendingInput = null; updateEditor(textarea);
     });
     textarea.addEventListener('paste', event => {
-      if (!active() || textarea.readOnly || composition || editorSelections(textarea).length < 2 || !event.clipboardData) return;
+      if (!active() || textarea.readOnly || composition || !event.clipboardData) return;
+      if (!Array.from(event.clipboardData.types).includes('text/plain')) return;
+      pendingInput = null;
       event.preventDefault(); applyEditorInput(textarea,'insertFromPaste',event.clipboardData.getData('text/plain').replace(/\r\n?/g,'\n'));
     });
     for (const kind of ['copy','cut']) textarea.addEventListener(kind,event => {
-      if (!active() || composition || editorSelections(textarea).length < 2 || !event.clipboardData || (kind === 'cut' && textarea.readOnly)) return;
+      if (!active() || composition || !event.clipboardData || (kind === 'cut' && textarea.readOnly)) return;
       const ranges = editorSelections(textarea).filter(range => range.start !== range.end).sort((a,b)=>a.start-b.start);
       if (!ranges.length) return;
       event.preventDefault(); event.clipboardData.setData('text/plain',ranges.map(range=>textarea.value.slice(range.start,range.end)).join('\n'));
-      if (kind === 'cut') applyEditorInput(textarea,'deleteByCut');
+      if (kind === 'cut') {pendingInput = null; applyEditorInput(textarea,'deleteByCut');}
     });
     textarea.addEventListener('compositionstart', () => {
       if (!active() || textarea.readOnly) return;
@@ -1125,7 +1152,7 @@
           source.append(directInput);
         }
         source.addEventListener('click', event => {
-          if (event.target === directInput) return;
+          if (event.target === directInput || selectedCodeText() !== null) return;
           const column = clickedColumn(source, event); event.preventDefault();
           if (directInput) {
             directInput.focus({preventScroll: true}); directInput.setSelectionRange(column, column);
@@ -1224,7 +1251,7 @@
       source.setAttribute('role', 'button'); source.setAttribute('aria-label', 'Edit proposed text for change ' + (hunk.index + 1));
       source.setAttribute('aria-disabled', String(Boolean(state.busy || awaitingDecision || !state.trusted)));
       source.title = 'Click, Enter, or F2 to edit this proposed deletion in place';
-      source.addEventListener('click', () => openEditor(file, hunk, 0));
+      source.addEventListener('click', () => { if (selectedCodeText() === null) openEditor(file, hunk, 0); });
       source.addEventListener('keydown', event => {
         if (event.key === 'Enter' || event.key === 'F2' || event.key === ' ') {
           event.preventDefault(); openEditor(file, hunk, 0);
@@ -1727,6 +1754,7 @@
       for (const kind of ['removed', 'added']) {
         if (block.dataset[kind] !== 'true') continue;
         const node = element('div', 'change-scrollbar-marker ' + kind);
+        node.classList.toggle('resolved', block.matches('.hunk-accepted, .hunk-ignored'));
         node.dataset.overviewTarget = block.dataset.overviewHunk;
         node.title = block.getAttribute('aria-label');
         node.addEventListener('pointerdown', event => {
@@ -2490,6 +2518,23 @@
     render();
     if (pendingQuickMode!==null) {const enabled=pendingQuickMode;pendingQuickMode=null;setQuickReview(enabled);}
   }
+  // VS Code's Electron webview forwards these keys to the workbench and prevents
+  // their native default. Keep local text operations in this document instead.
+  window.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey ||
+        !(event.ctrlKey || event.metaKey) || !['c','v','x'].includes(event.key.toLowerCase())) return;
+    const input = event.target instanceof HTMLTextAreaElement && root.contains(event.target);
+    if (input || selectedCodeText() !== null) event.stopImmediatePropagation();
+    // Deliberately leave the native default enabled: it dispatches copy/cut/paste.
+  }, true);
+  for (const kind of ['copy','cut']) window.addEventListener(kind, event => {
+    if (event.defaultPrevented || !event.clipboardData) return;
+    const text = selectedCodeText();
+    if (text === null) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    event.clipboardData.setData('text/plain',text);
+    // Original/context text is read-only, even for Cut with an old input focus.
+  }, true);
   function exitQuickReviewForManualSelection(event) {
     const target = event.target;
     if (quickReview && target instanceof Element && root.contains(target) && !target.closest('.quick-review-toggle')) {
@@ -2505,7 +2550,7 @@
   // Capture the destination and caret before replacing the active editor.
   // A click arrives after native focus and IME composition have settled.
   window.addEventListener('click', event => {
-    if (!editing || event.button !== 0 || event.defaultPrevented) return;
+    if (!editing || event.button !== 0 || event.defaultPrevented || selectedCodeText() !== null) return;
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
     if (target.closest('.pending-editor .code-source, button, a, input, select, .review-action-menu, .why-popover, .pane-splitter, .change-scrollbar')) return;

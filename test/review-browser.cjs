@@ -775,6 +775,137 @@ async function clickEditorOffset(offset, alt = true) {
   await settle();
 }
 async function editorCursors() {return cdp.evaluate('({primary:[document.querySelector(".pending-editor textarea").selectionStart,document.querySelector(".pending-editor textarea").selectionEnd],secondary:window.__savedState.editing.secondarySelections||[],visible:document.querySelectorAll(".editor-extra-caret").length,count:Number(document.querySelector(".pending-editor textarea").dataset.cursorCount)})');}
+// Synthetic clipboard events use an isolated DataTransfer; these tests never
+// read or replace the desktop clipboard. The key probe models VS Code's
+// bubbling webview shortcut interceptor separately from native clipboard data.
+async function clipboardShortcut(key, modifier = 'ctrlKey', selector = '.pending-editor textarea') {
+  return cdp.evaluate('('+function(key,modifier,selector) {
+    const target = document.querySelector(selector);
+    if (!target) throw Error('Missing clipboard target '+selector);
+    let forwarded = false;
+    const workbench = event => {forwarded=true;event.preventDefault();};
+    window.addEventListener('keydown',workbench);
+    const event = new KeyboardEvent('keydown',{key,[modifier]:true,bubbles:true,cancelable:true});
+    try {target.dispatchEvent(event);} finally {window.removeEventListener('keydown',workbench);}
+    return {forwarded,prevented:event.defaultPrevented};
+  }.toString()+')('+JSON.stringify(key)+','+JSON.stringify(modifier)+','+JSON.stringify(selector)+')');
+}
+async function clipboardEvent(kind, value = '', selector = '.pending-editor textarea') {
+  const result = await cdp.evaluate('('+function(kind,value,selector) {
+    const target = document.querySelector(selector), data = new DataTransfer();
+    if (!target) throw Error('Missing clipboard target '+selector);
+    if (kind==='paste') {data.setData('text/plain',value);data.setData('text/html','<img src=x onerror="window.__clipboardXss=1">');}
+    const event = new ClipboardEvent(kind,{clipboardData:data,bubbles:true,cancelable:true});
+    target.dispatchEvent(event);
+    return {text:data.getData('text/plain'),prevented:event.defaultPrevented};
+  }.toString()+')('+JSON.stringify(kind)+','+JSON.stringify(value)+','+JSON.stringify(selector)+')');
+  await settle();return result;
+}
+async function dragOriginal(firstRow = 0, start = 0, lastRow = 0, end = null) {
+  const points = await cdp.evaluate('('+function(firstRow,start,lastRow,end) {
+    const codes=[...document.querySelectorAll('.code-side.left.removed .code-text')];
+    const first=codes[firstRow],last=codes[lastRow];
+    if(!first||!last)throw Error('Missing original rows for drag');
+    first.scrollIntoView({block:'start'});
+    const point=(code,offset)=>{
+      const walker=document.createTreeWalker(code,NodeFilter.SHOW_TEXT);let remaining=offset,lastNode;
+      while(walker.nextNode()){lastNode=walker.currentNode;if(remaining<=lastNode.length)break;remaining-=lastNode.length;}
+      const range=document.createRange();range.setStart(lastNode,Math.min(remaining,lastNode.length));range.collapse(true);
+      let rect=range.getBoundingClientRect(),x=rect.x;
+      if(!rect.height&&offset>0){range.setStart(lastNode,Math.max(0,Math.min(remaining,lastNode.length)-1));range.setEnd(lastNode,Math.min(remaining,lastNode.length));rect=range.getBoundingClientRect();x=rect.right;}
+      if(!rect.height)throw Error('No source caret rectangle');
+      return {x:x+.15,y:rect.y+rect.height/2};
+    };
+    return {start:point(first,start),end:point(last,end===null?last.textContent.length:end)};
+  }.toString()+')('+firstRow+','+start+','+lastRow+','+end+')');
+  await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...points.start});
+  for(let step=1;step<=8;step++)await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,x:points.start.x+(points.end.x-points.start.x)*step/8,y:points.start.y+(points.end.y-points.start.y)*step/8});
+  await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...points.end});
+  await settle();
+}
+async function runClipboardTests(width) {
+  const begin=async(mode,before='Old first.\nOld second.\n',after='New first.\nNew second.\n')=>{
+    const next=singleLineFixture(before,after);const hunk=next.files[0].hunks[0];
+    hunk.oldLines=(before.match(/\n/g)||[]).length;hunk.newLines=(after.match(/\n/g)||[]).length;
+    await freshOpeningFixture(width,mode==='unified',next);await revealOpeningChange();
+  };
+  for(const mode of ['sideBySide','unified']) {
+    const label=width+'px '+mode;
+    await runTest(label+': editor Ctrl/Cmd clipboard shortcuts stay native and single-cursor copy cut paste preserve Unicode and undo',async()=>{
+      await begin(mode);await openEdit('direct');
+      const draft='alpha 한글😀\nbeta';await writeDraft(draft);
+      await cdp.evaluate('document.querySelector(".pending-editor textarea").setSelectionRange(6,'+draft.length+')');
+      for(const modifier of ['ctrlKey','metaKey'])for(const key of ['c','v','x'])assert.deepEqual(await clipboardShortcut(key,modifier),{forwarded:false,prevented:false},key+' remains a native clipboard shortcut');
+      assert.deepEqual(await clipboardEvent('copy'),{text:'한글😀\nbeta',prevented:true});
+      assert.equal((await editSnapshot()).draft,draft,'Copy never changes the draft');
+      assert.deepEqual(await clipboardEvent('cut'),{text:'한글😀\nbeta',prevented:true});
+      assert.equal((await editSnapshot()).draft,'alpha ');
+      await editorKey('z',{ctrlKey:true});assert.equal((await editSnapshot()).draft,draft);
+      await editorKey('y',{ctrlKey:true});assert.equal((await editSnapshot()).draft,'alpha ');
+      await clipboardEvent('paste','<b>한글😀</b>\r\nnext');
+      assert.equal((await editSnapshot()).draft,'alpha <b>한글😀</b>\nnext');
+      assert.equal(await cdp.evaluate('window.__clipboardXss||0'),0,'Paste treats markup as plain text');
+      await editorKey('z',{ctrlKey:true});assert.equal((await editSnapshot()).draft,'alpha ');
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>["editPending","editAndAccept","decide","decideFile"].includes(m.type))'),false,'Clipboard edits remain an unaccepted local proposal');
+      await editorKey('Escape');
+    });
+    await runTest(label+': clipboard guards protect readonly drafts and preserve actual zero-width source characters',async()=>{
+      const before='A\u200bB\n\nC\n';await begin(mode,before);await openEdit('direct');
+      await writeDraft('draft selection');
+      await cdp.evaluate('(()=>{const area=document.querySelector(".pending-editor textarea");area.setSelectionRange(0,5);area.readOnly=true;})()');
+      assert.deepEqual(await clipboardEvent('copy'),{text:'draft',prevented:true},'Readonly drafts remain copyable');
+      await clipboardEvent('cut');await clipboardEvent('paste','must not appear');
+      assert.equal((await editSnapshot()).draft,'draft selection','Readonly clipboard actions cannot mutate the draft');
+      await cdp.evaluate('(()=>{const area=document.querySelector(".pending-editor textarea"),data=new DataTransfer();area.readOnly=false;area.setSelectionRange(0,5);data.setData("text/html","<b>HTML only</b>");area.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));})()');await settle();
+      assert.equal((await editSnapshot()).draft,'draft selection','A clipboard without plain text cannot erase selected text');
+      await dragOriginal(0,0,2);
+      assert.deepEqual(await clipboardEvent('copy'),{text:before.slice(0,-1),prevented:true},'A source selection wins over a previously focused textarea and preserves real U+200B');
+      assert.deepEqual(await clipboardEvent('cut'),{text:before.slice(0,-1),prevented:true},'Cutting selected original text copies it without deleting source');
+      assert.equal((await editSnapshot()).draft,'draft selection');
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>["editPending","editAndAccept","decide"].includes(m.type))'),false);
+      await cdp.evaluate('document.getSelection().removeAllRanges();document.querySelector(".pending-editor textarea").focus()');await editorKey('Escape');
+    });
+    await runTest(label+': multi-cursor copy cut and paste operate once per selection and remain undoable',async()=>{
+      await begin(mode);await openEdit('direct');await writeDraft('red\nred');
+      await clickEditorOffset(0,false);await clickEditorOffset(4,true);
+      for(let i=0;i<3;i++)await nativeEditorKey('ArrowRight',8);
+      assert.equal((await editorCursors()).count,2);
+      assert.deepEqual(await clipboardEvent('copy'),{text:'red\nred',prevented:true});
+      assert.deepEqual(await clipboardEvent('cut'),{text:'red\nred',prevented:true});
+      assert.equal((await editSnapshot()).draft,'\n');
+      await editorKey('z',{ctrlKey:true});assert.equal((await editSnapshot()).draft,'red\nred');
+      assert.equal((await editorCursors()).count,2);
+      await clipboardEvent('paste','한😀');assert.equal((await editSnapshot()).draft,'한😀\n한😀');
+      await editorKey('z',{ctrlKey:true});assert.equal((await editSnapshot()).draft,'red\nred');
+      await editorKey('Escape');await editorKey('Escape');
+    });
+    await runTest(label+': dragging red source copies exact code across blank and wrapped lines without gutters or buttons',async()=>{
+      const before='  Alpha 한글😀 old.\n\n  Beta <tag> & '+('wrapped '.repeat(10))+'end.\n';
+      await begin(mode,before);await dragOriginal(0,0,2);
+      assert.equal(await editSnapshot(),null,'Selecting original code never opens a proposal editor');
+      for(const modifier of ['ctrlKey','metaKey'])assert.deepEqual(await clipboardShortcut('c',modifier,'body'),{forwarded:false,prevented:false});
+      assert.deepEqual(await clipboardEvent('copy','','body'),{text:before.slice(0,-1),prevented:true});
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>["editPending","editAndAccept","decide"].includes(m.type))'),false);
+    });
+    await runTest(label+': red original selection during editing survives mouse release without saving the draft',async()=>{
+      const before='First original line.\nSecond original line.\n';await begin(mode,before);await openEdit('direct');
+      await writeDraft('Unsaved local proposal.\nStill editing.');
+      await dragOriginal(0,6,0,14);
+      assert.equal((await editSnapshot()).draft,'Unsaved local proposal.\nStill editing.');
+      assert.deepEqual(await clipboardEvent('copy','','body'),{text:'original',prevented:true});
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>m.type==="editPending")'),false,'Dragging original is selection, not a click-away save');
+      await cdp.evaluate('document.getSelection().removeAllRanges();document.querySelector(".pending-editor textarea").focus()');await editorKey('Escape');
+    });
+    await runTest(label+': dragging a proposed deletion keeps its original text available for copy',async()=>{
+      const before='Delete this first.\nDelete this second.\n';await begin(mode,before,'');
+      await dragOriginal(0,0,1);
+      assert.equal(await editSnapshot(),null,'A deletion drag must not activate its click-to-edit handler');
+      assert.deepEqual(await clipboardEvent('copy','','body'),{text:before.slice(0,-1),prevented:true});
+    });
+  }
+  await resetFixture(width);
+}
+
 async function runMulticursorTests(width) {
   const begin = async text => {await resetFixture(width);await openEdit('grow');await writeDraft(text);await clickEditorOffset(0,false);};
   await runTest(width+'px: Alt-click adds real inline cursors and simultaneous typing, deletion, undo, redo and selections',async()=>{
@@ -1916,12 +2047,18 @@ async function runCoveredOverviewTests(width) {
     await resetFixture(width); if ((await unifiedSnapshot()).unified!==unified) await toggleLayout();
     await runTest(width+'px '+(unified?'unified':'side-by-side')+': Accept and Ignore markers remain visible and clickable over the scrollbar thumb', async () => {
       await cdp.evaluate('document.documentElement.style.setProperty("--vscode-scrollbarSlider-background","#222222");document.documentElement.style.setProperty("--vscode-scrollbarSlider-hoverBackground","#333333")');
+      const pending=(await overviewSnapshot()).markers.filter(node=>node.id==='grow');
+      assert.deepEqual(pending.map(node=>node.kind),['removed','added']);
+      assert.equal(pending[0].rect.width,pending[1].rect.width);
+      const fullWidth=pending[0].rect.width+pending[1].rect.width;
       for (const [decision,kind] of [['accept','added'],['ignore','removed']]) {
         await clickDecision('grow',decision);
         await cdp.evaluate(`(() => {const scroll=document.querySelector('[data-scroll-area]'),block=document.querySelector('[data-overview-hunk="grow"]');scroll.scrollTop+=block.getBoundingClientRect().top-scroll.getBoundingClientRect().top-scroll.clientHeight/2;})()`); await settle();
         const snap=await overviewSnapshot(), markers=snap.markers.filter(node=>node.id==='grow');
         assert.deepEqual(markers.map(node=>node.kind),[kind]);
         const marker=markers[0], y=Math.max(marker.rect.y,snap.thumb.y)+1;
+        assert.equal(marker.rect.x,pending[0].rect.x,'The completed band starts at the left edge');
+        assert.equal(marker.rect.width,fullWidth,'The completed color fills the entire rail');
         assert.ok(y<Math.min(marker.rect.bottom,snap.thumb.bottom),'The resolved marker overlaps the thumb');
         const point={x:marker.rect.x+marker.rect.width/2,y};
         assert.equal(await cdp.evaluate('document.elementFromPoint('+point.x+','+point.y+').dataset.overviewTarget'),'grow','The marker must paint above even an opaque thumb');
@@ -1930,7 +2067,9 @@ async function runCoveredOverviewTests(width) {
         const offset=await cdp.evaluate('document.querySelector("[data-overview-hunk=grow]").getBoundingClientRect().top-document.querySelector("[data-scroll-area]").getBoundingClientRect().top');
         assert.ok(Math.abs(offset-40)<1.1,'A covered marker still jumps to its reviewed change');
         await clickUndo('grow');
-        assert.deepEqual((await overviewSnapshot()).markers.filter(node=>node.id==='grow').map(node=>node.kind),['removed','added']);
+        const undone=(await overviewSnapshot()).markers.filter(node=>node.id==='grow');
+        assert.deepEqual(undone.map(node=>node.kind),['removed','added']);
+        assert.deepEqual(undone.map(node=>({x:node.rect.x,width:node.rect.width})),pending.map(node=>({x:node.rect.x,width:node.rect.width})), 'Undo restores the two half-width channels');
       }
       await cdp.evaluate('document.documentElement.style.removeProperty("--vscode-scrollbarSlider-background");document.documentElement.style.removeProperty("--vscode-scrollbarSlider-hoverBackground")');
     });
@@ -2949,8 +3088,8 @@ async function runNavigationTests(width) {
         const markers = (await overviewSnapshot()).markers.filter(marker => marker.id === id);
         assert.deepEqual(markers.map(marker => marker.kind), [kind]);
         assert.equal(markers[0].color, slots[kind].color, 'Resolved markers use the original red or green color');
-        assert.equal(markers[0].rect.x, slots[kind].rect.x, 'Resolved markers stay in their color channel');
-        assert.equal(markers[0].rect.width, slots[kind].rect.width);
+        assert.equal(markers[0].rect.x, slots.removed.rect.x, 'Resolved markers start at the left edge of the rail');
+        assert.equal(markers[0].rect.width, slots.removed.rect.width + slots.added.rect.width, 'Resolved markers fill both color channels');
       };
       for (const [id, decision, kind] of [
         ['grow','accept','added'], ['grow','ignore','removed'],
@@ -4221,7 +4360,11 @@ async function main() {
   const url = await startServer();
   console.log('Browser: ' + executable); console.log('Artifacts: ' + runDir);
   await startBrowser(executable, url);
-  if (process.env.RR_UI_TEST_GROUP === 'retained-layout') {
+  if (process.env.RR_UI_TEST_GROUP === 'clipboard') {
+    for (const width of [1200,620]) await runClipboardTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'overview') {
+    for (const width of [1200,620]) {await resetFixture(width);if((await unifiedSnapshot()).unified)await toggleLayout();await runNavigationTests(width);await runCoveredOverviewTests(width);}
+  } else if (process.env.RR_UI_TEST_GROUP === 'retained-layout') {
     for (const width of [1200,620]) await runRetainedLayoutTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'covered-overview') {
     for (const width of [1200,620]) await runCoveredOverviewTests(width);
@@ -4264,6 +4407,7 @@ async function main() {
   } else if (process.env.RR_UI_TEST_GROUP === 'multicursor') {
     for (const width of [1600, 620]) {await runMulticursorTests(width);await runEditorDecisionTests(width);}
   } else {
+    for (const width of [1200,620]) await runClipboardTests(width);
     for (const width of [1200,620]) {await runRetainedLayoutTests(width);await runCoveredOverviewTests(width);}
     for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}
     for (const width of [1200,620]) await runFindTests(width);

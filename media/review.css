@@ -191,6 +191,7 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .change-scrollbar-marker { position: absolute; z-index: 2; width: 50%; min-height: 3px; cursor: pointer; }
 .change-scrollbar-marker.removed { left: 0; background: var(--rr-red); }
 .change-scrollbar-marker.added { right: 0; background: var(--rr-green); }
+.change-scrollbar-marker.resolved { left: 0; right: 0; width: 100%; }
 .change-scrollbar-marker:hover { filter: brightness(1.35); }
 
 .why-unavailable, .why-unavailable:disabled { color: transparent; background: transparent; border-color: transparent; opacity: 1; pointer-events: none; }
