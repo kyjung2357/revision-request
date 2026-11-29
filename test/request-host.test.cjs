@@ -923,6 +923,15 @@ test('Git creation baselines block duplicate additions and survive restart, CRLF
     assert.equal((await restarted.api.getState(item.request)).verified,false,'Origin guard persists through extension restart');
     await fs.writeFile(item.target.fsPath,baseline);
     let state=await ready(restarted.api,item);
+    // A Git origin with only its baseline retained must still require an exact
+    // target match; legacy ordinary-request bootstrap cannot relax that origin.
+    for(const key of first.state.workspaceState.keys().filter(key=>key.includes('.source.')))await first.state.workspaceState.update(key,undefined);
+    const grayChanged=baseline+'unrelated manual context'+ending,raw=await read(item.request),beforeWrites=sourceWrites.length;
+    await fs.writeFile(item.target.fsPath,grayChanged);
+    const mismatched=await service(first.state).api.getState(item.request);
+    assert.equal(mismatched.verified,false);assert.ok(mismatched.error||mismatched.verificationIssue);
+    assert.equal(await read(item.target),grayChanged);assert.equal(await read(item.request),raw);assert.equal(sourceWrites.length,beforeWrites);
+    await fs.writeFile(item.target.fsPath,baseline);state=await ready(restarted.api,item);
     const currentId=state.files[0].hunks[0].id;
     await restarted.api.decide(item.request,item.relative,currentId,'accepted',state.revision);
     assert.equal(await read(item.target),modified,'The added line appears exactly once with actual target line endings');
@@ -1374,6 +1383,134 @@ test('the file identity check observes an alias dirtied while an unrelated edito
   assert.equal(await findDirtyFile(item.target.fsPath), alias);
 });
 
+test('source tracking first opened with an unsaved original adopts later gray edits without changing request bytes', async () => {
+  const item=await fixture(),created=service(),document=await vscode.workspace.openTextDocument(item.target);
+  const manual='heading\none\ncontext edited manually\nextra context\nthree\n',raw=await read(item.request),writes=sourceWrites.length;
+  document.isDirty=true;document.staleText=manual;
+  try {
+    const paused=await created.api.getState(item.request);
+    assert.equal(paused.verified,false);assert.match(paused.verificationIssue,/unsaved/i);
+    assert.equal(await read(item.target),item.before,'Opening must not save the dirty editor');
+    assert.equal(await read(item.request),raw);
+    await fs.writeFile(item.target.fsPath,manual);
+  } finally {document.isDirty=false;delete document.staleText;}
+  const api=service(created.state).api;let state=await ready(api,item);
+  assert.equal(state.files[0].issue,undefined);assert.ok(state.files[0].hunks.every(h=>!h.conflict));
+  assert.deepEqual(state.files[0].hunks.map(h=>h.oldStart),[2,5]);
+  assert.equal(await read(item.request),raw);assert.equal(sourceWrites.length,writes);
+  const id=state.files[0].hunks[1].id;
+  await api.decide(item.request,item.relative,id,'accepted',state.revision);state=await ready(api,item);
+  assert.equal(await read(item.target),manual.replace('three\n','THREE\n'));
+  await api.undo(item.request,item.relative,id,state.revision);
+  assert.equal(await read(item.target),manual);assert.deepEqual(await statuses(item),['pending','pending']);
+});
+
+test('source tracking first opened dirty keeps later red overlap local to its pending block', async () => {
+  const item=await fixture(),created=service(),document=await vscode.workspace.openTextDocument(item.target);
+  const manual='manually rewritten original\ncontext\nthree\n';document.isDirty=true;document.staleText=manual;
+  try {
+    const paused=await created.api.getState(item.request);assert.equal(paused.verified,false);assert.match(paused.verificationIssue,/unsaved/i);
+    await fs.writeFile(item.target.fsPath,manual);
+  } finally {document.isDirty=false;delete document.staleText;}
+  const api=service(created.state).api;let state=await ready(api,item);const ids=state.files[0].hunks.map(h=>h.id);
+  assert.equal(state.files[0].issue,undefined);assert.ok(state.files[0].hunks[0].conflict);assert.equal(state.files[0].hunks[1].conflict,undefined);
+  const raw=await read(item.request),writes=sourceWrites.length;
+  await assert.rejects(api.decide(item.request,item.relative,ids[0],'accepted',state.revision),/changed inside|pending block|ambiguous/i);
+  assert.equal(await read(item.request),raw);assert.equal(sourceWrites.length,writes);assert.equal(await read(item.target),manual);
+  await api.decide(item.request,item.relative,ids[1],'accepted',state.revision);state=await ready(api,item);
+  await api.decide(item.request,item.relative,ids[0],'ignored',state.revision);
+  assert.deepEqual(await statuses(item),['ignored','accepted']);assert.equal(await read(item.target),manual.replace('three\n','THREE\n'));
+});
+
+test('source tracking recovers a legacy pending baseline without source tracking but does not relocate an unknown import', async () => {
+  const item=await fixture(),created=service();const original=await ready(created.api,item),raw=await read(item.request);
+  const keys=created.state.workspaceState.keys().filter(key=>key.includes('.source.'));assert.equal(keys.length,1);
+  for(const key of keys)await created.state.workspaceState.update(key,undefined);
+  const manual='heading\none\nchanged gray context\nthree\n';await fs.writeFile(item.target.fsPath,manual);
+  const restarted=service(created.state).api;const state=await ready(restarted,item);
+  assert.deepEqual(state.files[0].hunks.map(h=>h.id),original.files[0].hunks.map(h=>h.id));
+  assert.deepEqual(state.files[0].hunks.map(h=>h.oldStart),[2,4]);assert.ok(state.files[0].hunks.every(h=>!h.conflict));
+  assert.equal(await read(item.request),raw);assert.equal(await read(item.target),manual);
+  const unknown=await service().api.getState(item.request);
+  assert.equal(unknown.verified,false);assert.ok(unknown.error||unknown.verificationIssue,'An imported mismatch cannot acquire a baseline by relocating itself');
+  await restarted.decide(item.request,item.relative,state.files[0].hunks[0].id,'accepted',state.revision);
+  assert.equal(await read(item.target),manual.replace('one\n','ONE\n'));
+});
+
+test('source tracking migration cannot turn hand-written reviewed statuses into verified review authority', async () => {
+  for(const decision of ['accepted','ignored']) {
+    const item=await fixture(),created=service();await ready(created.api,item);
+    for(const key of created.state.workspaceState.keys().filter(key=>key.includes('.source.')))await created.state.workspaceState.update(key,undefined);
+    const changed=JSON.parse(await read(item.request));changed.request.forEach(entry=>{entry.status=decision;});
+    await fs.writeFile(item.request.fsPath,JSON.stringify(changed));
+    const manual='one\nmanual gray context\nthree\n';await fs.writeFile(item.target.fsPath,manual);
+    const raw=await read(item.request),writes=sourceWrites.length;
+    const state=await service(created.state).api.getState(item.request);
+    assert.equal(state.verified,false);assert.ok(state.error||state.verificationIssue);
+    assert.equal(await read(item.target),manual);assert.equal(await read(item.request),raw);assert.equal(sourceWrites.length,writes);
+  }
+});
+
+test('source tracking retries one saved gray edit during load or between load and inspection without writes', async () => {
+  for(const changeAfterRead of [1,2]) {
+    const item=await fixture(),created=service();const old=await ready(created.api,item),raw=await read(item.request),writes=sourceWrites.length;
+    const manual='heading\none\nchanged context\nthree\n',readFile=vscode.workspace.fs.readFile;let reads=0,injected=false,state;
+    vscode.workspace.fs.readFile=async uri=>{
+      const bytes=await readFile(uri);
+      if(uri.fsPath===item.target.fsPath&&++reads===changeAfterRead){injected=true;await fs.writeFile(item.target.fsPath,manual);}
+      return bytes;
+    };
+    try {state=await ready(created.api,item);} finally {vscode.workspace.fs.readFile=readFile;}
+    assert.equal(injected,true);assert.ok(reads<30,'A stable edit should settle after bounded retries');
+    assert.notEqual(state.revision,old.revision);assert.equal(state.files[0].before,manual);
+    assert.deepEqual(state.files[0].hunks.map(h=>h.oldStart),[2,4]);assert.ok(state.files[0].hunks.every(h=>!h.conflict));
+    assert.equal(await read(item.request),raw);assert.equal(await read(item.target),manual);assert.equal(sourceWrites.length,writes);
+    await created.api.decide(item.request,item.relative,state.files[0].hunks[1].id,'accepted',state.revision);
+    assert.equal(await read(item.target),manual.replace('three\n','THREE\n'));
+  }
+});
+
+test('source tracking bounds refresh retries while the source keeps changing and recovers once it settles', async () => {
+  const item=await fixture(),created=service();await ready(created.api,item);
+  const raw=await read(item.request),writes=sourceWrites.length,readFile=vscode.workspace.fs.readFile;let reads=0,state;
+  vscode.workspace.fs.readFile=async uri=>{
+    const bytes=await readFile(uri);
+    if(uri.fsPath===item.target.fsPath){if(++reads>40)throw Error('Test stopped an unbounded refresh');await fs.writeFile(item.target.fsPath,'one\nmanual context '+reads+'\nthree\n');}
+    return bytes;
+  };
+  try {state=await created.api.getState(item.request);} finally {vscode.workspace.fs.readFile=readFile;}
+  assert.equal(state.verified,false);assert.ok(state.error||state.verificationIssue);assert.ok(reads<=30,'Continuous writes must not cause unbounded retry');
+  assert.equal(sourceWrites.length,writes);assert.equal(await read(item.request),raw);
+  state=await ready(created.api,item);assert.equal(state.files[0].issue,undefined);assert.ok(state.files[0].hunks.every(h=>!h.conflict));
+  assert.equal(await read(item.target),'one\nmanual context '+reads+'\nthree\n');
+});
+
+test('source tracking adopts a gray edit before committing an already selected Accept without dropping that edit', async () => {
+  const item=await fixture(),created=service();const state=await ready(created.api,item),id=state.files[0].hunks[1].id;
+  const manual='heading\none\nmanual context\nthree\n',commit=created.api.commitReview.bind(created.api);let injected=false;
+  // Inject after the action validated its preview revision, before the guarded
+  // transaction inspects the source. This models saving in another editor.
+  created.api.commitReview=async(...args)=>{created.api.commitReview=commit;injected=true;await fs.writeFile(item.target.fsPath,manual);return commit(...args);};
+  await created.api.decide(item.request,item.relative,id,'accepted',state.revision);
+  assert.equal(injected,true);assert.deepEqual(await statuses(item),['pending','accepted']);
+  assert.equal(await read(item.target),manual.replace('three\n','THREE\n'));assert.equal(journals(created.state).length,0);
+  const latest=await ready(created.api,item);await created.api.undo(item.request,item.relative,id,latest.revision);
+  assert.equal(await read(item.target),manual);
+});
+
+test('source tracking rejects a selected red edit before commit and leaves other pending blocks available', async () => {
+  const item=await fixture(),created=service();const state=await ready(created.api,item),ids=state.files[0].hunks.map(h=>h.id);
+  const manual='one\ncontext\nmanually changed selected original\n',raw=await read(item.request),writes=sourceWrites.length;
+  const commit=created.api.commitReview.bind(created.api);
+  created.api.commitReview=async(...args)=>{created.api.commitReview=commit;await fs.writeFile(item.target.fsPath,manual);return commit(...args);};
+  await assert.rejects(created.api.decide(item.request,item.relative,ids[1],'accepted',state.revision),/changed inside|pending block|ambiguous/i);
+  assert.equal(await read(item.request),raw);assert.equal(await read(item.target),manual);assert.equal(sourceWrites.length,writes);
+  const latest=await ready(created.api,item);assert.equal(latest.files[0].issue,undefined);
+  assert.equal(latest.files[0].hunks[0].conflict,undefined);assert.ok(latest.files[0].hunks[1].conflict);
+  await created.api.decide(item.request,item.relative,ids[0],'accepted',latest.revision);
+  assert.equal(await read(item.target),manual.replace('one\n','ONE\n'));assert.deepEqual(await statuses(item),['accepted','pending']);
+});
+
 test('external dirty original pauses synchronization until save and unknown imports never relocate themselves', async () => {
   const item=await fixture(),created=service();let state=await ready(created.api,item);const old=state.revision;
   const document=await vscode.workspace.openTextDocument(item.target);document.isDirty=true;
@@ -1399,6 +1536,8 @@ test('external source updates serialize with refresh and a late edit prevents so
   };
   await assert.rejects(created.api.decide(item.request,item.relative,state.files[0].hunks[0].id,'accepted',state.revision),/original changed/i);
   assert.equal(sourceWrites.length,writes);assert.equal(await read(item.request),request);assert.equal(await read(item.target),source+'late edit\n');
+  assert.equal(journals(created.state).length,0,'A prepared transaction that never wrote either file must not trap later review');
+  const recovered=await ready(created.api,item);assert.equal(recovered.files[0].issue,undefined);assert.ok(recovered.files[0].hunks.every(h=>!h.conflict));
 });
 
 test('external gray edits survive interrupted accepted write and exact metadata-only recovery', async () => {

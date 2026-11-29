@@ -67,9 +67,12 @@ interface ReviewTransaction {
   generation: string; baseline: string; newBaseline?: string; oldRequest: string; newRequest: string;
   oldTracking?: TrackedReview; newTracking?: TrackedReview;
 }
+class OriginalChangedError extends Error {}
 class ResolutionError extends Error {
+  readonly originalChanged: boolean;
   constructor(readonly request: RevisionRequest, readonly revision: string, cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause));
+    this.originalChanged = cause instanceof OriginalChangedError;
   }
 }
 interface ReviewFile {
@@ -296,6 +299,14 @@ export class ReviewService implements vscode.Disposable {
   }
   private load(uri: vscode.Uri) { return this.withTracking(uri, () => this.loadReview(uri)); }
   private async loadReview(uri: vscode.Uri) {
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.loadReviewSnapshot(uri); }
+      catch (error) {
+        if (attempt >= 2 || !(error instanceof ResolutionError) || !error.originalChanged) throw error;
+      }
+    }
+  }
+  private async loadReviewSnapshot(uri: vscode.Uri) {
     const raw = await this.readRequest(uri);
     const request = raw.request;
     try {
@@ -331,13 +342,19 @@ export class ReviewService implements vscode.Disposable {
           tracking = rebaseTrackedReview(tracking, current);
           trackingChanged = true;
         }
-      } else if (!dirty && current === review.expectedTarget) {
-        // First establish an exact local baseline. Unknown/imported mismatches are never relocated.
+      } else if (current === review.expectedTarget) {
+        // Track the verified saved file even with an unsaved editor buffer. Writes
+        // still require a clean buffer; its later save can then be safely rebased.
         tracking = createTrackedReview(review.file, review.decisions);
+        trackingChanged = true;
+      } else if (!dirty && cached !== undefined && !gitOriginal && request.request.every(entry => entry.status === 'pending')) {
+        // Recover older local baseline-only reviews. A bare baseline cannot prove
+        // accepted/ignored decisions, and imported/Git mismatches stay unverified.
+        tracking = rebaseTrackedReview(createTrackedReview(review.file, review.decisions), current);
         trackingChanged = true;
       }
       await this.assertRawRequest(uri, raw);
-      if (decode(await vscode.workspace.fs.readFile(target)) !== current) throw new Error('The original changed while refreshing this review. Try again.');
+      if (decode(await vscode.workspace.fs.readFile(target)) !== current) throw new OriginalChangedError('The original keeps changing while refreshing this review. Try again after saving.');
       if (cached === undefined) await this.context.workspaceState.update(key, review.baseline);
       if (tracking && trackingChanged) await this.context.workspaceState.update(sourceKey, tracking);
       const decisions: Decisions = {};
@@ -437,7 +454,21 @@ export class ReviewService implements vscode.Disposable {
       const nextBaseline = refreshedOriginal?.baseline ?? baseline;
       const next = this.projection(text, nextBaseline);
       if (next.request.path !== loaded.resolved.request.path) throw new Error('A review cannot change its target path.');
-      const target = await this.inspectTarget(uri, loaded.request.files[0]!, loaded.decisions, loaded.tracking);
+      const target = await (async () => {
+        for (let attempt = 0; ; attempt++) {
+          try { return await this.inspectTarget(uri, loaded.request.files[0]!, loaded.decisions, loaded.tracking); }
+          catch (error) {
+            // Only source-only races before any transaction can be replanned.
+            // PDF imports and coordinate-based refresh/split plans must be reviewed again.
+            if (!(error instanceof OriginalChangedError) || attempt >= 2 || replaceReviewed || refreshedOriginal || restructuredTracking) throw error;
+            const latest = await this.loadReview(uri); // Already inside the tracking queue.
+            if (latest.savedText !== loaded.savedText || latest.generation !== loaded.generation || latest.realRequest !== loaded.realRequest) {
+              throw new Error('The request changed while preparing this action. Review it again.');
+            }
+            loaded = latest;
+          }
+        }
+      })();
       await this.assertRawRequest(uri, loaded);
       const oldTracking = loaded.tracking ?? createTrackedReview(loaded.resolved.review.file, loaded.resolved.review.decisions);
       const oldEntries = loaded.resolved.review.entryIndexByHunkId;
@@ -463,16 +494,18 @@ export class ReviewService implements vscode.Disposable {
         ...(nextBaseline === baseline ? {} : {newBaseline: nextBaseline}),
         oldRequest: loaded.savedText, newRequest: text, oldTracking, newTracking};
       await this.context.workspaceState.update(this.journalKey(uri), journal);
+      let writesStarted = false;
       try {
         await this.assertRawRequest(uri, loaded);
         if (decode(await vscode.workspace.fs.readFile(target.uri)) !== target.expected || await findDirtyFile(target.uri.fsPath)) throw new Error('The original changed while preparing this action. Nothing was applied.');
         assertDecisionOrigin(origin);
         if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before applying changes.');
         if (newTracking.text !== target.expected) {
+          writesStarted = true;
           await vscode.workspace.fs.writeFile(target.uri, Buffer.from(newTracking.text, 'utf8'));
           if (decode(await vscode.workspace.fs.readFile(target.uri)) !== newTracking.text) throw new Error('The original changed while applying this action.');
         }
-        if (text !== loaded.savedText) await this.writeRawRequest(uri, loaded, text);
+        if (text !== loaded.savedText) {writesStarted = true; await this.writeRawRequest(uri, loaded, text);}
         if (decode(await vscode.workspace.fs.readFile(target.uri)) !== newTracking.text || await findDirtyFile(target.uri.fsPath)) throw new Error('The original changed while saving the review status.');
         const baselineKey = this.baselineKey(uri, loaded.generation, next.review.identity);
         if (this.context.workspaceState.get<string>(baselineKey) !== nextBaseline) {
@@ -481,6 +514,17 @@ export class ReviewService implements vscode.Disposable {
         await this.context.workspaceState.update(this.trackingKey(uri, loaded.generation, next.review.identity), newTracking);
         await this.context.workspaceState.update(this.journalKey(uri), undefined);
       } catch (error) {
+        if (!writesStarted) {
+          // A late source edit can invalidate a prepared transaction. If nothing
+          // was written, drop only our own journal so the next view can rebase.
+          try {
+            await this.assertRawRequest(uri, loaded);
+            if (JSON.stringify(this.context.workspaceState.get(this.journalKey(uri))) === JSON.stringify(journal)) {
+              await this.context.workspaceState.update(this.journalKey(uri), undefined);
+            }
+          } catch { /* Preserve recovery evidence when the request also changed. */ }
+          throw error;
+        }
         const outcome = await this.recoverReviewUnlocked(uri).catch(() => undefined);
         if (outcome !== 'new') throw error;
       }
@@ -891,11 +935,12 @@ export class ReviewService implements vscode.Disposable {
     const current = decode(await vscode.workspace.fs.readFile(uri));
     if (await findDirtyFile(uri.fsPath)) throw new Error('This file has unsaved edits. Save or undo them before accepting a proposal.');
     if (current !== expected) {
+      if (tracking) throw new OriginalChangedError('The original changed while refreshing this review. Try again after saving.');
       throw new Error('The original has changed since this request was created. Create a fresh request to review the current file.');
     }
     return {uri, expected, current};
   }
-  async getState(uri: vscode.Uri, includeInlineChanges = true, mode: 'review' | 'observe' = 'review'): Promise<ReviewState> {
+  async getState(uri: vscode.Uri, includeInlineChanges = true, mode: 'review' | 'observe' = 'review', sourceRetry = 0): Promise<ReviewState> {
     const configuredShortcut = vscode.workspace.getConfiguration('revisionRequest', uri).get<ReviewState['acceptShortcut']>('acceptShortcut', 'ctrlEnter');
     const base: ReviewState = {
       type: 'state', revision: '', title: 'Revision Request', requestName: path.basename(uri.fsPath),
@@ -937,6 +982,9 @@ export class ReviewService implements vscode.Disposable {
           currentText = target.current;
           base.verifiedTargetHash = requestFingerprint(target.current);
         } catch (error) {
+          if (error instanceof OriginalChangedError && sourceRetry < 2) {
+            return this.getState(uri, includeInlineChanges, mode, sourceRetry + 1);
+          }
           issue = failure(error); base.verified = false; base.verificationIssue = issue;
           if (base.closed) {
             try { currentText = decode(await vscode.workspace.fs.readFile(await this.targetUri(uri, file))); } catch { /* A closed summary may have no current source. */ }

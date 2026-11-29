@@ -38,7 +38,7 @@ On a pending change with original text, click **Refresh original** beside **PDF*
 
 The complete original block of a pending entry is protected, including common characters without stronger highlights. Manually typing the proposed result does not mark the entry Accepted. Ignore can discard a conflicting proposal without changing your current source. Accept all is unavailable while any pending conflict remains; Ignore all still discards all pending proposals. Quick Review stops at a conflict instead of silently skipping or deciding it. Conflicts remain pending and do not trigger completion cleanup.
 
-Unsaved original edits pause application until saved or undone. Source changes also invalidate older review actions; the extension checks the latest source again immediately before writing. A prior local review record is required for automatic tracking. A newly received request still uses exact line and fragment validation, and a mismatch is not automatically relocated.
+Unsaved original edits pause application until saved or undone. Opening the request can still record the verified saved original, so saving an unrelated edit afterward does not require a new request. If the source changes during a refresh, the extension retries against the latest saved contents; repeated changes pause the operation instead of using stale text. Source changes also invalidate older review actions, and the extension checks the latest source again immediately before writing. A prior local review record is required for automatic tracking. A newly received request still uses exact line and fragment validation, and a mismatch is not automatically relocated.
 
 ## Edit a pending proposal
 
