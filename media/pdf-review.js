@@ -263,7 +263,7 @@ document.getElementById('zoom-in').addEventListener('click',()=>changeScale(scal
 document.getElementById('zoom-out').addEventListener('click',()=>changeScale(scale/1.2));
 document.getElementById('zoom-fit').addEventListener('click',()=>{if(pages[0])changeScale((pagesNode.clientWidth-32)/pages[0].width,true);});
 pagesNode.addEventListener('wheel',event=>{
- if(!event.deltaY||event.shiftKey||event.altKey)return;
+ if(!event.ctrlKey||!event.deltaY||event.shiftKey||event.altKey)return;
  event.preventDefault();event.stopPropagation();
  if(!pdfReady)return;
  const units=event.deltaMode===1?32:event.deltaMode===2?100:1;

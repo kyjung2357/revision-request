@@ -1,19 +1,24 @@
 % Revision Request review-only additions. The installed latexdiff supplies its
 % own standard text, float, graphics and verbatim markup at build time.
 % These definitions are never inserted into the user's original manuscript.
-\RequirePackage{amsmath}
-\RequirePackage{hyperref}
+% Do not add amsmath or hyperref after the manuscript's packages: cleveref and
+% other referencing packages depend on their original load order and options.
+\RequirePackage{expl3}
+\ExplSyntaxOn
+% XeTeX's PDF driver otherwise drops destinations without incoming links.
+% Review controls are attached after compilation, so retain those destinations.
+\sys_if_engine_xetex:T { \special{dvipdfmx:config~C~0x0010} }
+\cs_new_protected:Npn \RRpdfdestination #1
+  { \pdf_destination:nn { rrreview.#1 } { xyz } }
+\ExplSyntaxOff
 \makeatletter
-% latexdiff's amsmath adapter saves the original ulem command under this name.
-% Keep it separate so its text-style wrapper cannot shrink display fractions.
-\@ifundefined{sout@orig}{\let\RRoriginalsout\sout}{\let\RRoriginalsout\sout@orig}
-\newcommand{\RRmathstrike}[2]{\hbox{\RRoriginalsout{$\m@th#1#2$}}}
-\renewcommand{\DIFdel}[1]{{\color{red}\ifmmode\mathpalette\RRmathstrike{#1}\else\RRoriginalsout{#1}\fi}}
-\renewcommand{\DIFadd}[1]{{\color{blue}#1}}
 \AtBeginDocument{\@ifpackageloaded{listings}{\lstset{extendedchars=true}}{}}
 \makeatother
 % Nonvisual stable destinations identify proposals after typesetting/reflow.
-\newcommand{\RRpdfanchor}[1]{\hypertarget{rrreview.#1}{}}
+% Keep the manuscript's hyperref behavior when present; otherwise the LaTeX
+% kernel writes a named destination with the current PDF engine's backend.
+\newcommand{\RRpdfanchor}[1]{%
+  \ifdefined\hypertarget\hypertarget{rrreview.#1}{}\else\RRpdfdestination{#1}\fi}
 \newcommand{\RRpdfend}[1]{}
 % In vertical mode a destination after a display can stay on the previous page.
 % Put prose destinations on their first natural line without starting a paragraph.
@@ -21,9 +26,11 @@
   \ifvmode
     \ifdefined\AddToHookNext\AddToHookNext{para/begin}{#1}\else#1\fi
   \else#1\fi}
-\pdfstringdefDisableCommands{%
-  \def\RRpdfanchor#1{}\def\RRpdfend#1{}\def\RRpdfwithtext#1{}%
-  \def\DIFadd#1{#1}\def\DIFdel#1{}%
-  \def\DIFaddbegin{}\def\DIFaddend{}%
-  \def\DIFdelbegin{}\def\DIFdelend{}%
-}
+\ifdefined\pdfstringdefDisableCommands
+  \pdfstringdefDisableCommands{%
+    \def\RRpdfanchor#1{}\def\RRpdfend#1{}\def\RRpdfwithtext#1{}%
+    \def\DIFadd#1{#1}\def\DIFdel#1{}%
+    \def\DIFaddbegin{}\def\DIFaddend{}%
+    \def\DIFdelbegin{}\def\DIFdelend{}%
+  }
+\fi

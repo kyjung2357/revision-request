@@ -20,16 +20,18 @@ async function readPluginMetadata(root = path.resolve(__dirname, '..')) {
 async function main() {
   const {values} = parseArgs({options: {config: {type: 'string'}, diagnose: {type: 'boolean'}, help: {type: 'boolean', short: 'h'}}, strict: true, allowPositionals: false});
   if (values.help) {
-    process.stderr.write('Revision Request plugin MCP launcher\nnode launch-mcp.cjs [--config <absolute-connection-json>] [--diagnose]\n--diagnose checks the selected workspace and reports connection/version details without starting an MCP session.\nRun configure.cjs first using the Generic JSON copied from VS Code.\n');
+    process.stderr.write('Revision Request plugin MCP launcher\nnode launch-mcp.cjs [--config <absolute-connection-json>] [--diagnose]\n--diagnose checks every registered workspace and reports connection/version details without starting an MCP session. Use configure.cjs --add to register another workspace; multiple-workspace MCP calls require workspaceUri.\nRun configure.cjs first using the Generic JSON copied from VS Code.\n');
     return;
   }
-  const entry = await readConfiguration(configurationPath(values.config));
+  const entry = await readConfiguration(configurationPath(values.config), {allowUnavailableWorkspaces: true});
   const metadata = await readPluginMetadata();
   const env = {...process.env, ...entry.env};
   // Always describe this installed plugin; never forward stale identity from a parent process.
   delete env.RR_PLUGIN_METADATA;
   if (metadata) env.RR_PLUGIN_METADATA = JSON.stringify(metadata);
-  const args = values.diagnose ? [...entry.args, '--diagnose'] : entry.args;
+  // Older adapters accepted repeated --workspace flags by silently choosing the last root.
+  // Require explicit routing so their strict parser refuses a multi-workspace launch instead.
+  const args = [...entry.args, ...(entry.workspaces.length > 1 ? ['--workspace-mode', 'explicit'] : []), ...(values.diagnose ? ['--diagnose'] : [])];
   // stdout and stdin belong exclusively to the MCP protocol. Never use a shell.
   const child = spawn(entry.command, args, {
     env, stdio: 'inherit', shell: false, windowsHide: true,

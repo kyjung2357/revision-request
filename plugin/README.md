@@ -36,11 +36,21 @@ Adding this repository as a local marketplace does not publish it to the public 
    Get-Clipboard -Raw | node "<plugin-root>/scripts/configure.cjs" --stdin
    ```
 
-4. Reconnect the plugin's `revision_request` MCP server and keep the VS Code window open. Call `rr_diagnose`, then `rr_get_format` to load the current guide. Call `rr_list_requests` from the agent to verify live workspace access. An empty list is a successful check.
+4. Reconnect the plugin's `revision_request` MCP server and keep the VS Code window open. Call `rr_list_workspaces`, choose the exact root containing the requested file, and pass its returned `workspaceUri` to `rr_diagnose` and `rr_list_requests`. Call `rr_get_format` without arguments to load the current guide. An empty request list is a successful check.
 
-The helper saves the validated generated configuration in `~/.revision-request/mcp.json`. It preserves the extension's command, arguments, environment, and selected workspace. The launcher starts that adapter over stdio without a shell. It does not search for workspaces or guess extension paths.
+The helper saves the validated generated configuration in `~/.revision-request/mcp.json`. It preserves the extension's command, arguments, and environment. The launcher starts that adapter over stdio without a shell. The adapter's repeatable `--workspace <URI>` arguments register up to 16 roots; it does not search for additional workspaces or guess extension paths. For multiple roots the launcher adds `--workspace-mode explicit`, making older adapters fail clearly rather than select only the last root.
 
-Use `--replace` when intentionally switching an existing saved connection to another workspace. Only one connection is selected at a time. To validate the saved configuration and referenced paths without executing it:
+To add another root, copy Generic JSON from that root's VS Code window and import it without removing existing roots:
+
+```text
+node "<plugin-root>/scripts/configure.cjs" --from "<absolute-path-to-generated-json>" --add
+```
+
+`--add` also works with `--stdin`. It requires compatible runtime, adapter, registry, instance, and environment settings and preserves existing entries. Reconnect after adding configuration. Use `--replace` only to intentionally replace the entire saved connection and its registered roots.
+
+Switching between already registered roots needs no reconfiguration. Call `rr_list_workspaces` and use the exact returned `workspaceUri` on each read, create, discovery, status, preview, or authorized decision call; paths remain relative to that root. With multiple configured roots the selector is required, even if only one root is live. With one root it may be omitted. No call changes a shared current workspace, and an unavailable or ambiguous root never falls back to another window. Do not select the first root or a same-named file in another root.
+
+The default saved configuration may be shared across chats; per-call selection keeps their targets independent. Tools cannot add roots automatically. To validate the saved configuration and referenced paths without executing it:
 
 ```text
 node "<plugin-root>/scripts/configure.cjs" --check
@@ -58,9 +68,9 @@ Run **Revision Request: Diagnose MCP Connection** in VS Code, or check the confi
 node "<plugin-root>/scripts/launch-mcp.cjs" --diagnose
 ```
 
-After connecting, the same workflow is available through `rr_diagnose`. It reports the bridge, selected workspace, versions, supported features, and a recovery step for failures. A successful local bridge check does not prove that the agent has discovered `rr_*` tools; call `rr_list_requests` from that agent to verify access.
+After connecting, call `rr_list_workspaces` to see all configured roots, including unavailable or ambiguous ones. `rr_diagnose` accepts `workspaceUri` to report one root's bridge, versions, supported features, and recovery steps; without arguments it reports all configured roots. A successful local bridge check does not prove that the agent has discovered `rr_*` tools; call `rr_list_requests` from that agent with the intended selector to verify access.
 
-The release process synchronizes this plugin's version, format guide, schema, and capability metadata with the extension. Installers keep cached copies, so updating the extension does not itself replace an installed plugin. If diagnostics reports a stale version or guide, update/reinstall the plugin through its host and reconnect; do not edit the cache. Keep the existing workspace configuration unless intentionally switching workspaces.
+The release process synchronizes this plugin's version, format guide, schema, and capability metadata with the extension. Installers keep cached copies, so updating the extension does not itself replace an installed plugin. If diagnostics reports an older adapter or plugin, update the affected components through their normal hosts and reconnect once; do not edit caches manually. Keep the existing root registrations. Switching between them afterward only changes the per-call `workspaceUri`.
 
 For repository development, run `npm run sync:plugin` to regenerate release files or `npm run check:plugin` to detect drift. Both VSIX builds and plugin packaging synchronize these files automatically. `docs/FORMAT.md`, `schemas/revision-request.schema.json`, `compatibility.json`, and the root `package.json` are the owning sources.
 
@@ -76,7 +86,7 @@ After handing off the preview, use `rr_get_request_status` to check decisions wi
 
 Accept, Ignore, and Undo belong to the user by default. Agent decision tools require explicit authorization and the VS Code User setting `revisionRequest.mcp.allowAgentDecisions` already enabled. Plugin setup leaves that setting unchanged.
 
-If connection setup is needed, run the plugin's setup workflow. It uses the configuration generated for the workspace you select. If the generated paths become obsolete, copy and import fresh Generic JSON. If two VS Code windows have the same workspace open, close the duplicate window.
+If the intended root is not registered, run the plugin's setup workflow, copy that window's generated Generic JSON, and import it with `--add`, then reconnect. If generated paths become obsolete, refresh the configuration within the requested setup scope. If two VS Code windows have the same root open, close the duplicate window; never route the call to another available root.
 
 For direct `.rr` authoring without a live connection, the skill includes the same format guide and JSON schema shipped with the extension. Live previews and review-status checks still require VS Code.
 

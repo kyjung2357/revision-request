@@ -1,0 +1,303 @@
+% Revision Request's isolated deletion renderer.
+% Adapted from the shared review-macro.tex revision of 2026-12-04:
+% SHA-256 7d30ce9499eb6f80b0234c9f230068211cf87d80457422fb9ce43dc770c7f871.
+% The shared file is not loaded at runtime and its public review* commands are
+% not changed. The manuscript owns amsmath/hyperref/cleveref package loading;
+% latexdiff supplies color and ulem. Keep this after review-preamble.tex.
+\makeatletter
+\@ifundefined{sout@orig}{\let\RRoriginalsout\sout}{\let\RRoriginalsout\sout@orig}
+\makeatother
+
+% Additions work in text and math mode; unchanged content needs no wrapper.
+\newcommand{\RRadd}[1]{{\color{blue}#1}}
+
+% Deletions may mix text, paragraphs, displaymath, \[...\],
+% equation/equation*, and align/align* (with their numbering and labels).
+% Theorem-like environments and proofs retain their own headings and counters.
+% Lists retain their labels, options and indentation inside deleted passages.
+% Use the math variant automatically inside math mode.
+% Citations are protected automatically, including optional arguments.
+% Protect other complex inline math/references with \mbox when necessary.
+\ExplSyntaxOn
+\tl_new:N \l__rrreview_text_tl
+\tl_new:N \l__rrreview_cite_tl
+\cs_new_protected:Npn \__rrreview_scan:
+  {
+    \peek_meaning_remove:NTF \q_stop { }
+      {
+        \peek_meaning_remove:NTF \c_space_token
+          { \tl_put_right:Nn \l__rrreview_text_tl { ~ } \__rrreview_scan: }
+          {
+            \peek_meaning:NTF \c_group_begin_token
+              { \__rrreview_group:n } { \__rrreview_token:N }
+          }
+      }
+  }
+\cs_new_protected:Npn \__rrreview_group:n #1
+  {
+    \group_begin:
+      \tl_clear:N \l__rrreview_text_tl
+      \__rrreview_scan: #1 \q_stop
+      \exp_args:NNNx \group_end:
+        \tl_put_right:Nn \l__rrreview_text_tl
+          { { \exp_not:V \l__rrreview_text_tl } }
+    \__rrreview_scan:
+  }
+\cs_new_protected:Npn \__rrreview_token:N #1
+  {
+    \tl_if_in:nnTF
+      { \cite \citep \citet \citealt \citealp \citenum
+        \citeauthor \citefullauthor \citeyear \citeyearpar
+        \citetalias \citepalias \Citep \Citet \Citealt \Citealp \Citeauthor
+        \cref \Cref \ref \pageref \eqref \autoref \Autoref
+        \vref \Vref \labelcref \labelcpageref }
+      { #1 }
+      { \__rrreview_cite: #1 }
+      { \tl_put_right:Nn \l__rrreview_text_tl { #1 } \__rrreview_scan: }
+  }
+% Box complete citations and cleveref references before ulem splits prose.
+\NewDocumentCommand \__rrreview_cite: { m s o o m }
+  {
+    \tl_set:Nn \l__rrreview_cite_tl { #1 }
+    \IfBooleanT{#2}{ \tl_put_right:Nn \l__rrreview_cite_tl { * } }
+    \IfNoValueF{#3}{ \tl_put_right:Nn \l__rrreview_cite_tl { [#3] } }
+    \IfNoValueF{#4}{ \tl_put_right:Nn \l__rrreview_cite_tl { [#4] } }
+    \tl_put_right:Nn \l__rrreview_cite_tl { {#5} }
+    \tl_put_right:Nx \l__rrreview_text_tl
+      { \exp_not:N \mbox { \exp_not:V \l__rrreview_cite_tl } }
+    \__rrreview_scan:
+  }
+\cs_new_protected:Npn \__rrreview_deletion_color:
+  {
+    \color{red}
+    \cs_if_exist:NT \hypersetup { \hypersetup{citecolor=red,linkcolor=red} }
+  }
+\cs_new_protected:Npn \RRdeltext #1
+  {
+    \group_begin:
+      \__rrreview_deletion_color:
+      \tl_clear:N \l__rrreview_text_tl
+      \__rrreview_scan: #1 \q_stop
+      \exp_args:NV \RRoriginalsout \l__rrreview_text_tl
+    \group_end:
+  }
+% Split blocks before ulem processes text; displays must stay outside \RRoriginalsout.
+\tl_new:N \l__rrreview_block_tl
+\tl_new:N \l__rrreview_display_tl
+\tl_new:N \l__rrreview_environment_tl
+\clist_const:Nn \c__rrreview_list_clist { enumerate, itemize, description }
+\clist_const:Ne \c__rrreview_block_env_clist
+  { theorem, proposition, corollary, lemma, example, remark, definition, proof,
+    \clist_use:Nn \c__rrreview_list_clist {,} }
+\cs_new_protected:Npn \__rrreview_flush:
+  {
+    \tl_if_blank:VF \l__rrreview_block_tl
+      { \exp_args:NV \RRdeltext \l__rrreview_block_tl }
+    \tl_clear:N \l__rrreview_block_tl
+  }
+\cs_new_protected:Npn \__rrreview_block_scan:
+  {
+    \peek_meaning_remove:NTF \q_stop { \__rrreview_flush: }
+      {
+        \peek_meaning_remove:NTF \c_space_token
+          { \tl_put_right:Nn \l__rrreview_block_tl { ~ } \__rrreview_block_scan: }
+          {
+            \peek_meaning:NTF \c_group_begin_token
+              { \__rrreview_block_group:n } { \__rrreview_block_token:N }
+          }
+      }
+  }
+\cs_new_protected:Npn \__rrreview_block_group:n #1
+  {
+    \tl_put_right:Nn \l__rrreview_block_tl { {#1} }
+    \__rrreview_block_scan:
+  }
+\cs_new_protected:Npn \__rrreview_block_token:N #1
+  {
+    \token_case_meaning:NnF #1
+      {
+        \begin { \__rrreview_block_begin:n }
+        \end   { \__rrreview_block_end:n }
+        \label { \__rrreview_block_label:n }
+        \item  { \__rrreview_list_item: }
+        \[     { \__rrreview_flush: \__rrreview_bracket:w }
+        \par   { \__rrreview_flush: \par \__rrreview_block_scan: }
+      }
+      { \tl_put_right:Nn \l__rrreview_block_tl { #1 } \__rrreview_block_scan: }
+  }
+\cs_new_protected:Npn \__rrreview_block_label:n #1
+  { \__rrreview_flush: \label{#1} \__rrreview_block_scan: }
+\NewDocumentCommand \__rrreview_list_begin: { m o }
+  {
+    \__rrreview_flush:
+    \IfNoValueTF{#2}{\begin{#1}}{\begin{#1}[#2]}
+    \cs_set_eq:NN \__rrreview_list_label:n \makelabel
+    \cs_set_protected:Npn \makelabel ##1
+      { \__rrreview_list_label:n { \RRoriginalsout{\mbox{##1}} } }
+    \__rrreview_block_scan:
+  }
+\NewDocumentCommand \__rrreview_list_item: { o }
+  {
+    \__rrreview_flush:
+    \IfNoValueTF{#1}{\item}{\item[{#1}]}
+    \__rrreview_block_scan:
+  }
+\NewDocumentCommand \__rrreview_statement_begin: { m o }
+  {
+    \__rrreview_flush:
+    \str_if_eq:nnTF {#1} {proof}
+      {
+        \IfNoValueTF{#2}
+          { \begin{proof}[\RRoriginalsout{\mbox{\proofname}}] }
+          { \begin{proof}[{\RRoriginalsout{\mbox{#2}}}] }
+      }
+      { \IfNoValueTF{#2}{\begin{#1}}{\begin{#1}[{#2}]} }
+    \__rrreview_block_scan:
+  }
+\cs_new_protected:Npn \__rrreview_block_end:n #1
+  {
+    \clist_if_in:NnTF \c__rrreview_block_env_clist {#1}
+      { \__rrreview_flush: \end{#1} }
+      { \tl_put_right:Nn \l__rrreview_block_tl { \end{#1} } }
+    \__rrreview_block_scan:
+  }
+\cs_new_protected:Npn \__rrreview_block_begin:n #1
+  {
+    \clist_if_in:nnTF {displaymath,equation,equation*,align,align*} {#1}
+      {
+        \__rrreview_flush:
+        \tl_set:Nn \l__rrreview_environment_tl {#1}
+        \tl_clear:N \l__rrreview_display_tl
+        \__rrreview_display_collect:w
+      }
+      {
+        \clist_if_in:NnTF \c__rrreview_block_env_clist {#1}
+          {
+            \clist_if_in:NnTF \c__rrreview_list_clist {#1}
+              { \__rrreview_list_begin: {#1} }
+              { \__rrreview_statement_begin: {#1} }
+          }
+          { \tl_put_right:Nn \l__rrreview_block_tl { \begin{#1} } \__rrreview_block_scan: }
+      }
+  }
+% Preserve inner environments such as matrices until the display itself ends.
+\cs_new_protected:Npn \__rrreview_display_collect:w #1 \end #2
+  {
+    \tl_put_right:Nn \l__rrreview_display_tl { #1 }
+    \str_if_eq:VnTF \l__rrreview_environment_tl {#2}
+      {
+        \exp_args:NVV \__rrreview_environment:nn
+          \l__rrreview_environment_tl \l__rrreview_display_tl
+        \__rrreview_block_scan:
+      }
+      {
+        \tl_put_right:Nn \l__rrreview_display_tl { \end{#2} }
+        \__rrreview_display_collect:w
+      }
+  }
+\cs_new_protected:Npn \__rrreview_bracket:w #1 \]
+  { \__rrreview_display:n {#1} \__rrreview_block_scan: }
+\cs_new_protected:Npn \__rrreview_display:n #1
+  { \RRdelequation{displaymath}{#1} }
+\cs_new_protected:Npn \__rrreview_environment:nn #1#2
+  {
+    \str_case:nnF {#1}
+      {
+        {align}  { \RRdelalign{align}{#2} }
+        {align*} { \RRdelalign{align*}{#2} }
+      }
+      { \RRdelequation{#1}{#2} }
+  }
+\cs_new_protected:Npn \RRdelblock #1
+  {
+    \group_begin:
+      \__rrreview_deletion_color:
+      \RRstrikeheadings
+      \tl_clear:N \l__rrreview_block_tl
+      \__rrreview_block_scan: #1 \q_stop
+    \group_end:
+  }
+\ExplSyntaxOff
+\newcommand{\RRdel}[1]{\relax\ifmmode
+  \RRdelmath{#1}%
+\else
+  \RRdelblock{#1}%
+\fi}
+
+% Math deletions: use inside math mode, one expression or alignment cell at a time.
+% Center the rule on the measured expression, including tall fractions.
+% Preserve the current math style, baseline, and adjacent replacement spacing.
+\makeatletter
+% amsthm builds each heading in a box, with its separation at the very end.
+% Strike the formatted heading, then restore the gap before the body.
+\newcommand{\RRstrikeheadings}{%
+  \@ifundefined{deferred@thm@head}{}{%
+    \let\RR@originalhead\deferred@thm@head
+    \def\deferred@thm@head##1{\RR@originalhead{%
+      \RRoriginalsout{\mbox{##1\unskip}}\hskip\thm@headsep}}}%
+  \@ifundefined{qedsymbol}{}{%
+    \let\RR@originalqed\qedsymbol
+    \def\qedsymbol{\mbox{\RRoriginalsout{\mbox{\RR@originalqed}}}}}}
+\newsavebox{\RR@mathbox}
+\newcommand{\RR@delmath}[2]{\begingroup
+  \color{red}%
+  \sbox{\RR@mathbox}{$\m@th#1#2$}%
+  \hbox{%
+    \rlap{%
+      \raise\dimexpr(\ht\RR@mathbox-\dp\RR@mathbox-\ULthickness)/2\relax
+      \hbox{\vrule width\wd\RR@mathbox height\ULthickness depth0pt}%
+    }%
+    \usebox{\RR@mathbox}%
+  }%
+\endgroup}
+\newcommand{\RRdelmath}[1]{\mathpalette\RR@delmath{#1}}
+
+% Display bodies run once, so labels, tags, and counter changes run once too.
+\newcommand{\RRdelequation}[2]{\begingroup
+  \begin{#1}%
+    \begingroup
+      \let\split\aligned \let\endsplit\endaligned
+      \RR@delmath{\displaystyle}{#2}%
+    \endgroup
+  \end{#1}%
+\endgroup}
+
+% Strike the already-typeset align cells without changing their dimensions.
+% Equation tags and labels remain under amsmath's control.
+\newsavebox{\RR@fieldstrike}
+\newcommand{\RR@setfield}{%
+  \ifmeasuring@\else
+    \ifdim\wd\z@>\z@
+      \setbox\RR@fieldstrike=\hbox{%
+        \color{red}%
+        \raise\dimexpr(\ht\z@-\dp\z@-\ULthickness)/2\relax
+        \hbox{\vrule width\wd\z@ height\ULthickness depth0pt}%
+      }%
+      \wd\RR@fieldstrike=0pt
+      \ht\RR@fieldstrike=0pt
+      \dp\RR@fieldstrike=0pt
+      \box\RR@fieldstrike
+    \fi
+  \fi
+  \RR@originalfield
+}
+\newcommand{\RR@intertextsetup}{%
+  \RR@originalintertextsetup
+  \let\RR@originalintertext\intertext
+  \long\def\intertext##1{\RR@originalintertext{\RRdeltext{##1}}}%
+}
+\newcommand{\RRdelalign}[2]{\begingroup
+  \let\RR@originalfield\set@field
+  \let\set@field\RR@setfield
+  \let\RR@originalintertextsetup\intertext@
+  \let\intertext@\RR@intertextsetup
+  \begin{#1}#2\end{#1}%
+\endgroup}
+\makeatother
+
+% Ordinary latexdiff fragments stay in their current text/math context.
+% Only complete, validated structural deletions use RRdelblock (see the
+% generator's adapter), so a partial begin/end never enters its block scanner.
+% Stop expansion until an alignment cell has entered its math template.
+\renewcommand{\DIFdel}[1]{\relax\ifmmode\RRdelmath{#1}\else\RRdeltext{#1}\fi}
+\renewcommand{\DIFadd}[1]{{\color{blue}#1}}

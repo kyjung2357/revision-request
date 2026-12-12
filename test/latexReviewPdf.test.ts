@@ -102,6 +102,69 @@ async function checkCompiledFixture(source: string, entries: PdfReviewSourceEntr
   return outputDirectory;
 }
 
+// Review destinations must not introduce hyperref after the source has loaded
+// cleveref, including when the package is hidden inside a separate preamble.
+// Other engines need a working runtime under the generator's file restrictions:
+// RR_TEST_LATEX=1 RR_TEST_LATEX_ENGINES=xelatex,lualatex opts them in.
+const additionalLatexEngines = (process.env.RR_TEST_LATEX_ENGINES ?? '').split(',').map(engine => engine.trim());
+for (const {engine, amsmath} of [
+  {engine: 'pdflatex', amsmath: false}, {engine: 'xelatex', amsmath: false},
+  {engine: 'lualatex', amsmath: false}, {engine: 'pdflatex', amsmath: true},
+]) {
+  test('real PDF preserves cleveref without hyperref using ' + engine + (amsmath ? ' with amsmath' : ''),
+    {skip: process.env.RR_TEST_LATEX !== '1' || (engine !== 'pdflatex' && !additionalLatexEngines.includes(engine))}, async () => {
+    const source = ['% !TEX program = ' + engine, '\\documentclass{article}',
+      ...(amsmath ? ['\\usepackage{amsmath}'] : []), '\\usepackage{cleveref}', '\\begin{document}',
+      '\\section{Baseline}\\label{sec:baseline}',
+      'The old result follows from \\cref{sec:baseline}.', '\\end{document}', ''].join('\n');
+    const output = await checkCompiledFixture(source, [entry(source, 'old result', 'new result')]);
+    const inputs = await fs.readFile(path.join(output, 'review.fls'), 'utf8');
+    assert.doesNotMatch(inputs, /(?:^|\r?\n)INPUT [^\r\n]*[/\\]hyperref\.sty(?:\r?\n|$)/i,
+      'Do not add hyperref to a source that did not load it.');
+    if (!amsmath) assert.doesNotMatch(inputs, /(?:^|\r?\n)INPUT [^\r\n]*[/\\]amsmath\.sty(?:\r?\n|$)/i,
+      'Do not add amsmath after cleveref either.');
+    const log = await fs.readFile(path.join(output, 'review.log'), 'utf8');
+    assert.doesNotMatch(log, /undefined references|Reference .* undefined|multiply-defined labels/);
+  });
+}
+
+test('real PDF retains explicit hyperref options before cleveref',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}',
+    '\\usepackage[unicode,colorlinks,linkcolor=blue,pdftitle={Original PDF title}]{hyperref}',
+    '\\usepackage{cleveref}', '\\begin{document}',
+    '\\section{Baseline}\\label{sec:baseline}',
+    'The old result follows from \\cref{sec:baseline}.', '\\end{document}', ''].join('\n');
+  const output = await checkCompiledFixture(source, [entry(source, 'old result', 'new result')]);
+  const pdf = await PDFDocument.load(await fs.readFile(path.join(output, 'review.pdf')));
+  assert.equal(pdf.getTitle(), 'Original PDF title');
+  const log = await fs.readFile(path.join(output, 'review.log'), 'utf8');
+  assert.doesNotMatch(log, /Option clash|undefined references|Reference .* undefined|multiply-defined labels/);
+});
+
+test('real PDF preserves cleveref loaded by an input preamble without hyperref',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const base = path.resolve('.codex-test-latex-review');
+  await fs.mkdir(base, {recursive: true});
+  const workspace = await fs.mkdtemp(path.join(base, 'cleveref-input-'));
+  const target = path.join(workspace, 'paper.tex'), preamble = path.join(workspace, 'preamble.tex');
+  const source = ['\\documentclass{article}', '\\input{preamble}',
+    '\\begin{document}', '\\section{Baseline}\\label{sec:baseline}',
+    'The old result follows from \\cref{sec:baseline}.', '\\end{document}', ''].join('\n');
+  const preambleSource = '\\RequirePackage{cleveref}\n';
+  await fs.writeFile(target, source); await fs.writeFile(preamble, preambleSource);
+  const entries = [entry(source, 'old result', 'new result')];
+  const outputDirectory = path.join(workspace, '.codex-review-output');
+  const result = await generateLatexReviewPdf({workspaceRoot: workspace, targetPath: target,
+    source, entries, outputDirectory});
+  assert.deepEqual(result.anchors.map(anchor => anchor.entryId), entries.map(change => change.id));
+  assert.equal(await fs.readFile(target, 'utf8'), source);
+  assert.equal(await fs.readFile(preamble, 'utf8'), preambleSource);
+  const inputs = await fs.readFile(path.join(outputDirectory, 'review.fls'), 'utf8');
+  assert.doesNotMatch(inputs, /(?:^|\r?\n)INPUT [^\r\n]*[/\\]hyperref\.sty(?:\r?\n|$)/i);
+  assert.ok(!result.warnings.some(warning => /undefined|multiply/i.test(warning)), JSON.stringify(result.warnings));
+});
+
 test('real PDF keeps distinct review destinations when an expression moves between two align environments',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
   const sum = 'x_{a}+x_{b}+x_{c}+x_{d}+x_{e}+x_{f}+x_{g}+x_{h}';
@@ -164,25 +227,32 @@ test('real PDF can delete an equation with a subscript and superscript on contin
   await checkCompiledFixture(source, [entry(source, display, '', 'deleted_norm')]);
 });
 
-test('a prose review destination follows its first printed line across a page break after a deleted display',
-  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
-  const display = '\\begin{equation}\nx=y\n\\end{equation}';
-  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\usepackage{hyperref}',
-    '\\newcommand{\\breakbeforeline}{\\vadjust pre{\\penalty -10000}}', '\\begin{document}',
-    'First page.', display, '\\par', 'Following\\breakbeforeline\\hypertarget{rrreview.word}{} the old bound.',
-    '\\end{document}', ''].join('\n');
-  const entries = [entry(source, display, '', 'display'), {...entry(source, 'old', 'new', 'prose'), index: 1}];
-  const base = path.resolve('.codex-test-latex-review');
-  await fs.mkdir(base, {recursive: true});
-  const workspace = await fs.mkdtemp(path.join(base, 'prose-page-'));
-  const target = path.join(workspace, 'paper.tex');
-  await fs.writeFile(target, source);
-  const result = await generateLatexReviewPdf({workspaceRoot: workspace, targetPath: target, source, entries,
-    outputDirectory: path.join(workspace, '.codex-review-output')});
-  const [formula, prose, word] = await readReviewAnchors(result.pdf, ['display', 'prose', 'word']);
-  assert.ok(formula!.page < word!.page);
-  assert.equal(prose!.page, word!.page);
-});
+for (const useHyperref of [true, false]) {
+  test('a prose review destination follows its first printed line across a page break after a deleted display using '
+    + (useHyperref ? 'hyperref' : 'native destinations'),
+    {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const display = '\\begin{equation}\nx=y\n\\end{equation}';
+    const source = ['\\documentclass{article}', '\\usepackage{amsmath}',
+      ...(useHyperref
+        ? ['\\usepackage{hyperref}', '\\newcommand{\\wordtarget}{\\hypertarget{rrreview.word}{}}']
+        : ['\\ExplSyntaxOn', '\\newcommand{\\wordtarget}{\\pdf_destination:nn {rrreview.word}{xyz}}', '\\ExplSyntaxOff']),
+      '\\newcommand{\\breakbeforeline}{\\vadjust pre{\\penalty -10000}}', '\\begin{document}',
+      'First page.', display, '\\par', 'Following\\breakbeforeline\\wordtarget{} the old bound.',
+      '\\end{document}', ''].join('\n');
+    const entries = [entry(source, display, '', 'display'), {...entry(source, 'old', 'new', 'prose'), index: 1}];
+    const base = path.resolve('.codex-test-latex-review');
+    await fs.mkdir(base, {recursive: true});
+    const workspace = await fs.mkdtemp(path.join(base, 'prose-page-'));
+    const target = path.join(workspace, 'paper.tex');
+    await fs.writeFile(target, source);
+    const result = await generateLatexReviewPdf({workspaceRoot: workspace, targetPath: target, source, entries,
+      outputDirectory: path.join(workspace, '.codex-review-output')});
+    const [formula, prose, word] = await readReviewAnchors(result.pdf, ['display', 'prose', 'word']);
+    assert.ok(formula!.page < word!.page);
+    assert.equal(prose!.page, word!.page);
+    assert.equal(await fs.readFile(target, 'utf8'), source);
+  });
+}
 
 test('real PDF generation keeps already accepted source text and ignored originals in both snapshots',{skip:process.env.RR_TEST_LATEX!=='1'},async()=>{
   const baseline=String.raw`\documentclass{article}

@@ -124,10 +124,25 @@ async function capture(name){const result=await cdp.send('Page.captureScreenshot
 async function saved(){await poll('document.getElementById("save-status").textContent==="Saved"');return(await store.load(filename)).review.decisions;}
 async function checkWheelZoom(){
  const page='document.querySelector(".pdf-page")';
- const read=()=>cdp.eval('(()=>{const r='+page+'.getBoundingClientRect(),b=document.querySelector(".pdf-control").getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,control:(b.left-r.left)/r.width,label:document.getElementById("zoom-fit").textContent,viewport:visualViewport.scale};})()');
+ const read=()=>cdp.eval('(()=>{const r='+page+'.getBoundingClientRect(),b=document.querySelector(".pdf-control").getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,control:(b.left-r.left)/r.width,label:document.getElementById("zoom-fit").textContent,viewport:visualViewport.scale,top:document.getElementById("pages").scrollTop};})()');
  let previous=await read();
  const x=Math.round(previous.x+previous.w/2),y=Math.round(previous.y+200);
- for(const [delta,modifiers] of [[-100,0],[-100,2],[100,0],[100,2]]){
+ for(const delta of [140,-140]){
+  await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY:delta,modifiers:0});
+  await poll('document.getElementById("pages").scrollTop'+(delta>0?'>':'<')+previous.top);
+  await pause(150);
+  const now=await read();
+  assert.ok(delta>0?now.top>previous.top:now.top<previous.top,'Plain wheel scrolls the document in its requested direction');
+  assert.equal(now.w,previous.w,'Plain wheel does not resize PDF pages');
+  assert.equal(now.h,previous.h,'Plain wheel preserves page height');
+  assert.equal(now.label,previous.label,'Plain wheel preserves the selected zoom level');
+  assert.equal(now.viewport,previous.viewport,'Plain wheel does not zoom the surrounding webview');
+  previous=now;
+ }
+ results.push('Plain wheel scrolls the PDF down and up without changing PDF or webview zoom.');
+ const bypass=await cdp.eval('(()=>{const page='+page+',before=page.clientWidth;return [[false,true,false],[false,false,true],[true,true,false],[true,false,true]].map(([ctrlKey,shiftKey,altKey])=>{const event=new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:-100,ctrlKey,shiftKey,altKey,clientX:'+x+',clientY:'+y+'});page.dispatchEvent(event);return {prevented:event.defaultPrevented,width:page.clientWidth===before};});})()');
+ assert.deepEqual(bypass,Array.from({length:4},()=>({prevented:false,width:true})),'Shift/Alt wheel combinations keep their existing native handling');
+ for(const [delta,modifiers] of [[-100,2],[100,2]]){
   await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,deltaX:0,deltaY:delta,modifiers});
   await poll('Math.abs('+page+'.getBoundingClientRect().width-'+previous.w+')>1');
   const now=await read();
@@ -137,7 +152,7 @@ async function checkWheelZoom(){
   assert.equal(now.viewport,previous.viewport,'Ctrl+wheel does not zoom the surrounding webview');
   previous=now;
  }
- const burst=await cdp.eval('(async()=>{const page='+page+',canvas=page.querySelector("canvas"),start=page.clientWidth;for(let i=0;i<24;i++)page.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:-3,deltaMode:1,clientX:'+x+',clientY:'+y+'}));await new Promise(requestAnimationFrame);return {same:canvas===page.querySelector("canvas"),larger:page.clientWidth>start,label:document.getElementById("zoom-fit").textContent};})()');
+ const burst=await cdp.eval('(async()=>{const page='+page+',canvas=page.querySelector("canvas"),start=page.clientWidth;for(let i=0;i<24;i++)page.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:-3,deltaMode:1,ctrlKey:true,clientX:'+x+',clientY:'+y+'}));await new Promise(requestAnimationFrame);return {same:canvas===page.querySelector("canvas"),larger:page.clientWidth>start,label:document.getElementById("zoom-fit").textContent};})()');
  assert.deepEqual(burst,{same:true,larger:true,label:'400%'});
  await poll(page+'.querySelector("canvas").width>='+page+'.clientWidth');
  await cdp.eval('document.getElementById("pages").scrollLeft=220');
@@ -146,10 +161,10 @@ async function checkWheelZoom(){
  await poll(page+'.clientWidth<'+wide.w);
  const narrower=await read();
  assert.ok(Math.abs(narrower.x+(offCenterX-wide.x)*narrower.w/wide.w-offCenterX)<2,'Zoom keeps the horizontal anchor on an overflowing page');
- await cdp.eval('for(let i=0;i<40;i++)'+page+'.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:1,deltaMode:2,clientX:'+x+',clientY:'+y+'}))');
+ await cdp.eval('for(let i=0;i<40;i++)'+page+'.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:1,deltaMode:2,ctrlKey:true,clientX:'+x+',clientY:'+y+'}))');
  await poll('document.getElementById("zoom-fit").textContent==="25%"');
  await click('#zoom-fit');await poll('document.getElementById("zoom-fit").textContent==="Fit width"');
- results.push('Plain and Ctrl+wheel zoom the PDF under the pointer, preserve review controls and coalesce wheel bursts within 25–400%.');
+ results.push('Ctrl+wheel zooms the PDF under the pointer, preserves review controls and coalesces wheel bursts within 25–400%; Shift/Alt combinations pass through.');
 }
 async function main(){
  await fs.mkdir(runDir,{recursive:true});await fs.writeFile(filename,await fixture());await startServer();await setupEditor();await startBrowser();

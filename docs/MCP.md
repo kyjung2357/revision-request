@@ -9,14 +9,24 @@ This works with existing UTF-8 text files such as `.py`, `.ts`, `.md`, `.json`, 
 1. Open and trust the target local workspace in VS Code with Revision Request enabled.
 2. Run **Revision Request: Copy MCP Configuration** from the Command Palette.
 3. Choose the workspace if more than one is open, then select generic JSON or Codex TOML. Add the copied configuration to your MCP client's server settings in the format it accepts. Preserve the generated executable, arguments, environment, and workspace values instead of guessing an extension installation path.
-4. Reload or reconnect that MCP server in your client. Call `rr_diagnose`, then `rr_get_format` to read the current instructions. The format tool works offline; call `rr_list_requests` to verify live workspace access. An empty list is a successful connection check.
+4. Reload or reconnect that MCP server in your client. Call `rr_list_workspaces`, choose the intended root, and pass its returned `workspaceUri` to `rr_diagnose` and `rr_list_requests`. Call `rr_get_format` without arguments to read the current instructions; it works offline. An empty request list is a successful connection check.
 5. Keep the relevant VS Code workspace window open for source reads, request creation, previews, and review status.
 
 The bundled adapter communicates with the client over **stdio** and connects to the extension's **local VS Code bridge**. Its generated configuration uses VS Code's Node runtime with `ELECTRON_RUN_AS_NODE`, so a separate Node installation is not required. Revision Request does not need a model API key. Copying configuration does not edit your client's settings automatically.
 
-The extension keeps a stable adapter copy in its global storage and refreshes it on activation, so the copied configuration does not depend on a versioned extension installation directory. The generated configuration pins the selected workspace URI. If two live VS Code windows have the same workspace open, close the extra window: the adapter rejects ambiguous instances instead of choosing one silently. An optional `--instance-id` can pin a specific bridge instance, but that instance changes on reload; the generated configuration uses the workspace instead.
+The extension keeps a stable adapter copy in its global storage and refreshes it on activation, so the copied configuration does not depend on a versioned extension installation directory. Each generated configuration registers the selected workspace URI. The adapter accepts repeatable `--workspace <URI>` arguments for an allowlist of up to 16 roots. Include `--workspace-mode explicit` in multi-root launches; the plugin launcher adds this guard so an older adapter fails clearly instead of interpreting only the last root. If two live VS Code windows have the same root open, close the extra window: the adapter rejects ambiguous instances instead of choosing one silently. An optional `--instance-id` can pin a specific bridge instance, but that instance changes on reload; the generated configuration uses the workspace instead.
 
 The bundled format guide, schema, and examples remain available through MCP even when the VS Code bridge is unavailable. File and review tools require the live bridge and a trusted local workspace. Remote and virtual workspaces are not supported by this adapter.
+
+## Choose a workspace for each call
+
+`rr_list_workspaces` is read-only and lists every configured root, including unavailable or ambiguous roots. Choose the exact returned `workspaceUri` containing the requested manuscript or file. Do not choose the first root, the only live root, the focused window, or a matching filename in another root. If the intended root is unclear, clarify it before reading or creating a request.
+
+Pass that same `workspaceUri` to reads, creation, request discovery, status, preview, and any authorized decisions. Keep `path` and `proposedPath` relative to that root. With exactly one configured root, existing calls may omit `workspaceUri`. With multiple configured roots, every workspace-scoped call requires it, even when only one root is currently available. `rr_diagnose` also accepts the selector, but without arguments it reports all configured roots; `rr_get_format` remains argument-free and available offline.
+
+There is no mutable current workspace and no fallback to another window. The default plugin configuration can be shared across chats; selecting the root on each call prevents one chat from changing another chat's target. Switching between registered roots needs no reconfiguration.
+
+If the root is not registered, copy Generic JSON from that VS Code window and import it with the plugin helper's `--add`, then reconnect. `--add` preserves existing roots and requires compatible runtime, adapter, registry, instance, and environment settings; `--replace` intentionally replaces the entire saved connection. See [plugin setup](https://github.com/kyjung2357/revision-request/blob/main/plugin/README.md#connect-the-intended-workspace). MCP tools cannot expand the allowlist automatically.
 
 ## Diagnose a connection
 
@@ -24,21 +34,21 @@ Run **Revision Request: Diagnose MCP Connection** in VS Code, even when the agen
 
 A running bridge does not prove that the agent has loaded its tools. The report distinguishes a last observed initialization, tool-list request, or tool call from current tool exposure, which VS Code cannot inspect. No plugin metadata means **unknown**: a direct MCP setup may not use a plugin, and an older launcher cannot report its version.
 
-When tools are available, call `rr_diagnose`, then `rr_get_format`. Both remain available when the bridge is offline; diagnostics reports the unavailable bridge and the format tool still returns its bundled guide. The current guide takes precedence over cached plugin instructions. Version differences, missing supported features, and different guide fingerprints appear as warnings. `.rr` files remain unversioned.
+When tools are available, call `rr_list_workspaces`, then `rr_diagnose` with the intended root's `workspaceUri`, and `rr_get_format` without arguments. Without a selector, `rr_diagnose` reports all configured roots. Diagnostics and the format tool remain available when a bridge is offline; diagnostics reports the unavailable root and the format tool still returns its bundled guide. The current guide takes precedence over cached plugin instructions. Version differences, missing supported features, and different guide fingerprints appear as warnings. `.rr` files remain unversioned.
 
 For a terminal check without starting a client session, append `--diagnose` to the generated adapter command. Plugin users can run `node scripts/launch-mcp.cjs --diagnose` from their plugin directory. This prints a JSON report once; it does not prove that the agent has discovered the tools. Missing configuration is reported by the launcher before the adapter can start.
 
-The release build synchronizes the plugin manifests, format guide, schema, and capability metadata from the extension sources. `npm run package` produces both the VSIX and matching plugin ZIP. Update both installed components and reconnect the MCP client; replacing the VSIX alone does not refresh a cached plugin or an already-running adapter. Do not edit plugin cache directories by hand.
+The release build synchronizes the plugin manifests, format guide, schema, and capability metadata from the extension sources. `npm run package` produces both the VSIX and matching plugin ZIP. Older installed adapters and plugins need an update and reconnect once to use multiple registered roots; switching between those roots afterward needs only the per-call selector. Replacing the VSIX alone does not refresh a cached plugin or an already-running adapter. Do not edit plugin cache directories by hand.
 
 ## The agent cannot approve by default
 
-The VS Code User setting `revisionRequest.mcp.allowAgentDecisions` defaults to **false**. In this mode:
+The VS Code User setting `revisionRequest.mcp.allowAgentDecisions` defaults to **false**. When it is disabled for every registered root:
 
 - `rr_decide` and `rr_undo` are absent from the available tool list.
 - The server also rejects direct attempts to invoke those operations, including bulk Accept or Ignore. Hiding tools is not the only enforcement.
 - The user can still Accept, Ignore, and Undo in the extension's UI.
 
-Only an explicit **User-level** setting enables agent decisions. This is an application-scoped preference; a workspace's `.vscode/settings.json` cannot grant it:
+Decision tools may be listed when any registered root enables them, but every decision is checked against the selected root's permission. Only an explicit **User-level** setting enables agent decisions. This is an application-scoped preference; a workspace's `.vscode/settings.json` cannot grant it:
 
 ```json
 { "revisionRequest.mcp.allowAgentDecisions": true }
@@ -52,8 +62,8 @@ This setting governs **Revision Request's MCP decision tools**. It does not sand
 
 A normal agent workflow is:
 
-1. Call `rr_diagnose`, then read `rr://format` or call `rr_get_format` without arguments. Use these current instructions instead of an older cached guide.
-2. Call `rr_read_target` with a workspace-relative path. It returns `path`, exact saved `content`, its SHA-256 `hash`, and `existingRequestPaths`. If the original already has a request, show the user its path and ask whether to keep it or revise it. Wait for the answer. Keep one `.rr` per original, including completed requests retained on disk. Keep the text and hash together. Save or undo unsaved target edits first; reads and proposals refuse dirty targets.
+1. Call `rr_list_workspaces` and choose the exact configured root containing the requested file. Call `rr_diagnose` with its `workspaceUri`, then read `rr://format` or call `rr_get_format` without arguments. Use these current instructions instead of an older cached guide. Carry the same selector through the remaining calls.
+2. Call `rr_read_target` with that `workspaceUri` and a path relative to the selected root. It returns `path`, exact saved `content`, its SHA-256 `hash`, and `existingRequestPaths`. If the original already has a request, show the user its path and ask whether to keep it or revise it. Wait for the answer. Keep one `.rr` per original, including completed requests retained on disk. Keep the text and hash together. Save or undo unsaved target edits first; reads and proposals refuse dirty targets.
 3. Prepare `request` entries with original 1-based first-line numbers and exact `before`/`after` fragments or LF-separated blocks. Group only consecutive changed lines that form one independently reviewable change. Even one unchanged line, including a blank line, comment, or environment delimiter, requires separate entries. Keep matching context within changed lines; a shared purpose never overrides that boundary. See the [format and grouping rules](FORMAT.md#structure) for exact matching, multiline blocks, and LaTeX boundaries. Omit `reason` or use `""` when no explanation is needed.
 4. Call `rr_create_request` using the returned hash as `expectedHash` and a fresh `clientRequestId` for this proposal.
 5. Use the returned request ID with `rr_open_preview` when the user should see the review.
@@ -71,13 +81,14 @@ def square(x):
 First call `rr_read_target`:
 
 ```json
-{ "path": "src/math.py" }
+{ "workspaceUri": "<exact URI returned by rr_list_workspaces>", "path": "src/math.py" }
 ```
 
 Pass that object to `rr_read_target`, then send this shape to `rr_create_request` with the actual returned hash:
 
 ```json
 {
+  "workspaceUri": "<same URI used for rr_read_target>",
   "path": "src/math.py",
   "expectedHash": "<hash returned by rr_read_target>",
   "clientRequestId": "7426dddf-85b8-4d67-9f4d-4f5b555d263d",
@@ -108,11 +119,12 @@ If the source changed before request creation, read it again and prepare a fresh
 
 Use `rr_create_request_from_files` when a separately modified copy already exists. The server compares it with the original and groups changed runs into review entries. For `.tex`, `.ltx`, and `.latex` files, automatic grouping also separates recognizable prose/display-math/environment boundaries while keeping complete changed environment blocks together. Unchanged lines separate independent edits. The comparison is structural rather than a full TeX parser, so review the generated grouping. Explicit entries passed to `rr_create_request` retain the boundaries supplied by the caller. Use `rr_create_request` instead when the agent is supplying specific fragments or blocks directly.
 
-1. Call `rr_read_target` for the original, then for the modified copy. Both must be saved UTF-8 files inside the connected workspace. Keep each returned `hash`.
-2. Call `rr_create_request_from_files` with their workspace-relative paths, both hashes, and a fresh `clientRequestId`:
+1. Select the exact root with `rr_list_workspaces`, then call `rr_read_target` for the original and modified copy using the same `workspaceUri`. Both must be saved UTF-8 files inside that root. Keep each returned `hash`.
+2. Call `rr_create_request_from_files` with that `workspaceUri`, their workspace-relative paths, both hashes, and a fresh `clientRequestId`:
 
 ```json
 {
+  "workspaceUri": "<same URI used for both rr_read_target calls>",
   "path": "paper/section.tex",
   "proposedPath": "paper/section.proposed.tex",
   "expectedHash": "<hash returned for the original>",
@@ -123,7 +135,7 @@ Use `rr_create_request_from_files` when a separately modified copy already exist
 
 An optional `reason` explains the generated changes; omit it when unnecessary. The server creates only `paper/section.tex.rr`, with pending entries and a creation time. It does not modify either input or overwrite an existing request. Dirty files, stale hashes, identical inputs, and paths outside the connected workspace are refused. Changes consisting only of line endings or the final newline cannot be represented and are also refused.
 
-3. Call `rr_open_preview` with the returned `requestId` for human review, then use `rr_get_request_status` to check later decisions. Creation does not open the preview or accept any changes automatically.
+3. Call `rr_open_preview` with the same `workspaceUri` and returned `requestId` for human review, then use that selector with `rr_get_request_status` to check later decisions. Creation does not open the preview or accept any changes automatically.
 
 Use the same `clientRequestId` and payload only when retrying the same operation. Read both files again and use a fresh ID when preparing a different proposal. Do not send `status` or `time`; the server supplies them.
 
@@ -131,20 +143,21 @@ The VS Code creation dialog also offers **Git commit** originals. This MCP tool 
 
 ## Tools
 
-Paths are relative to the connected workspace. Request IDs, revisions, hunk IDs, and hashes are returned values; do not infer them from filenames or line numbers.
+Paths are relative to the selected root. Every workspace-scoped tool below accepts `workspaceUri`: it is required with multiple configured roots and may be omitted with exactly one. Request IDs, revisions, hunk IDs, and hashes belong to that workspace; use returned values and do not infer them from filenames or line numbers.
 
 | Tool | Arguments | Purpose |
 | --- | --- | --- |
-| `rr_diagnose` | None | Reports the workspace connection, component versions, and format compatibility without changing files or decisions. |
+| `rr_list_workspaces` | None | Lists configured roots and their availability or ambiguity status without changing access. |
+| `rr_diagnose` | Optional `workspaceUri` | Reports the selected root's connection, versions, and compatibility; without arguments, reports all configured roots. |
 | `rr_get_format` | None | Returns the guide, schema, and example, including when the VS Code bridge is offline. |
-| `rr_read_target` | `path` | Returns the saved UTF-8 content, its hash, and existing request paths for the target. |
-| `rr_create_request` | `path`, `expectedHash`, `clientRequestId`, `request: [{line, before, after, reason?}]` | Creates fragment/block changes with server-generated time and pending statuses. |
-| `rr_create_request_from_files` | `path`, `proposedPath`, `expectedHash`, `expectedProposedHash`, `clientRequestId`; optional `reason` | Compares two saved workspace files and creates a pending request while preserving both inputs. |
-| `rr_list_requests` | Optional `includeCompleted` (default `false`) | Lists existing requests; set true to also include retained completion receipts after cleanup. |
-| `rr_get_request_status` | `requestId` | Retrieves the request's current review state or retained completion receipt. |
-| `rr_open_preview` | `requestId` | Opens or reveals the preview at its first pending change, without making a decision. |
-| `rr_decide` | `requestId`, `revision`, `decision`: `accepted` or `ignored`; optional `hunkId` | **Only when agent decisions are enabled.** Decides one hunk, or all pending hunks when `hunkId` is omitted. |
-| `rr_undo` | `requestId`, `revision`, `hunkId` | **Only when agent decisions are enabled.** Returns one resolved hunk to pending through the same checks as UI Undo. |
+| `rr_read_target` | `workspaceUri`; `path` | Returns the saved UTF-8 content, its hash, and existing request paths for the target. |
+| `rr_create_request` | `workspaceUri`; `path`, `expectedHash`, `clientRequestId`, `request: [{line, before, after, reason?}]` | Creates fragment/block changes with server-generated time and pending statuses. |
+| `rr_create_request_from_files` | `workspaceUri`; `path`, `proposedPath`, `expectedHash`, `expectedProposedHash`, `clientRequestId`; optional `reason` | Compares two saved workspace files and creates a pending request while preserving both inputs. |
+| `rr_list_requests` | `workspaceUri`; optional `includeCompleted` (default `false`) | Lists existing requests; set true to also include retained completion receipts after cleanup. |
+| `rr_get_request_status` | `workspaceUri`; `requestId` | Retrieves the request's current review state or retained completion receipt. |
+| `rr_open_preview` | `workspaceUri`; `requestId` | Opens or reveals the preview at its first pending change, without making a decision. |
+| `rr_decide` | `workspaceUri`; `requestId`, `revision`, `decision`: `accepted` or `ignored`; optional `hunkId` | **Only when agent decisions are enabled.** Decides one hunk, or all pending hunks when `hunkId` is omitted. |
+| `rr_undo` | `workspaceUri`; `requestId`, `revision`, `hunkId` | **Only when agent decisions are enabled.** Returns one resolved hunk to pending through the same checks as UI Undo. |
 
 Request discovery scans up to 1,000 `.rr` files and excludes dependency, Git metadata, and internal work folders. A live completed request can appear even without `includeCompleted`; that option adds stored completion receipts. Keep the returned request ID when creating a request, including one in an excluded folder.
 
@@ -193,7 +206,7 @@ Per-block Undo requires the request to remain available. Keep it with **No** at 
 
 ## Connection and validation errors
 
-If format resources work but file tools cannot connect, reopen and trust the intended local VS Code workspace and reconnect using its generated configuration. If a path is rejected, use a forward-slash path inside that workspace; absolute paths, traversal, and escaping symlinks are not accepted. Existing UTF-8 text targets are supported; binary files and creating, deleting, or renaming target files are outside this format.
+If format resources work but file tools cannot connect, inspect `rr_list_workspaces` and diagnose the intended `workspaceUri`. For an unavailable registered root, open and trust that exact local VS Code workspace. Resolve duplicate-window ambiguity without falling back to another root. If the root is not configured, import its extension-generated Generic JSON with `--add` and reconnect; do not replace the saved connection merely to switch between registered roots. If a path is rejected, use a forward-slash path inside that workspace; absolute paths, traversal, and escaping symlinks are not accepted. Existing UTF-8 text targets are supported; binary files and creating, deleting, or renaming target files are outside this format.
 
 Identical proposals are rejected as `NO_CHANGES`. Malformed UTF-8 or unpaired Unicode surrogates cannot be saved as exact source text. Use LF (`\n` in JSON) between logical lines in a block; CR is rejected. Do not copy a file's UTF-8 BOM or the block's final physical line ending into a fragment. The extension preserves saved line endings and the BOM separately.
 

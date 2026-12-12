@@ -251,3 +251,194 @@ test('launcher forwards only its own metadata and diagnosis flag without changin
   assert.equal(JSON.parse(legacy.stdout).metadata, null, 'Incomplete packages must not reuse inherited plugin identity.');
   assert.deepEqual(await fs.readFile(filename), previous);
 });
+
+test('configuration parses repeated roots and keeps an optional instance pin last', async () => {
+  const second = path.join(scratch, 'multiple # percent% 한글 workspace'); await fs.mkdir(second);
+  const input = configuration(), entry = input.mcpServers.revision_request;
+  const originalUri = entry.args[4], secondUri = pathToFileURL(second).href;
+  entry.args.push('--workspace', secondUri, '--instance-id', '12345678-1234-1234-1234-123456789abc');
+  const parsed = parseConfiguration(JSON.stringify(input));
+  assert.deepEqual(parsed.args, entry.args);
+  assert.equal(parsed.workspace, originalWorkspace);
+  assert.deepEqual(parsed.workspaces, [originalWorkspace, second]);
+  assert.deepEqual(parsed.workspaceUris, [originalUri, secondUri]);
+  const filename = location(); await saveConfiguration(JSON.stringify(input), filename);
+  assert.deepEqual((await readConfiguration(filename)).args, entry.args);
+  entry.args.splice(5, 0, '--workspace', originalUri + '/');
+  assert.deepEqual(parseConfiguration(JSON.stringify(input)).args, parsed.args, 'Canonical duplicate roots do not multiply scope.');
+});
+
+test('setup --add creates missing settings, appends two roots, and duplicate adds are byte-idempotent', async () => {
+  const filename = location(), command = path.join(plugin, 'scripts/configure.cjs');
+  const firstInput = JSON.stringify(configuration());
+  const first = await run(command, ['--stdin', '--config', filename, '--add'], firstInput);
+  assert.equal(first.code, 0, first.stderr);
+  const added = [];
+  for (const name of ['added workspace one', 'added workspace two']) {
+    const directory = path.join(scratch, name); await fs.mkdir(directory); added.push(directory);
+    const result = await run(command, ['--stdin', '--config', filename, '--add'], JSON.stringify(configuration(directory)));
+    assert.equal(result.code, 0, result.stderr);
+  }
+  const parsed = await readConfiguration(filename);
+  assert.deepEqual(parsed.workspaces, [originalWorkspace, ...added]);
+  assert.deepEqual(parsed.args.slice(0, 5), configuration().mcpServers.revision_request.args);
+  const before = await fs.readFile(filename);
+  const duplicate = configuration();
+  duplicate.mcpServers.revision_request.args[4] = duplicate.mcpServers.revision_request.args[4].replace('original', '%6friginal') + '/';
+  await saveConfiguration(JSON.stringify(duplicate), filename, false, true);
+  assert.deepEqual(await fs.readFile(filename), before);
+  const checked = await run(command, ['--check', '--config', filename]);
+  assert.equal(checked.code, 0, checked.stderr);
+  assert.match(checked.stdout, /Workspaces \(3\)/);
+  for (const uri of parsed.workspaceUris) assert.ok(checked.stdout.includes(uri));
+  const help = await run(command, ['--help']); assert.match(help.stdout, /--add/); assert.match(help.stdout, /workspaceUri/);
+  await saveConfiguration(JSON.stringify(configuration(added[0])), filename, true);
+  assert.deepEqual((await readConfiguration(filename)).workspaces, [added[0]], '--replace replaces the entire set.');
+});
+
+test('adding rejects incompatible transports, instance pins and invalid roots without changing saved bytes', async () => {
+  const filename = location(); await saveConfiguration(JSON.stringify(configuration()), filename);
+  const previous = await fs.readFile(filename);
+  const alternateRuntime = path.join(scratch, 'other-runtime'); await fs.writeFile(alternateRuntime, '');
+  const alternateAdapter = path.join(scratch, 'alternate-adapter', 'rr-mcp.cjs');
+  await fs.mkdir(path.dirname(alternateAdapter)); await fs.writeFile(alternateAdapter, '');
+  const notDirectory = path.join(scratch, 'not-a-workspace'); await fs.writeFile(notDirectory, '');
+  for (const mutate of [
+    value => {value.command = alternateRuntime;},
+    value => {value.args[0] = alternateAdapter;},
+    value => {value.args[2] = path.join(scratch, 'different-registry');},
+    value => {value.args.push('--instance-id', '12345678-1234-1234-1234-123456789abc');},
+    value => {value.env.EXTRA = 'unsupported';},
+    value => {value.args.push('--workspace', pathToFileURL(path.join(scratch, 'missing-added-root')).href);},
+    value => {value.args.push('--workspace', pathToFileURL(notDirectory).href);},
+  ]) {
+    const input = configuration(); mutate(input.mcpServers.revision_request);
+    await assert.rejects(saveConfiguration(JSON.stringify(input), filename, false, true));
+    assert.deepEqual(await fs.readFile(filename), previous);
+  }
+  await assert.rejects(saveConfiguration(JSON.stringify(configuration()), filename, true, true), /cannot be combined/);
+  assert.deepEqual(await fs.readFile(filename), previous);
+  const command = path.join(plugin, 'scripts/configure.cjs');
+  for (const args of [['--stdin', '--add', '--replace'], ['--check', '--add']]) {
+    const result = await run(command, [...args, '--config', filename], JSON.stringify(configuration()));
+    assert.equal(result.code, 1); assert.match(result.stderr, /cannot be combined/);
+    assert.deepEqual(await fs.readFile(filename), previous);
+  }
+  const pinned = configuration(); pinned.mcpServers.revision_request.args.push('--instance-id', '12345678-1234-1234-1234-123456789abc');
+  await saveConfiguration(JSON.stringify(pinned), filename, true);
+  const pinnedBytes = await fs.readFile(filename);
+  await assert.rejects(saveConfiguration(JSON.stringify(configuration()), filename, false, true), /instance pin/);
+  assert.deepEqual(await fs.readFile(filename), pinnedBytes);
+  const second = path.join(scratch, 'pinned added workspace'); await fs.mkdir(second);
+  const secondPinned = configuration(second);
+  secondPinned.mcpServers.revision_request.args.push('--instance-id', '12345678-1234-1234-1234-123456789abc');
+  const merged = await saveConfiguration(JSON.stringify(secondPinned), filename, false, true);
+  assert.deepEqual(merged.args.slice(-2), pinned.mcpServers.revision_request.args.slice(-2));
+  assert.deepEqual(merged.workspaces, [originalWorkspace, second]);
+});
+
+test('configuration rejects URI hosts, malformed encoding, queries, fragments and invalid argument ordering', () => {
+  for (const uri of [
+    'file://remote-server/share', 'file://localhost/C:/workspace', 'file://user:pass@host/root',
+    'file:///workspace?query=1', 'file:///workspace?', 'file:///workspace#fragment', 'file:///workspace#',
+    'file:///broken%ZZ', 'file:///encoded%2Fslash', 'file:///encoded%00null',
+    'file:///unescaped space', 'file:///back\\slash', ' file:///workspace',
+  ]) {
+    const input = configuration(); input.mcpServers.revision_request.args[4] = uri;
+    assert.throws(() => parseConfiguration(JSON.stringify(input)), /local file URI/, uri);
+  }
+  for (const extra of [
+    ['--workspace'], ['--instance-id', '12345678-1234-1234-1234-123456789abc', '--workspace', 'file:///root'],
+    ['--workspace', '--instance-id'], ['--registry-dir', 'file:///root'], ['--instance-id', 'invalid'],
+  ]) {
+    const input = configuration(); input.mcpServers.revision_request.args.push(...extra);
+    assert.throws(() => parseConfiguration(JSON.stringify(input)));
+  }
+  const empty = configuration(); empty.mcpServers.revision_request.args = empty.mcpServers.revision_request.args.slice(0, 3);
+  assert.throws(() => parseConfiguration(JSON.stringify(empty)));
+});
+
+test('configuration caps distinct roots at sixteen including additions and preserves all existing roots', async () => {
+  const directories = [originalWorkspace];
+  for (let index = 1; index <= 16; index++) {
+    const directory = path.join(scratch, 'bounded-root-' + index); await fs.mkdir(directory); directories.push(directory);
+  }
+  const input = configuration(), entry = input.mcpServers.revision_request;
+  for (const directory of directories.slice(1, 16)) entry.args.push('--workspace', pathToFileURL(directory).href);
+  const filename = location(); await saveConfiguration(JSON.stringify(input), filename);
+  assert.equal((await readConfiguration(filename)).workspaces.length, 16);
+  const previous = await fs.readFile(filename);
+  await saveConfiguration(JSON.stringify(configuration()), filename, false, true);
+  assert.deepEqual(await fs.readFile(filename), previous);
+  await assert.rejects(saveConfiguration(JSON.stringify(configuration(directories[16])), filename, false, true), /16 distinct/);
+  assert.deepEqual(await fs.readFile(filename), previous);
+  entry.args.push('--workspace', pathToFileURL(directories[16]).href);
+  assert.throws(() => parseConfiguration(JSON.stringify(input)), /16 distinct/);
+});
+
+test('concurrent setup additions serialize without losing either registered root', async () => {
+  const filename = location(); await saveConfiguration(JSON.stringify(configuration()), filename);
+  const directories = [path.join(scratch, 'concurrent one'), path.join(scratch, 'concurrent two')];
+  await Promise.all(directories.map(directory => fs.mkdir(directory)));
+  await Promise.all(directories.map(directory => saveConfiguration(JSON.stringify(configuration(directory)), filename, false, true)));
+  const actual = (await readConfiguration(filename)).workspaces;
+  assert.equal(actual[0], originalWorkspace);
+  assert.deepEqual(new Set(actual), new Set([originalWorkspace, ...directories]));
+  assert.deepEqual(await fs.readdir(path.dirname(filename)), ['mcp.json'], 'Completed saves leave neither staging files nor locks.');
+});
+
+test('launcher forwards every registered URI and optional instance pin verbatim for diagnosis', async () => {
+  const fakeAdapter = path.join(scratch, 'multi-launch-adapter', 'rr-mcp.cjs');
+  await fs.mkdir(path.dirname(fakeAdapter));
+  await fs.writeFile(fakeAdapter, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+  const second = path.join(scratch, 'launcher encoded # percent% space'); await fs.mkdir(second);
+  const config = configuration(); config.mcpServers.revision_request.args[0] = fakeAdapter;
+  config.mcpServers.revision_request.args.push('--workspace', pathToFileURL(second).href, '--instance-id', '12345678-1234-1234-1234-123456789abc');
+  const filename = location(); await saveConfiguration(JSON.stringify(config), filename);
+  const previous = await fs.readFile(filename);
+  const result = await run(path.join(plugin, 'scripts/launch-mcp.cjs'), ['--config', filename, '--diagnose']);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), [...config.mcpServers.revision_request.args.slice(1), '--workspace-mode', 'explicit', '--diagnose']);
+  assert.deepEqual(await fs.readFile(filename), previous);
+});
+
+test('multi-workspace launch refuses older adapters instead of silently selecting the last root', async () => {
+  const fakeAdapter = path.join(scratch, 'legacy-adapter', 'rr-mcp.cjs');
+  await fs.mkdir(path.dirname(fakeAdapter));
+  await fs.writeFile(fakeAdapter, 'const {values} = require("node:util").parseArgs({options:{"registry-dir":{type:"string"}, workspace:{type:"string"}, "instance-id":{type:"string"}, diagnose:{type:"boolean"}},strict:true}); process.stdout.write(values.workspace);');
+  const second = path.join(scratch, 'legacy guard second root'); await fs.mkdir(second);
+  const input = configuration(); input.mcpServers.revision_request.args[0] = fakeAdapter;
+  const filename = location(); await saveConfiguration(JSON.stringify(input), filename);
+  const launcher = path.join(plugin, 'scripts/launch-mcp.cjs');
+  const single = await run(launcher, ['--config', filename]);
+  assert.equal(single.code, 0, single.stderr);
+  assert.equal(single.stdout, input.mcpServers.revision_request.args[4]);
+  input.mcpServers.revision_request.args.push('--workspace', pathToFileURL(second).href);
+  await saveConfiguration(JSON.stringify(input), filename, true);
+  for (const flags of [[], ['--diagnose']]) {
+    const multi = await run(launcher, ['--config', filename, ...flags]);
+    assert.notEqual(multi.code, 0); assert.equal(multi.stdout, '');
+    assert.match(multi.stderr, /workspace-mode/);
+  }
+});
+
+test('a missing registered directory does not prevent launch or registering another valid root', async () => {
+  const fakeAdapter = path.join(scratch, 'unavailable-root-adapter', 'rr-mcp.cjs');
+  await fs.mkdir(path.dirname(fakeAdapter));
+  await fs.writeFile(fakeAdapter, 'process.stdout.write(JSON.stringify(process.argv.slice(2)));');
+  const missing = path.join(scratch, 'root removed after setup'); await fs.mkdir(missing);
+  const input = configuration(); input.mcpServers.revision_request.args[0] = fakeAdapter;
+  input.mcpServers.revision_request.args.push('--workspace', pathToFileURL(missing).href);
+  const filename = location(); await saveConfiguration(JSON.stringify(input), filename);
+  await fs.rmdir(missing);
+  await assert.rejects(readConfiguration(filename), /unavailable/, 'Explicit --check retains strict directory validation.');
+  const launcher = path.join(plugin, 'scripts/launch-mcp.cjs');
+  const launched = await run(launcher, ['--config', filename]);
+  assert.equal(launched.code, 0, launched.stderr);
+  assert.deepEqual(JSON.parse(launched.stdout), [...input.mcpServers.revision_request.args.slice(1), '--workspace-mode', 'explicit']);
+  const third = path.join(scratch, 'added after old root disappeared'); await fs.mkdir(third);
+  const addition = configuration(third); addition.mcpServers.revision_request.args[0] = fakeAdapter;
+  const added = await saveConfiguration(JSON.stringify(addition), filename, false, true);
+  assert.deepEqual(added.workspaces, [originalWorkspace, missing, third]);
+  assert.deepEqual((await readConfiguration(filename, {allowUnavailableWorkspaces: true})).workspaces, added.workspaces);
+});

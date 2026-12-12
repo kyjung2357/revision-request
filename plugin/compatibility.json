@@ -2,8 +2,9 @@
   "features": [
     "multiline-blocks",
     "optional-reasons",
-    "null-insert-delete"
+    "null-insert-delete",
+    "multi-workspace-routing"
   ],
   "formatGuideSha256": "b0ee5104335aa3ccf47bd7867ee4d02e4ac31181a6253b2e5de1f8a4eb4e5c70",
-  "extensionVersion": "0.4.3"
+  "extensionVersion": "0.4.6"
 }

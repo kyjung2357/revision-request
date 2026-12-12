@@ -2,6 +2,7 @@
   "features": [
     "multiline-blocks",
     "optional-reasons",
-    "null-insert-delete"
+    "null-insert-delete",
+    "multi-workspace-routing"
   ]
 }

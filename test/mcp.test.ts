@@ -5,10 +5,13 @@ import * as path from 'node:path';
 import * as net from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { BridgeClient, callBridge, startMcpBridge } from '../src/mcpBridge';
 import { BRIDGE_MAX_BYTES, type BridgeManifest, type BridgeMethod, type BridgeResponse, type McpHandler } from '../src/mcpTypes';
+import { MAX_MCP_WORKSPACES, uniqueWorkspaceUris, workspaceKey } from '../src/mcpWorkspaces';
 
 const root = path.resolve(__dirname, '..');
 const scratch = path.join(root, '.codex-test');
@@ -143,9 +146,12 @@ test('bundled stdio adapter speaks real SDK protocol, validates tools and revoke
     assert.equal(reads, 1);
     for (const args of [{}, {path: 'source.tex', workspaceUri: otherWorkspace}]) {
       const invalid = await client.callTool({name: 'rr_read_target', arguments: args});
-      assert.equal(invalid.isError, true, 'Missing required or additional routing fields must be rejected before dispatch');
+      assert.equal(invalid.isError, true, 'Missing required input or an unregistered workspace must fail before dispatch');
     }
     assert.equal(reads, 1);
+    const explicit = await client.callTool({name: 'rr_read_target', arguments: {path: 'source.tex', workspaceUri: workspace}});
+    assert.deepEqual(explicit.structuredContent, read.structuredContent, 'Explicit single-root routing preserves the legacy response shape');
+    assert.equal(reads, 2);
     const create = {path: 'source.tex', expectedHash: 'a'.repeat(64), clientRequestId: 'snippet-fixture', request: [{line: 1, before: 'old', after: 'new', reason: 'Reason'}]};
     assert.notEqual((await client.callTool({name: 'rr_create_request', arguments: create})).isError, true);
     assert.equal(creates, 1);
@@ -214,5 +220,222 @@ test('bundled stdio adapter speaks real SDK protocol, validates tools and revoke
   } catch (error) {
     if (stderr) console.error(stderr);
     throw error;
+  }
+});
+
+type WorkspaceReport = {workspaceUri: string; bridge: {status: string; code?: string}};
+type WorkspaceList = {requiresWorkspaceUri: boolean; workspaces: WorkspaceReport[]};
+
+function toolError(result: Awaited<ReturnType<Client['callTool']>>, code: string) {
+  assert.equal(result.isError, true);
+  assert.equal((result.structuredContent as {error?: {code: string}})?.error?.code, code);
+}
+
+async function multiWorkspaceClient(t: TestContext, directory: string) {
+  const transport = new StdioClientTransport({command: process.execPath,
+    args: [path.join(root, '.codex-build', 'mcp-server.cjs'), '--registry-dir', directory,
+      '--workspace-mode', 'explicit', '--workspace', workspace, '--workspace', otherWorkspace], stderr: 'pipe'});
+  let stderr = '';
+  transport.stderr?.on('data', chunk => {stderr += String(chunk);});
+  const client = new Client({name: 'rr-multi-workspace-test', version: '1.0.0'});
+  t.after(async () => {await client.close(); if (stderr) t.diagnostic(stderr);});
+  await client.connect(transport);
+  return client;
+}
+
+test('multi-workspace stdio routes concurrent requests independently and isolates unavailable or ambiguous roots', async t => {
+  const directory = await registry(t);
+  const calls: {owner: string; method: BridgeMethod; args: Record<string, unknown>}[] = [];
+  const handler = (owner: string, expectedUri: string): McpHandler => async (method, args, uri) => {
+    assert.equal(uri, expectedUri);
+    assert.equal(Object.hasOwn(args, 'workspaceUri'), false, 'The selector must not reach host arguments');
+    if (method === 'capabilities') return {workspaceUri: uri, allowAgentDecisions: false};
+    calls.push({owner, method, args});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (method === 'read_target') return {owner, path: args.path, content: owner + ' source', hash: owner.toLowerCase().repeat(64)};
+    if (method === 'create_request' || method === 'create_request_from_files') return {owner, requestId: 'same-id', status: 'pending', input: args};
+    if (method === 'list_requests') return {owner, requests: [{requestId: 'same-id'}]};
+    if (method === 'get_request_status' || method === 'open_preview') return {owner, requestId: args.requestId};
+    throw new Error('Unexpected multi-workspace fixture method: ' + method);
+  };
+  const a = await bridge(t, directory, handler('A', workspace), workspace);
+  await bridge(t, directory, handler('B', otherWorkspace), otherWorkspace);
+  const client = await multiWorkspaceClient(t, directory);
+  const names = (await client.listTools()).tools.map(tool => tool.name);
+  assert.ok(names.includes('rr_list_workspaces'));
+  assert.equal(names.includes('rr_decide'), false);
+  const listed = await client.callTool({name: 'rr_list_workspaces', arguments: {}});
+  const report = listed.structuredContent as WorkspaceList;
+  assert.equal(report.requiresWorkspaceUri, true);
+  assert.deepEqual(report.workspaces.map(row => [row.workspaceUri, row.bridge.status]),
+    [[workspace, 'connected'], [otherWorkspace, 'connected']]);
+  const aggregate = await client.callTool({name: 'rr_diagnose', arguments: {}});
+  assert.deepEqual(aggregate.structuredContent, listed.structuredContent);
+  const one = await client.callTool({name: 'rr_diagnose', arguments: {workspaceUri: otherWorkspace}});
+  assert.equal((one.structuredContent as WorkspaceReport).workspaceUri, otherWorkspace);
+  assert.equal((one.structuredContent as WorkspaceReport).bridge.status, 'connected');
+  assert.equal(Object.hasOwn(one.structuredContent!, 'workspaces'), false);
+
+  const create = {path: 'same.py', expectedHash: 'a'.repeat(64), clientRequestId: 'same-client-id',
+    request: [{line: 1, before: 'old', after: 'new'}]};
+  const scopedCalls: {name: string; arguments: Record<string, unknown>}[] = [
+    {name: 'rr_read_target', arguments: {path: 'same.py'}},
+    {name: 'rr_create_request', arguments: create},
+    {name: 'rr_create_request_from_files', arguments: {path: 'same.py', proposedPath: 'same.proposed.py',
+      expectedHash: 'a'.repeat(64), expectedProposedHash: 'b'.repeat(64), clientRequestId: 'same-client-id'}},
+    {name: 'rr_list_requests', arguments: {}},
+    {name: 'rr_get_request_status', arguments: {requestId: 'same-id'}},
+    {name: 'rr_open_preview', arguments: {requestId: 'same-id'}},
+    {name: 'rr_decide', arguments: {requestId: 'same-id', revision: 'a'.repeat(64), hunkId: 'same-hunk', decision: 'accepted'}},
+    {name: 'rr_undo', arguments: {requestId: 'same-id', revision: 'a'.repeat(64), hunkId: 'same-hunk'}},
+  ];
+  const unregistered = pathToFileURL(path.join(scratch, 'not-registered')).href;
+  for (const call of scopedCalls) {
+    toolError(await client.callTool(call), 'WORKSPACE_REQUIRED');
+    toolError(await client.callTool({...call, arguments: {...call.arguments, workspaceUri: unregistered}}), 'WORKSPACE_NOT_CONFIGURED');
+  }
+  assert.equal(calls.length, 0, 'Missing and unknown selectors cannot dispatch source, review, or decision operations');
+  for (const workspaceUri of ['https://example.com', 'file:///tmp/project?other=1', 'file:///tmp/project#other']) {
+    toolError(await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri}}), 'INVALID_WORKSPACE');
+  }
+  assert.equal(calls.length, 0);
+
+  const requests = Array.from({length: 4}, () => [
+    {name: 'rr_read_target', arguments: {path: 'same.py'}},
+    {name: 'rr_create_request', arguments: create},
+  ]).flat().flatMap(call => [
+    {owner: 'A', workspaceUri: workspace, call}, {owner: 'B', workspaceUri: otherWorkspace, call},
+  ]);
+  const results = await Promise.all(requests.map(async ({owner, workspaceUri, call}) => {
+    const response = await client.callTool({...call, arguments: {...call.arguments, workspaceUri}});
+    assert.notEqual(response.isError, true);
+    const value = response.structuredContent as {owner: string; workspaceUri: string; content?: string; requestId?: string};
+    assert.equal(value.owner, owner); assert.equal(value.workspaceUri, workspaceUri);
+    if (call.name === 'rr_read_target') assert.equal(value.content, owner + ' source');
+    else assert.equal(value.requestId, 'same-id');
+    return value;
+  }));
+  assert.equal(results.length, 16);
+  assert.equal(calls.length, 16);
+  for (const owner of ['A', 'B']) {
+    assert.equal(calls.filter(call => call.owner === owner && call.method === 'read_target').length, 4);
+    assert.equal(calls.filter(call => call.owner === owner && call.method === 'create_request').length, 4);
+  }
+  for (const call of scopedCalls.slice(2, 6)) {
+    const responses = await Promise.all([workspace, otherWorkspace].map(workspaceUri =>
+      client.callTool({...call, arguments: {...call.arguments, workspaceUri}})));
+    assert.deepEqual(responses.map(response => (response.structuredContent as {owner: string}).owner), ['A', 'B'],
+      'The same request ID and relative paths must resolve separately in each root');
+  }
+  const alias = await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri: workspace + '/'}});
+  assert.notEqual(alias.isError, true);
+  assert.equal((alias.structuredContent as {workspaceUri: string}).workspaceUri, workspace, 'Equivalent input URIs return the registered spelling');
+  const beforeUnavailable = calls.length;
+
+  a.server.dispose();
+  toolError(await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri: workspace}}), 'WORKSPACE_UNAVAILABLE');
+  assert.equal(calls.length, beforeUnavailable, 'An unavailable selected root must not fall back to B');
+  const availableB = await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri: otherWorkspace}});
+  assert.equal((availableB.structuredContent as {owner: string}).owner, 'B');
+  const offline = (await client.callTool({name: 'rr_list_workspaces', arguments: {}})).structuredContent as WorkspaceList;
+  assert.deepEqual(offline.workspaces.map(row => [row.workspaceUri, row.bridge.status, row.bridge.code]),
+    [[workspace, 'unavailable', 'WORKSPACE_UNAVAILABLE'], [otherWorkspace, 'connected', undefined]]);
+
+  await bridge(t, directory, handler('A', workspace), workspace);
+  const duplicate = await bridge(t, directory, handler('duplicate-A', workspace), workspace);
+  const beforeAmbiguous = calls.length;
+  toolError(await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri: workspace}}), 'AMBIGUOUS_WORKSPACE');
+  assert.equal(calls.length, beforeAmbiguous, 'Neither duplicate A window nor B may receive the ambiguous operation');
+  const ambiguous = (await client.callTool({name: 'rr_diagnose', arguments: {}})).structuredContent as WorkspaceList;
+  assert.deepEqual(ambiguous.workspaces.map(row => [row.bridge.status, row.bridge.code]),
+    [['unavailable', 'AMBIGUOUS_WORKSPACE'], ['connected', undefined]]);
+  const healthy = await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri: otherWorkspace}});
+  assert.equal((healthy.structuredContent as {owner: string}).owner, 'B');
+  duplicate.server.dispose();
+  const recovered = await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri: workspace}});
+  assert.equal((recovered.structuredContent as {owner: string}).owner, 'A');
+  toolError(await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py'}}), 'WORKSPACE_REQUIRED');
+});
+
+test('multi-workspace decision discovery never grants another root permission and cached calls observe revocation', async t => {
+  const directory = await registry(t);
+  const allowed = new Map([[workspace, false], [otherWorkspace, true]]);
+  const decisions: {uri: string; method: BridgeMethod; args: Record<string, unknown>}[] = [];
+  for (const uri of [workspace, otherWorkspace]) {
+    await bridge(t, directory, async (method, args, selected) => {
+      assert.equal(selected, uri);
+      if (method === 'capabilities') return {workspaceUri: uri, allowAgentDecisions: allowed.get(uri)};
+      assert.ok(method === 'decide' || method === 'undo');
+      assert.equal(allowed.get(uri), true, 'The selected root, not any other registered root, must grant permission');
+      assert.equal(Object.hasOwn(args, 'workspaceUri'), false);
+      decisions.push({uri, method, args});
+      return {requestId: args.requestId, status: 'pending'};
+    }, uri);
+  }
+  const client = await multiWorkspaceClient(t, directory);
+  let names = (await client.listTools()).tools.map(tool => tool.name);
+  assert.ok(names.includes('rr_decide')); assert.ok(names.includes('rr_undo'));
+  const args = {requestId: 'same-id', revision: 'a'.repeat(64), hunkId: 'same-hunk'};
+  const calls = [
+    {name: 'rr_decide', arguments: {...args, decision: 'accepted'}},
+    {name: 'rr_undo', arguments: args},
+  ];
+  for (const call of calls) {
+    toolError(await client.callTool({...call, arguments: {...call.arguments, workspaceUri: workspace}}), 'AGENT_DECISIONS_DISABLED');
+    const result = await client.callTool({...call, arguments: {...call.arguments, workspaceUri: otherWorkspace}});
+    assert.notEqual(result.isError, true); assert.equal((result.structuredContent as {workspaceUri: string}).workspaceUri, otherWorkspace);
+  }
+  assert.deepEqual(decisions.map(call => [call.uri, call.method]), [[otherWorkspace, 'decide'], [otherWorkspace, 'undo']]);
+  allowed.set(workspace, true); allowed.set(otherWorkspace, false);
+  for (const call of calls) {
+    toolError(await client.callTool({...call, arguments: {...call.arguments, workspaceUri: otherWorkspace}}), 'AGENT_DECISIONS_DISABLED');
+    assert.notEqual((await client.callTool({...call, arguments: {...call.arguments, workspaceUri: workspace}})).isError, true);
+  }
+  assert.deepEqual(decisions.slice(2).map(call => [call.uri, call.method]), [[workspace, 'decide'], [workspace, 'undo']]);
+  allowed.set(workspace, false);
+  names = (await client.listTools()).tools.map(tool => tool.name);
+  assert.equal(names.includes('rr_decide'), false); assert.equal(names.includes('rr_undo'), false);
+  for (const call of calls) for (const uri of [workspace, otherWorkspace]) {
+    toolError(await client.callTool({...call, arguments: {...call.arguments, workspaceUri: uri}}), 'AGENT_DECISIONS_DISABLED');
+  }
+  assert.equal(decisions.length, 4, 'Previously discovered decision tools must not bypass current per-root permission');
+});
+
+test('workspace URI normalization accepts local aliases, rejects malformed selectors, and bounds unique roots', () => {
+  const aliases = [workspace, workspace + '/', workspace.replace('mcp-workspace', '%6dcp-workspace')];
+  if (process.platform === 'win32') aliases.push(workspace.toUpperCase());
+  assert.deepEqual(uniqueWorkspaceUris(aliases), [workspace]);
+  for (const alias of aliases) assert.equal(workspaceKey(alias), workspaceKey(workspace));
+  const roots = Array.from({length: MAX_MCP_WORKSPACES}, (_, i) => pathToFileURL(path.join(scratch, 'workspace-' + i)).href);
+  assert.equal(uniqueWorkspaceUris([...roots, ...roots]).length, MAX_MCP_WORKSPACES);
+  assert.throws(() => uniqueWorkspaceUris([]), hasCode('INVALID_WORKSPACE'));
+  assert.throws(() => uniqueWorkspaceUris([...roots, workspace]), hasCode('INVALID_WORKSPACE'));
+  for (const uri of ['relative', 'https://example.com/project', 'file://remote/share/project', 'file://localhost/tmp/project',
+    'file:///tmp/project?query=1', 'file:///tmp/project#fragment', 'file:///tmp/%00project', 'file:///tmp/%ZZ', 'file:///tmp/' + 'a'.repeat(4096)]) {
+    assert.throws(() => workspaceKey(uri), hasCode('INVALID_WORKSPACE'), uri);
+  }
+});
+
+test('bundled adapter bounds repeatable workspace startup arguments before serving requests', async t => {
+  const directory = await registry(t);
+  const run = promisify(execFile);
+  const adapter = path.join(root, '.codex-build', 'mcp-server.cjs');
+  const diagnosis = await run(process.execPath, [adapter, '--registry-dir', directory,
+    '--workspace-mode', 'explicit', '--workspace', workspace, '--workspace', workspace + '/', '--diagnose'], {timeout: 10_000, windowsHide: true});
+  const single = JSON.parse(diagnosis.stdout) as WorkspaceReport;
+  assert.equal(single.workspaceUri, workspace);
+  assert.equal(single.bridge.code, 'WORKSPACE_UNAVAILABLE');
+  assert.equal(Object.hasOwn(single, 'workspaces'), false, 'Equivalent roots collapse to the legacy single-root mode');
+  const roots = Array.from({length: MAX_MCP_WORKSPACES + 1}, (_, i) => pathToFileURL(path.join(scratch, 'startup-' + i)).href);
+  for (const configured of [roots, ['https://example.com/project'], ['file:///tmp/project#fragment']]) {
+    await assert.rejects(run(process.execPath, [adapter, '--registry-dir', directory,
+      '--workspace-mode', 'explicit', ...configured.flatMap(uri => ['--workspace', uri]), '--diagnose'], {timeout: 10_000, windowsHide: true}),
+    (error: unknown) => {
+      const failure = error as Error & {code?: number; stdout?: string; stderr?: string; killed?: boolean};
+      assert.equal(failure.code, 1); assert.equal(failure.killed, false);
+      assert.equal(failure.stdout, '');
+      assert.match(failure.stderr ?? '', /Configure between 1 and 16|Use a local file URI/);
+      return true;
+    });
   }
 });

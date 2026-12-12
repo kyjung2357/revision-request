@@ -105,3 +105,41 @@ test('file-comparison creation is discoverable and requires both exact input has
   ]) assert.equal((await client.callTool({name:tool.name,arguments:invalid})).isError,true);
   assert.equal(calls.length,1,'Invalid comparison requests must not reach the host');
 });
+
+test('multi-workspace schemas expose selectors only on scoped tools and reject invalid selectors before dispatch', async t => {
+  const {pathToFileURL} = require('node:url');
+  const workspaces = ['first', 'second'].map(name => pathToFileURL(path.join(__dirname, '..', '.codex-test', name)).href);
+  const calls = [];
+  const routes = workspaces.map(workspaceUri => ({workspaceUri, bridge: {call: async (method, args) => {
+    if (method === 'capabilities') return {workspaceUri, allowAgentDecisions: true};
+    calls.push({workspaceUri, method, args}); return {input: args};
+  }}}));
+  const server = createMcpServer(routes[0].bridge, {workspaces: routes});
+  const client = new Client({name: 'rr-workspace-schema-test', version: '1.0.0'});
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  t.after(async () => {await client.close(); await server.close();});
+  const tools = (await client.listTools()).tools;
+  assert.ok(tools.some(tool => tool.name === 'rr_list_workspaces'));
+  assert.ok(tools.some(tool => tool.name === 'rr_decide'));
+  for (const tool of tools) {
+    const scoped = tool.name !== 'rr_get_format' && tool.name !== 'rr_list_workspaces';
+    assert.equal(Object.hasOwn(tool.inputSchema.properties, 'workspaceUri'), scoped, tool.name);
+    assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+  }
+  for (const workspaceUri of ['', null, 1, [], {}, 'a'.repeat(4097)]) {
+    const result = await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri}});
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.error.code, 'INVALID_ARGUMENTS');
+  }
+  for (const name of ['rr_list_workspaces', 'rr_get_format']) {
+    const result = await client.callTool({name, arguments: {workspaceUri: workspaces[0]}});
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.error.code, 'INVALID_ARGUMENTS');
+  }
+  assert.equal(calls.length, 0);
+  const result = await client.callTool({name: 'rr_read_target', arguments: {path: 'same.py', workspaceUri: workspaces[1]}});
+  assert.notEqual(result.isError, true);
+  assert.deepEqual(result.structuredContent, {input: {path: 'same.py'}, workspaceUri: workspaces[1]});
+  assert.deepEqual(calls, [{workspaceUri: workspaces[1], method: 'read_target', args: {path: 'same.py'}}]);
+});

@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {readPortableReviewAnchors} from './portableReviewPdf';
+import {adaptLatexReviewMarkup} from './latexReviewMarkup';
 import type {CompiledReviewPdf, LatexReviewPdfInput, PdfReviewAnchor, PdfReviewSourceEntry, PdfCompilationProgressReporter} from './pdfReviewTypes';
 
 const MAX_TEXT = 5 * 1024 * 1024;
@@ -280,7 +281,7 @@ function misplacedReviewBoundary(body: string, entries: PdfReviewSourceEntry[]):
 function attachProseAnchors(tex: string, code: string): string {
   // Only defer a destination when literal prose immediately follows. A display,
   // heading or other TeX command must keep its own original position.
-  const prose = /\\RRpdfanchor\{[A-Za-z0-9_-]+\}(?=[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\DIF(?:add|del)\{)?\p{L}{2})/gu;
+  const prose = /\\RRpdfanchor\{[A-Za-z0-9_-]+\}(?=[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\(?:DIF(?:add|del)|RRdelblock)\{)?\p{L}{2})/gu;
   const pieces: string[] = [];
   let start = 0;
   for (const match of code.matchAll(prose)) {
@@ -348,20 +349,33 @@ async function reviewComparison(before: string, after: string, output: string, p
       'Comparing equations separately to preserve their structure and review positions…'});
     const {stdout} = await run(command, ['--encoding=utf8', '--no-label', '--flatten', '--math-markup=' + mode,
       '--graphics-markup=both', '--exclude-safecmd=RRpdfanchor,RRpdfend', '--append-context2cmd=RRpdfanchor,RRpdfend',
+      // latexdiff's generic citation pattern omits stars, as do its standard
+      // reference patterns. The isolated renderer protects these complete calls.
+      '--append-safecmd=(?:cite|citep|citet|citealt|citealp|citenum|citeauthor|citefullauthor|citeyear|citeyearpar|citetalias|citepalias|Citep|Citet|Citealt|Citealp|Citeauthor)\\*?,(?:ref|pageref|autoref)\\*',
       '--config=MINWORDSBLOCK=0', before, after], output, 120000, env);
     const code = maskNonCode(stdout);
     const bodyStart = code.search(/\\begin\s*\{document\}/);
     if (bodyStart < 0) throw new Error('latexdiff did not produce a complete LaTeX document.');
     const body = code.slice(bodyStart);
     const misplaced = misplacedReviewBoundary(body, input.entries);
-    if (mode === 'fine' && !misplaced && hasSplitFraction(body)) continue;
-    if (!misplaced) {
-      const marked = attachProseAnchors(stdout.slice(bodyStart), body);
+    const adapted = adaptLatexReviewMarkup(stdout.slice(bodyStart));
+    if (mode === 'fine' && !misplaced && (hasSplitFraction(body) || adapted.unsafeAt !== undefined)) continue;
+    if (!misplaced && adapted.unsafeAt === undefined) {
+      const marked = attachProseAnchors(adapted.text, maskNonCode(adapted.text));
       return stdout.slice(0, bodyStart) + preamble + '\n' + marked;
     }
     if (mode === 'coarse') {
-      const line = input.source.slice(0, misplaced.start).split('\n').length;
-      throw new Error('latexdiff could not preserve the review boundaries for change ' + (misplaced.index + 1) +
+      if (!misplaced && adapted.unsafeAt !== undefined) {
+        const markers = body.slice(0, adapted.unsafeAt).matchAll(/\\RRpdfanchor\{([A-Za-z0-9_-]+)\}/g);
+        let id: string | undefined;
+        for (const marker of markers) id = marker[1];
+        const entry = input.entries.find(entry => entry.id === id) ?? input.entries[0]!;
+        const line = input.source.slice(0, entry.start).split('\n').length;
+        throw new Error('latexdiff split a LaTeX environment or math delimiter in change ' + (entry.index + 1) +
+          ' at source line ' + line + '. Review this change in the source preview.');
+      }
+      const line = input.source.slice(0, misplaced!.start).split('\n').length;
+      throw new Error('latexdiff could not preserve the review boundaries for change ' + (misplaced!.index + 1) +
         ' at source line ' + line + '. Review this change in the source preview.');
     }
   }
@@ -426,7 +440,8 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   if(/\\(?:newcommand|renewcommand|providecommand)\s*\{?\\DIF(?:add|del)/.test(rootText))throw new Error('An existing latexdiff document cannot be used as a fresh review source.');
   const before=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.before),path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions);
   const after=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.after),path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,new Set([target,...frozenInputs.keys()]));
-  const preamble=await fs.readFile(path.join(__dirname,'..','media','review-preamble.tex'),'utf8');
+  const preamble=(await Promise.all(['review-preamble.tex', 'review-markup.tex'].map(file=>
+    fs.readFile(path.join(__dirname,'..','media',file),'utf8')))).join('\n');
   await writeReviewComparison(before, after, output, preamble, input, onProgress);
   const program=/^\s*%\s*!TEX\s+(?:program|TS-program)\s*=\s*([\w-]+)/im.exec(rootText)?.[1]?.toLowerCase()??'pdflatex';
   const engine=program==='xelatex'||program==='lualatex'?program:program==='pdflatex'||program==='latexmk'?'pdflatex':undefined;
