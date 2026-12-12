@@ -55,6 +55,8 @@ export interface LatexReviewPdfInput {
 export interface CompiledReviewPdf {
   pdf: Uint8Array;
   anchors: PdfReviewAnchor[];
+  /** Extra PDF points before the control panel, indexed by zero-based page. */
+  rightPadding?: Record<number, number>;
   warnings: string[];
 }
 export interface ImportedPdfReview {

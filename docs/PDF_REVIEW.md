@@ -48,7 +48,18 @@ The generator copies needed project files into temporary storage, runs [latexdif
 
 Review markup protects complete citations and references, including starred forms and optional arguments. Deleted fractions keep their math size and baseline. When the comparison contains a complete supported display, theorem, proof, or list block, the renderer preserves that structure instead of passing it through a single text-strikethrough command. It preserves labels and numbering present in the comparison; latexdiff may omit deleted headings, labels, and numbers. These rules are bundled with the extension; no shared `review-macro.tex` is required or modified, and existing manuscript review commands remain intact. If latexdiff splits an environment or math delimiter, generation retries with whole-equation markup and reports the affected change and source line if that is still unsafe.
 
-Preamble, macro-definition, comment-only, whitespace-only, and label-only changes need source review. Separate entries that share a physical source line must be merged before PDF generation. When latexdiff mixes the boundaries of neighboring changes, the generator retries by comparing whole equations. If the boundaries are still ambiguous, the error identifies the change number and source line. Every exported entry must also have a verifiable position in the compiled PDF. After a successful build, the preview shows the first compiler warning and lists the rest under **Additional compiler warnings**. Unresolved references or citations appear first. This is a rendered comparison, not a mathematical correctness check.
+Preamble, macro-definition, comment-only, whitespace-only, and label-only changes need source review. Separate entries that share a physical source line must be merged before PDF generation. Every exported entry must have a verifiable position in the compiled PDF.
+
+### Change boundaries and compiler warnings
+
+For multiple changes in a document containing math, the generator can add temporary markers to the comparison copies. It can also compare inline math that spans changes as a display, then restore the original delimiters. Both copies must agree on the markers and delimiters. The generator checks the returned markers and the ordered start and end of every change before compiling. If a whole-equation retry still leaves ambiguous boundaries, the error identifies the change number and source line. Review that entry in the source preview.
+
+When TeX reports an overwide display on a line tagged with a verified change, the PDF places the controls farther right on that page. The extra space is capped at ten inches. Check long equations visually, especially if TeX could not associate the overflow with a tagged line.
+
+The preview shows the first warning and lists the rest under **Additional compiler warnings**.
+
+- A duplicate label blocks generation unless its literal definitions are outside the changes and the counts in both copies match the compiled label records. Confirmed existing duplicates produce a warning because links may point to the wrong location. A new or ambiguous duplicate still blocks generation.
+- Check unresolved references and citations even after a successful export. A reference in struck-out text can display `??` if latexdiff omitted the corresponding deleted label. Use the original source to check it.
 
 ## Keep the export and source together
 

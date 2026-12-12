@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { BridgeMethod, McpStatus } from '../src/mcpTypes';
+import type { McpBridge } from '../src/mcpBridge';
 import { createRequestFromSnapshots } from '../src/createRequest';
 import type { McpDiagnosticReport } from '../src/mcpDiagnostics';
 import { PDFDocument } from 'pdf-lib';
@@ -18,6 +19,8 @@ interface ExtensionApi {
   getMcpDiagnostics(workspaceUri?: vscode.Uri): Promise<McpDiagnosticReport>;
   getMcpConfiguration(workspaceUri?: vscode.Uri): Promise<{json: {mcpServers: {revision_request: {command: string; args: string[]; env: Record<string, string>}}}; instanceId: string}>;
   mcpHandler(method: BridgeMethod, args: Record<string, unknown>, workspaceUri: string): Promise<unknown>;
+  testCreateMcpLifecycle(start: () => Promise<McpBridge>): {ensure(republish?: boolean): Promise<McpBridge>; dispose(): Promise<void>};
+  testDeactivate(): Promise<void>;
   testRunExclusive<T>(action: () => Promise<T>): Promise<T>;
   testFailNextRequestWriteAfterSave(): void;
   testRestorePreview(panel: vscode.WebviewPanel, state: unknown): Promise<void>;
@@ -193,6 +196,80 @@ export async function run(): Promise<void> {
     const unavailable = await api.getMcpDiagnostics(vscode.Uri.joinPath(workspace!, 'not-a-workspace-folder'));
     assert.equal(unavailable.workspaceUri, undefined);
     assert.equal(unavailable.checks.find(check => check.stage === 'Workspace')?.status, 'blocked');
+  });
+
+  async function testBridgeRecord() {
+    const configuration = await api.getMcpConfiguration(workspace);
+    const {args} = configuration.json.mcpServers.revision_request;
+    assert.equal(args[1], '--registry-dir');
+    const scratch = path.dirname(workspace!.fsPath);
+    assert.equal(path.basename(scratch), '.codex-test');
+    const relative = path.relative(scratch, args[2]!);
+    assert.ok(!path.isAbsolute(relative) && relative.startsWith('profile-'), 'Use the isolated Extension Host profile only.');
+    assert.match(configuration.instanceId, /^[a-f0-9-]{36}$/);
+    const filename = path.join(args[2]!, configuration.instanceId + '.json');
+    const record = JSON.parse(await fs.readFile(filename, 'utf8'));
+    assert.equal(record.instanceId, configuration.instanceId);
+    assert.equal(record.pid, process.pid);
+    assert.ok(record.workspaces.some((root: {uri: string}) => root.uri === workspace!.toString()));
+    return filename;
+  }
+  await check('Copying MCP configuration republishes a missing window record without changing the instance', async () => {
+    const filename = await testBridgeRecord();
+    await fs.unlink(filename);
+    const offline = await api.getMcpDiagnostics(workspace);
+    assert.equal(offline.checks.find(check => check.stage === 'Bridge')?.status, 'blocked');
+    await assert.rejects(fs.stat(filename), {code: 'ENOENT'}, 'Diagnostics must stay read-only.');
+    assert.equal(await testBridgeRecord(), filename);
+    const recovered = await api.getMcpDiagnostics(workspace);
+    assert.equal(recovered.checks.find(check => check.stage === 'Bridge')?.status, 'ok');
+    assert.equal(recovered.checks.find(check => check.stage === 'Workspace routing')?.status, 'ok');
+  });
+  await check('A folder change during the first MCP publication is replayed on the same bridge', async () => {
+    let release!: () => void;
+    const writing = new Promise<void>(resolve => {release = resolve;});
+    let folders = ['first'], published: string[] = [], starts = 0;
+    const lifecycle = api.testCreateMcpLifecycle(async () => {
+      starts++;
+      const snapshot = folders;
+      await writing;
+      published = snapshot;
+      return {instanceId: 'test', registryDir: 'in-memory', async publish() {published = folders;}, async dispose() {}};
+    });
+    const activation = lifecycle.ensure();
+    folders = ['first', 'second'];
+    const changed = lifecycle.ensure(true);
+    release();
+    const [initial, refreshed] = await Promise.all([activation, changed]);
+    assert.equal(starts, 1);
+    assert.equal(initial, refreshed);
+    assert.deepEqual(published, folders);
+    await lifecycle.dispose();
+  });
+  await check('Shutdown waits for an in-flight MCP start and shares one asynchronous disposal', async () => {
+    let finishStart!: () => void, finishCleanup!: () => void;
+    const starting = new Promise<void>(resolve => {finishStart = resolve;});
+    const cleanup = new Promise<void>(resolve => {finishCleanup = resolve;});
+    let disposals = 0, stopped = false;
+    const lifecycle = api.testCreateMcpLifecycle(async () => {
+      await starting;
+      return {instanceId: 'test', registryDir: 'in-memory', async publish() {assert.fail('Published during shutdown');},
+        async dispose() {disposals++; await cleanup;}};
+    });
+    const activation = assert.rejects(lifecycle.ensure(), /shutting down/);
+    const event = assert.rejects(lifecycle.ensure(true), /shutting down/);
+    const shutdown = lifecycle.dispose();
+    assert.equal(lifecycle.dispose(), shutdown);
+    void shutdown.then(() => {stopped = true;});
+    finishStart();
+    await Promise.all([activation, event]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(disposals, 1);
+    assert.equal(stopped, false);
+    finishCleanup();
+    await shutdown;
+    assert.equal(stopped, true);
+    await assert.rejects(lifecycle.ensure(), /shutting down/);
   });
 
   await check('RR language keeps JSON schema, completion and formatting without changing ordinary JSON or icon theme', async () => {
@@ -1883,6 +1960,14 @@ export async function run(): Promise<void> {
     await fs.writeFile(path.join(workspace.fsPath, 'pdf-smoke.json'), JSON.stringify({pdf: companion.fsPath,
       source: item.target.fsPath, request: item.request.fsPath, dependency: dependency.fsPath, entries: 12, accepted: 8, ignored: 4,
       pages: doc.getPageCount(), warnings: state.pdfReview.warnings}, null, 2));
+  });
+  if (process.env.RR_PREVIEW !== '1') await check('Extension deactivation finishes removing its MCP record before resolving', async () => {
+    const filename = await testBridgeRecord();
+    const shutdown = api.testDeactivate();
+    assert.equal(api.testDeactivate(), shutdown);
+    await shutdown;
+    await assert.rejects(fs.stat(filename), {code: 'ENOENT'});
+    await assert.rejects(api.getMcpConfiguration(workspace), /shutting down/);
   });
   const result = {
     vscodeVersion: vscode.version,

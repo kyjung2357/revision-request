@@ -58,7 +58,38 @@ export interface McpBridge {
   instanceId: string;
   registryDir: string;
   publish(): Promise<void>;
-  dispose(): void;
+  dispose(): Promise<void>;
+}
+
+// Only the VS Code host that owns this private registry performs maintenance.
+// In particular, a sandboxed stdio client may not be able to see host PIDs.
+// A slow bridge, a reused PID or a permission failure is not proof of exit.
+function ownerExited(pid: number): boolean {
+  if (pid === process.pid || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
+async function pruneExitedInstances(directory: string): Promise<void> {
+  const names = (await fs.readdir(directory)).filter(name =>
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.json$/.test(name));
+  const inspect = async (name: string) => {
+    const filename = path.join(directory, name);
+    try {
+      const before = await fs.lstat(filename, {bigint: true});
+      if (!before.isFile() || before.nlink !== 1n || before.size > 65536n) return;
+      const manifest: unknown = JSON.parse(await fs.readFile(filename, 'utf8'));
+      if (!validManifest(manifest) || name !== manifest.instanceId + '.json' || !ownerExited(manifest.pid)) return;
+      // A different host might have republished this record while it was read.
+      const after = await fs.lstat(filename, {bigint: true});
+      if (!after.isFile() || after.nlink !== 1n || before.dev !== after.dev || before.ino !== after.ino ||
+          before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs || before.size !== after.size) return;
+      await fs.unlink(filename);
+    } catch { /* Concurrent cleanup, unreadable or unrelated files must not prevent startup. */ }
+  };
+  for (let i = 0; i < Math.min(names.length, MAX_REGISTRY_FILES); i += BATCH_SIZE) {
+    await Promise.all(names.slice(i, i + BATCH_SIZE).map(inspect));
+  }
 }
 
 /** Local authenticated dispatcher; it exposes only the fixed method allowlist. */
@@ -68,6 +99,9 @@ export async function startMcpBridge(options: {
   const instanceId = randomUUID(), token = randomBytes(32).toString('base64url');
   const registryDir = path.resolve(options.registryDir);
   await fs.mkdir(registryDir, {recursive: true, mode: 0o700});
+  // Clear crash leftovers before publication so older adapters that stop at
+  // 128 filenames can discover the new host without changing their settings.
+  await pruneExitedInstances(registryDir).catch(() => undefined);
   const manifestPath = path.join(registryDir, instanceId + '.json');
   const sockets = new Map<net.Socket, AbortController>();
   let disposed = false, port = 0, publications: Promise<void> = Promise.resolve();
@@ -142,6 +176,8 @@ export async function startMcpBridge(options: {
   const publish = () => {
     publications = publications.catch(() => undefined).then(async () => {
       if (disposed) return;
+      await fs.mkdir(registryDir, {recursive: true, mode: 0o700});
+      if (disposed) return;
       const manifest: BridgeManifest = {version: 1, instanceId, pid: process.pid, port, token, workspaces: options.workspaces()};
       const temporary = manifestPath + '.' + randomUUID() + '.tmp';
       try {
@@ -151,14 +187,16 @@ export async function startMcpBridge(options: {
     });
     return publications;
   };
-  const dispose = () => {
-    if (disposed) return;
+  let shutdown: Promise<void> | undefined;
+  const dispose = (): Promise<void> => {
+    if (shutdown) return shutdown;
     disposed = true;
+    shutdown = publications.catch(() => undefined).then(() => fs.rm(manifestPath, {force: true}).catch(() => undefined));
     for (const [socket, controller] of sockets) { controller.abort(cancelled()); socket.destroy(); }
     server.close();
-    void publications.catch(() => undefined).then(() => fs.rm(manifestPath, {force: true}).catch(() => undefined));
+    return shutdown;
   };
-  try { await publish(); } catch (error) { dispose(); throw error; }
+  try { await publish(); } catch (error) { await dispose(); throw error; }
   return {instanceId, registryDir, publish, dispose};
 }
 

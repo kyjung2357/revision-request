@@ -6,7 +6,7 @@ import type {Decision} from './core';
 export {pdfReviewMenuScript} from './pdfReviewMenu';
 
 const MAX_PDF=50*1024*1024;
-type Job={operation:'read'|'create'|'anchors'|'decision';bytes:Uint8Array;manifest?:PdfReviewManifest;anchors?:PdfReviewAnchor[];ids?:string[];entryId?:string;decision?:Decision;through?:boolean};
+type Job={operation:'read'|'create'|'anchors'|'decision';bytes:Uint8Array;manifest?:PdfReviewManifest;anchors?:PdfReviewAnchor[];rightPadding?:Record<number,number>;ids?:string[];entryId?:string;decision?:Decision;through?:boolean};
 let active=false;
 const waiting:(()=>void)[]=[];
 function run<T>(job:Job):Promise<T>{
@@ -42,10 +42,10 @@ function run<T>(job:Job):Promise<T>{
     if(active)waiting.push(start);else start();
   });
 }
-/** Create a standard review PDF in an isolated, resource-bounded parser. */
-export async function createPortableReviewPdf(bytes:Uint8Array,manifest:PdfReviewManifest,anchors:PdfReviewAnchor[]):Promise<Uint8Array>{
+/** Page-specific right padding in PDF points keeps controls clear of overfull TeX boxes. Page indices start at zero. */
+export async function createPortableReviewPdf(bytes:Uint8Array,manifest:PdfReviewManifest,anchors:PdfReviewAnchor[],rightPadding?:Record<number,number>):Promise<Uint8Array>{
   if(!Array.isArray(anchors)||anchors.length>10000||Buffer.byteLength(JSON.stringify(manifest),'utf8')>22*1024*1024)return Promise.reject(new Error('The PDF review manifest exceeds the size limit.'));
-  return run({operation:'create',bytes,manifest,anchors});
+  return run({operation:'create',bytes,manifest,anchors,rightPadding});
 }
 /** Reads data only: no PDF actions or scripts are executed. */
 export async function readPortableReviewPdf(bytes:Uint8Array):Promise<ImportedPdfReview>{return run({operation:'read',bytes});}

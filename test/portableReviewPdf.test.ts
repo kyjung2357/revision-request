@@ -67,6 +67,29 @@ test('standard PDF retains the manuscript and adds non-overlapping right-margin 
   assert.deepEqual(group.getOptions(),['accepted','ignored']);assert.equal(group.acroField.dict.lookup(name('V')),name('Off'));
   assert.ok(group.acroField.dict.lookup(name('TU')) instanceof PDFHexString);
 });
+test('overfull TeX pages reserve right padding before the control panel without moving other pages',async()=>{
+  const source=await PDFDocument.load(await sourceFixture());
+  for(let i=0;i<3;i++)source.addPage([400,500]);
+  const anchors=fixtureAnchors.map((anchor,page)=>({...anchor,page}));
+  const bytes=await createPortableReviewPdf(await source.save(),fixtureManifest(),anchors,{1:117.5,2:720,3:50});
+  const pdf=await PDFDocument.load(bytes),base=await PDFDocument.load(await fixture());
+  assert.deepEqual(pdf.getPages().map(page=>page.getWidth()),[526,643.5,1246,400]);
+  for(const page of pdf.getPages())assert.deepEqual(page.getCropBox(),page.getMediaBox());
+  for(const {entryId,page} of anchors){
+    const positions=(doc:PDFDocument)=>[
+      ...doc.getForm().getRadioGroup(field(entryId)).acroField.getWidgets(),
+      ...doc.getForm().getButton('RRMore_export-test-1_'+entryId).acroField.getWidgets(),
+    ].map(widget=>widget.getRectangle().x);
+    assert.deepEqual(positions(pdf),positions(base).map(x=>x+[0,117.5,720][page]!));
+  }
+  assert.deepEqual((await readPortableReviewPdf(bytes)).decisions,{first:'pending',second:'pending',third:'pending'});
+});
+test('right padding must have a valid page and a finite size between zero and 720 points',async()=>{
+  const source=await sourceFixture(),manifest=fixtureManifest();
+  const invalid:Record<number,number>[]=[{0:-1},{0:NaN},{0:Infinity},{0:720.01},{1:32},{0.5:32}];
+  for(const padding of invalid)
+    await assert.rejects(createPortableReviewPdf(source,manifest,fixtureAnchors,padding),/right padding/i);
+});
 test('explanation notes retain compact appearances and original request numbers',async()=>{
   const pdf=await PDFDocument.load(await fixture()),annotations=pdf.getPage(0).node.Annots()!;
   const notes:Array<PDFDict>=[];

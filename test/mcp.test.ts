@@ -125,6 +125,55 @@ test('discovery checks matching windows after 128 unrelated records and ignores 
   await assert.rejects(client.call('create_request'), hasCode('AMBIGUOUS_WORKSPACE'));
 });
 
+test('after a restart the host removes dead registrations beyond the legacy 128-file cutoff without touching live windows', async t => {
+  const directory = await registry(t);
+  const peer = await bridge(t, directory, async (_method, _args, uri) => ({workspaceUri:uri}), otherWorkspace);
+  const exited = await promisify(execFile)(process.execPath, ['-p', 'process.pid'], {windowsHide:true});
+  const pid = Number(exited.stdout.trim());
+  assert.throws(() => process.kill(pid, 0), hasCode('ESRCH'));
+  const stale = Array.from({length: 182}, (_, i) => '00000000-0000-4000-8000-' + String(i).padStart(12,'0'));
+  await Promise.all(stale.map(instanceId => fs.writeFile(path.join(directory, instanceId + '.json'),
+    JSON.stringify({...peer.manifest, pid, instanceId, workspaces:[{name:'Previous workspace', uri:workspace}]}))));
+  const malformed = randomUUID() + '.json', mismatched = randomUUID() + '.json';
+  await fs.writeFile(path.join(directory, malformed), '{');
+  await fs.writeFile(path.join(directory, mismatched), JSON.stringify({...peer.manifest, pid}));
+  const client = await multiWorkspaceClient(t, directory);
+  const diagnose = async () => (await client.callTool({name:'rr_diagnose', arguments:{workspaceUri:workspace}})).structuredContent as WorkspaceReport;
+  const handler: McpHandler = async (method, _args, uri) =>
+    method === 'capabilities' ? {workspaceUri:uri} : {requests:[]};
+  const live = await bridge(t, directory, handler);
+  const remaining = await fs.readdir(directory);
+  assert.deepEqual(remaining.sort(), [peer.server.instanceId + '.json',live.server.instanceId + '.json',malformed,mismatched].sort());
+  assert.ok(remaining.slice(0,128).includes(live.server.instanceId + '.json'));
+  assert.equal((await diagnose()).bridge.status, 'connected');
+  await live.server.dispose();
+  assert.equal((await diagnose()).bridge.code, 'WORKSPACE_UNAVAILABLE');
+  const restarted = await bridge(t, directory, handler);
+  assert.notEqual(restarted.server.instanceId, live.server.instanceId);
+  assert.equal((await diagnose()).bridge.status, 'connected');
+  const list = await client.callTool({name:'rr_list_requests', arguments:{workspaceUri:workspace}});
+  assert.notEqual(list.isError, true);
+  assert.deepEqual((list.structuredContent as {requests: unknown[]}).requests, []);
+});
+
+test('republication restores a lost registry and awaited disposal drains every queued publish', async t => {
+  const directory = await registry(t);
+  const {server} = await bridge(t, directory, async (_method, _args, uri) => ({workspaceUri:uri}));
+  const file = path.join(directory, server.instanceId + '.json');
+  await fs.unlink(file);
+  await fs.rmdir(directory);
+  await server.publish();
+  const client = new BridgeClient({registryDir:directory, workspaceUri:workspace});
+  assert.deepEqual(await client.call('capabilities'), {workspaceUri:workspace});
+  const publications = [server.publish(),server.publish()];
+  const stopped = server.dispose();
+  assert.equal(server.dispose(), stopped, 'VS Code disposal and deactivate await the same cleanup');
+  await stopped;
+  await Promise.all(publications);
+  await server.publish();
+  assert.deepEqual(await fs.readdir(directory), []);
+});
+
 test('a matching window that times out blocks writes instead of routing to its faster peer', async t => {
   const directory = await registry(t);
   let writes = 0, slowProbes = 0;

@@ -11,6 +11,9 @@
 \cs_new_protected:Npn \RRpdfdestination #1
   { \pdf_destination:nn { rrreview.#1 } { xyz } }
 \ExplSyntaxOff
+% Draft overflow bars can obscure a changed equation in the widened review
+% margin. TeX still reports the overflow to the compiler log.
+\AtBeginDocument{\overfullrule=0pt\relax}
 \makeatletter
 \AtBeginDocument{\@ifpackageloaded{listings}{\lstset{extendedchars=true}}{}}
 \makeatother

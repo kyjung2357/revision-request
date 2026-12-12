@@ -16,7 +16,7 @@ import { parseRequestDocument, proposalIdentity, resolveRequest, patchRequestSta
 import {registerMcpManagement} from './mcpManagement';
 import { McpHost } from './mcpHost';
 import type { PendingEntry } from './mcpTypes';
-import { startMcpBridge } from './mcpBridge';
+import { startMcpBridge, type McpBridge } from './mcpBridge';
 import { installMcpAdapter, createMcpConfiguration } from './mcpSetup';
 import { createRequestFromFiles } from './createRequestCommand';
 import { readGitOriginal, validateGitOriginalTarget, type GitOriginal } from './gitOriginal';
@@ -28,12 +28,12 @@ import type {CompiledReviewPdf, ImportedPdfReview, LatexReviewPdfInput, PdfRevie
 
 export interface PdfReviewTools {
   compile(input: LatexReviewPdfInput, onProgress?: PdfCompilationProgressReporter): Promise<CompiledReviewPdf>;
-  create(pdf: Uint8Array, manifest: PdfReviewManifest, anchors: PdfReviewAnchor[]): Promise<Uint8Array>;
+  create(pdf: Uint8Array, manifest: PdfReviewManifest, anchors: PdfReviewAnchor[], rightPadding?: Record<number, number>): Promise<Uint8Array>;
   read(bytes: Uint8Array): Promise<ImportedPdfReview>;
 }
 const pdfReviewTools: PdfReviewTools = {
   compile: async (input, onProgress) => (require('./latexReviewPdf') as typeof import('./latexReviewPdf')).generateLatexReviewPdf(input, onProgress),
-  create: async (pdf, manifest, anchors) => (require('./portableReviewPdf') as typeof import('./portableReviewPdf')).createPortableReviewPdf(pdf, manifest, anchors),
+  create: async (pdf, manifest, anchors, rightPadding) => (require('./portableReviewPdf') as typeof import('./portableReviewPdf')).createPortableReviewPdf(pdf, manifest, anchors, rightPadding),
   read: async bytes => (require('./portableReviewPdf') as typeof import('./portableReviewPdf')).readPortableReviewPdf(bytes),
 };
 async function confirmPdfBuild(requestName: string, targetPath: string, replacing: boolean): Promise<boolean> {
@@ -731,7 +731,7 @@ export class ReviewService implements vscode.Disposable {
             before: target.current.slice(entry.start, entry.end), after: entry.hunk.after,
             reason: loaded.resolved.request.request[index]!.reason}; })}, report);
       report({stage: 'annotating', message: 'Adding review buttons to the PDF…'});
-      const bytes = await this.pdfTools.create(compiled.pdf, manifest, compiled.anchors);
+      const bytes = await this.pdfTools.create(compiled.pdf, manifest, compiled.anchors, compiled.rightPadding);
       if (bytes.length > 50 * 1024 * 1024) throw new Error('The generated PDF exceeds the 50 MiB size limit.');
       await this.assertRawRequest(uri, loaded);
       const current = await this.inspectTarget(uri, file, loaded.decisions, tracking);
@@ -2368,6 +2368,45 @@ class RequestTree implements vscode.TreeDataProvider<vscode.Uri>, vscode.Disposa
   }
 }
 
+// A folder event can arrive after startup took its first workspace snapshot but
+// before it finished writing it. In that case publish again after the same start.
+function createMcpLifecycle(start: () => Promise<McpBridge>) {
+  let running: Promise<McpBridge> | undefined;
+  let stopping: Promise<void> | undefined;
+  let instanceId: string | undefined;
+  let startFailed = false;
+  async function ensure(republish = false) {
+    if (stopping) throw new Error('The Revision Request MCP bridge is shutting down.');
+    const existing = running;
+    running ??= start().then(bridge => {
+      instanceId = bridge.instanceId;
+      startFailed = false;
+      return bridge;
+    }, error => {
+      running = undefined;
+      startFailed = true;
+      throw error;
+    });
+    const bridge = await running;
+    if (republish && existing && !stopping) await bridge.publish();
+    if (stopping) throw new Error('The Revision Request MCP bridge is shutting down.');
+    return bridge;
+  }
+  // VS Code does not await subscription disposals. Both shutdown paths must
+  // share the promise, including when the first publication is still pending.
+  function dispose() {
+    return stopping ??= (async () => {
+      const bridge = await running?.catch(() => undefined);
+      running = undefined;
+      instanceId = undefined;
+      await bridge?.dispose();
+    })();
+  }
+  return {ensure, dispose, get instanceId() {return instanceId;},
+    get starting() {return !!running && !instanceId;}, get startFailed() {return startFailed;}};
+}
+let stopMcpBridge: (() => Promise<void>) | undefined;
+
 export async function activate(context: vscode.ExtensionContext) {
   let failNextRequestWriteAfterSave = false;
   let confirmNextPdfBuildForTest = false;
@@ -2386,30 +2425,23 @@ export async function activate(context: vscode.ExtensionContext) {
   const tree = new RequestTree();
   const mcpHost = new McpHost(context, service, uri => editor.openPreview(uri), allowAgentDecisions);
   let installation: Awaited<ReturnType<typeof installMcpAdapter>> | undefined;
-  let bridge: Awaited<ReturnType<typeof startMcpBridge>> | undefined;
-  let startingBridge: Promise<void> | undefined;
-  let bridgeStartFailed = false;
   let diagnosticOutput: vscode.OutputChannel | undefined;
-  let disposed = false;
   const localWorkspaces = () => vscode.workspace.isTrusted ? (vscode.workspace.workspaceFolders ?? [])
     .filter(folder => folder.uri.scheme === 'file').map(folder => ({uri: folder.uri.toString(), name: folder.name})) : [];
-  const ensureBridge = async () => {
+  const mcp = createMcpLifecycle(async () => {
     if (!localWorkspaces().length) throw new Error('Open and trust a local workspace folder before connecting MCP.');
-    if (bridge) return;
-    if (!startingBridge) startingBridge = (async () => {
-      installation = await installMcpAdapter(context.extensionPath, context.globalStorageUri.fsPath);
-      bridge = await startMcpBridge({registryDir: installation.registryDir, workspaces: localWorkspaces, handler: mcpHost.handler});
-      bridgeStartFailed = false;
-      if (disposed) bridge.dispose();
-    })().catch(error => { bridgeStartFailed = true; throw error; }).finally(() => { startingBridge = undefined; });
-    await startingBridge;
-  };
+    installation = await installMcpAdapter(context.extensionPath, context.globalStorageUri.fsPath);
+    return startMcpBridge({registryDir: installation.registryDir, workspaces: localWorkspaces, handler: mcpHost.handler});
+  });
+  stopMcpBridge = mcp.dispose;
   const getMcpConfiguration = async (workspaceUri?: vscode.Uri) => {
     const folders = localWorkspaces();
     const selected = workspaceUri ? folders.find(folder => folder.uri === workspaceUri.toString()) : folders.length === 1 ? folders[0] : undefined;
     if (!selected) throw new Error('Choose one explicitly opened local workspace for the MCP configuration.');
-    await ensureBridge();
-    return {...createMcpConfiguration({runtime: process.execPath, ...installation!, workspaceUri: selected.uri}), instanceId: bridge!.instanceId};
+    // Copy and registration also repair a lost discovery record for this window.
+    const bridge = await mcp.ensure(true);
+    if (!localWorkspaces().some(folder => folder.uri === selected.uri)) throw new Error('The selected workspace is no longer open and trusted.');
+    return {...createMcpConfiguration({runtime: process.execPath, ...installation!, workspaceUri: selected.uri}), instanceId: bridge.instanceId};
   };
   registerMcpManagement(context, getMcpConfiguration);
   const getMcpDiagnostics = async (workspaceUri?: vscode.Uri) => {
@@ -2422,12 +2454,13 @@ export async function activate(context: vscode.ExtensionContext) {
       workspace: selected ? {name: selected.name, uri: selected.uri.toString()} : undefined,
       trusted: vscode.workspace.isTrusted, adapterPath: path.join(directory, 'rr-mcp.cjs'),
       bundledAdapterPath: path.join(context.extensionPath, path.dirname(manifest.main), 'mcp-server.cjs'),
-      registryDir: path.join(directory, 'instances'), bridgeInstanceId: bridge?.instanceId,
-      bridgeStarting: !!startingBridge, bridgeStartFailed});
+      registryDir: path.join(directory, 'instances'), bridgeInstanceId: mcp.instanceId,
+      bridgeStarting: mcp.starting, bridgeStartFailed: mcp.startFailed});
   };
   const publishWorkspaces = () => {
-    if (bridge) void bridge.publish().catch(error => console.error('Revision Request MCP:', error));
-    else if (localWorkspaces().length) void ensureBridge().catch(error => console.error('Revision Request MCP:', error));
+    if (mcp.instanceId || mcp.starting || localWorkspaces().length) {
+      void mcp.ensure(true).catch(error => console.error('Revision Request MCP:', error));
+    }
   };
   const requests = vscode.workspace.createFileSystemWatcher('**/*.rr');
   const targets = vscode.workspace.createFileSystemWatcher('**/*');
@@ -2449,7 +2482,10 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     service, tree, requests, targets, reviewPdfs, editor, pdfEditor,
     vscode.window.registerCustomEditorProvider(PDF_REVIEW_VIEW, pdfEditor, {webviewOptions: {retainContextWhenHidden: true}, supportsMultipleEditorsPerDocument: false}),
-    {dispose: () => {disposed = true; bridge?.dispose(); diagnosticOutput?.dispose();}},
+    {dispose: () => {
+      void mcp.dispose().catch(error => console.error('Revision Request MCP shutdown:', error));
+      diagnosticOutput?.dispose();
+    }},
     vscode.window.registerWebviewPanelSerializer(VIEW, editor),
     vscode.window.onDidChangeActiveTextEditor(active => editor.autoPreview(active)),
     vscode.workspace.registerTextDocumentContentProvider('rr-snapshot', snapshots),
@@ -2560,7 +2596,7 @@ export async function activate(context: vscode.ExtensionContext) {
     })
   );
   if (localWorkspaces().length) {
-    try { await ensureBridge(); } catch (error) { console.error('Revision Request MCP could not start:', error); }
+    try { await mcp.ensure(); } catch (error) { console.error('Revision Request MCP could not start:', error); }
   }
   editor.autoPreview(vscode.window.activeTextEditor);
   // Exposed for integration tests and local tools. Uses exactly the same approval checks as the UI.
@@ -2570,6 +2606,8 @@ export async function activate(context: vscode.ExtensionContext) {
     getMcpDiagnostics,
     mcpHandler: mcpHost.handler,
     ...(context.extensionMode === vscode.ExtensionMode.Test ? {
+      testCreateMcpLifecycle: createMcpLifecycle,
+      testDeactivate: deactivate,
       testRunExclusive: <T>(action: () => Promise<T>) => service.runExclusive(action),
       testFailNextRequestWriteAfterSave: () => {failNextRequestWriteAfterSave = true;},
       testConfirmNextPdfBuild: () => {confirmNextPdfBuildForTest = true;},
@@ -2598,4 +2636,6 @@ export async function activate(context: vscode.ExtensionContext) {
       service.undoFile(uri, file, revision)
   };
 }
-export function deactivate() {}
+export function deactivate(): Promise<void> {
+  return stopMcpBridge?.() ?? Promise.resolve();
+}

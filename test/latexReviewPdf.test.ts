@@ -3,10 +3,21 @@ import test from 'node:test';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {PDFDocument,PDFName,PDFString} from 'pdf-lib';
-import {findFastLatexdiff,generateLatexReviewPdf,prepareReviewSources,readReviewAnchors} from '../src/latexReviewPdf';
+import {displayRightPadding,findFastLatexdiff,generateLatexReviewPdf,prepareLatexdiffComparison,prepareReviewSources,readReviewAnchors} from '../src/latexReviewPdf';
 import type {PdfReviewSourceEntry} from '../src/pdfReviewTypes';
 import {parseRequestDocument,resolveRequest} from '../src/request';
 import {createTrackedReview} from '../src/reviewRebase';
+
+test('wide displays reserve room only on pages with matching review markers', () => {
+  const tex = ['\\RRpdfanchor{a}', '\\RRpdfend{a}\\end{equation}', '%\\RRpdfend{b}',
+    '\\RRpdfanchor{b}', '\\RRpdfend{b}', '\\RRpdfend{c}', '\\RRpdfend{unknown}'].join('\r\n');
+  const log = [72.27, 90, 144, 0, 12, 10000, 400].map((width, i) =>
+    'Overfull \\hbox (' + width + 'pt too wide) detected at line ' + (i + 1)).join('\n');
+  const anchors = ['a', 'b', 'c'].map((entryId, i) => ({entryId, page: [5,0,9][i]!, x: 12, y: 12}));
+  assert.deepEqual(displayRightPadding(tex, log, anchors), {0: 12, 5: 90, 9: 720});
+  assert.deepEqual(displayRightPadding(tex, log.split('\n')[0]!, anchors), {5: 72});
+  assert.deepEqual(displayRightPadding(tex, '', anchors), {});
+});
 
 test('fast comparison requires the configured TeX installation and an executable diff', async () => {
   const base = path.resolve('.codex-test-latex-review');
@@ -60,6 +71,41 @@ test('review snapshots preserve source and entry boundaries for replacements, in
   const strip=(text:string)=>text.replace(/\\RRpdf(?:anchor|end)\{[^}]+\}/g,'');
   assert.equal(strip(result.before),article);assert.equal(strip(result.after),article.replace(replace.before,replace.after).replace('\\begin{align}','Inserted paragraph.\n\\begin{align}').replace(remove.before,''));
   for(const id of ['change_one','insert','remove'])for(const text of Object.values(result))assert.equal(text.split('\\RRpdfanchor{'+id+'}').length-1,1);
+});
+
+test('comparison tokens round-trip multiline inline math without touching other formulas or literals', () => {
+  const source = ['\\documentclass{article}', '\\begin{document}', 'Keep $a+b$ and \\(x+y\\).',
+    '% Ignore $ in a comment.', 'Literal \\verb|$| and \\$5.', 'Start $f_a(t)', '  =', '  g_a(t)$.',
+    '\\end{document}', ''].join('\n');
+  const entries = [entry(source,'f_a','f_b','lhs'), {...entry(source,'g_a','g_b','rhs'),index:1}];
+  const marked = prepareReviewSources(source,entries), comparison = prepareLatexdiffComparison(marked,entries);
+  const hidden = comparison.before.replace('Start \\begin{equation*}', 'Start %DIFDELCMD < \\begin{equation*}');
+  assert.ok(comparison.restore(hidden).misplaced, 'A commented-out delimiter cannot be restored as active math.');
+  for (const side of ['before','after'] as const) {
+    assert.ok(comparison[side].includes('Keep $a+b$ and \\(x+y\\).'));
+    assert.match(comparison[side], /Start \\begin\{equation\*\}\\RRpdfguard/);
+    const restored = comparison.restore(comparison[side]);
+    assert.equal(restored.misplaced, undefined);
+    assert.equal(restored.text, marked[side]);
+  }
+});
+
+test('comparison rejects changed IDs, missing guards, commented markers and duplicate boundaries', () => {
+  const source = article.replace('Old paragraph has an old phrase.', 'Old phrase $x$.');
+  const entries = [entry(source,'Old phrase','New phrase','intro'), {...entry(source,'b+c','b+d','math'),index:1}];
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(source,entries),entries);
+  const text = comparison.after;
+  assert.match(text, /\\RRpdfguard/);
+  for (const damaged of [
+    text.replace('\\RRpdfend{intro}', '\\RRpdfend{\\DIFadd{intro}}'),
+    text.replace(/\\RRpdfguard\{[^}]+\}/,''),
+    text.replace('\\RRpdfend{intro}', '%DIFDELCMD < \\RRpdfend{intro}'),
+    text.replace('\\RRpdfanchor{math}', '\\RRpdfanchor{intro}'),
+    text + '\\RRpdfend{math}',
+    text + '\\RRpdfguard{extra}',
+  ]) {
+    assert.ok(comparison.restore(damaged).misplaced, 'Damaged boundaries must not be guessed or silently stripped.');
+  }
 });
 
 test('review snapshot rejects stale spans, duplicate IDs, overlaps, preamble and invisible-only changes',()=>{
@@ -201,6 +247,92 @@ test('real PDF keeps a new fraction intact when its denominator starts on a sepa
   const snapshot = await fs.readFile(path.join(output, 'after', 'paper.tex'), 'utf8');
   assert.ok(snapshot.includes('\\sqrt{1+a^2}}{\\sqrt{1+a^2}+\\sqrt{1+b^2}}'));
   assert.ok(snapshot.includes(untouched), 'Keep unmodified math outside review marks exactly as written.');
+});
+
+test('real PDF separates repeated wording across changed and inserted displays',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+    '\\begin{enumerate}', '\\item \\label{item:one}',
+    'The map $F(t)$ is a norming functional for $v(t)$, i.e.,',
+    '\\begin{equation*}', '  \\|F(t)\\| = F(t)v(t) = 1.', '\\end{equation*}', '',
+    '\\item The next estimate follows.',
+    'This is where the last equality follows from the preceding formula.',
+    'Since $r>0$, the function $g$ attains its maximum at $r$.',
+    '\\end{enumerate}', '\\end{document}', ''].join('\n');
+  const insert = (at: string, after: string, id: string) => {
+    const start = source.indexOf(at); assert.ok(start >= 0);
+    return {id, start, end: start, before: '', after};
+  };
+  const entries = [
+    entry(source, 'is a norming functional for $v(t)$, i.e.,', 'satisfies', 'intro'),
+    entry(source, '\\|F(t)\\| = F(t)v(t) = 1.', 'F(t)v_z(t) = 1.', 'formula'),
+    insert('\n\\item The next', 'If $z=1$, then $F(t)$ is a norming functional for $v_1(t)$.\n', 'case'),
+    entry(source, 'This is where the last equality follows from the preceding formula.',
+      'Suppose $r>0$. By the inequality, we obtain', 'previous'),
+    insert('Since $r>0$', '\\begin{equation*}\n  g(r) \\ge 1.\n\\end{equation*}\n', 'display'),
+    entry(source, 'Since $r>0$,', 'This is where the last inequality follows from the preceding formula.\nThus,', 'next'),
+  ].map((item, index) => ({...item, index}));
+  const output = await checkCompiledFixture(source, entries);
+  const text = await fs.readFile(path.join(output, 'review.tex'), 'utf8');
+  assert.doesNotMatch(text, /\\RRpdfguard/);
+  const markers = [...text.matchAll(/\\RRpdf(anchor|end)\{([a-z]+)\}/g)].map(match => match[1] + ':' + match[2]);
+  assert.deepEqual(markers, entries.flatMap(({id}) => ['anchor:' + id, 'end:' + id]));
+  assert.match(text, /\\RRpdfanchor\{formula\}[\s\S]*?\\DIFadd[\s\S]*?\\RRpdfend\{formula\}/);
+});
+
+test('real PDF restores inline math delimiters around multiple changes without duplicating destinations',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+    '\\begin{enumerate}', '\\item', '  $f_a(t)', '   =', '   g_a(t) + h(t)$.',
+    '\\item', '  \\(p_a(x)', '   =', '   q_a(x) + r(x)\\).', '\\end{enumerate}', '\\end{document}', ''].join('\n');
+  const entries = ['f','g','p','q'].map((name, index) => ({
+    ...entry(source, name + '_a', name + '_{a,b}', name), index
+  }));
+  const output = await checkCompiledFixture(source, entries);
+  const text = await fs.readFile(path.join(output, 'review.tex'), 'utf8');
+  const body = text.slice(text.indexOf('\\begin{document}'));
+  assert.doesNotMatch(body, /\\RRpdfguard|\\begin\{equation/);
+  assert.equal(body.split('$').length - 1, 2);
+  assert.equal(body.split('\\(').length - 1, 1);
+  assert.equal(body.split('\\)').length - 1, 1);
+  for (const {id} of entries) for (const kind of ['anchor','end']) {
+    assert.equal(body.split('\\RRpdf' + kind + '{' + id + '}').length - 1, 1);
+  }
+});
+
+test('real PDF reports pre-existing duplicate labels and their cleveref companions once',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const label = 'eq:unchanged_' + 'a'.repeat(65); // MiKTeX wraps these diagnostics.
+  const source = ['\\documentclass{article}', '\\usepackage{color}', '\\usepackage{cleveref}', '\\begin{document}',
+    '{\\color{blue}', '\\section{One}\\label{' + label + '}', 'Old prose.', '\\section{Two}\\label{' + label + '}', '}',
+    '\\end{document}', ''].join('\n');
+  const workspace = await fs.mkdtemp(path.resolve('.codex-review-duplicate-'));
+  const targetPath = path.join(workspace, 'paper.tex');
+  await fs.writeFile(targetPath, source);
+  const result = await generateLatexReviewPdf({workspaceRoot:workspace, targetPath, source,
+    entries:[entry(source,'Old prose.','New prose.')], outputDirectory:path.join(workspace,'.codex-review-output')});
+  assert.equal(result.anchors.length,1);
+  assert.match(result.warnings[0]!, /original has 1 duplicate label\./);
+  assert.equal(result.warnings[1], 'Duplicate labels in the original: ' + label);
+  assert.equal(await fs.readFile(targetPath, 'utf8'),source);
+});
+
+test('real PDF rejects new duplicate labels and duplicates that cannot be verified as untouched',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const workspace = await fs.mkdtemp(path.resolve('.codex-review-duplicate-'));
+  const targetPath = path.join(workspace,'paper.tex');
+  for (const [name, second, old, replacement] of [
+    ['new', '\\section{Two}', 'Old prose.', 'New prose.\\label{one}'],
+    ['modified', '\\section{Two}\\label{one}', 'Two', 'Updated'],
+    ['dynamic', '\\section{Two}\\secondlabel', 'Old prose.', 'New prose.'],
+  ] as const) {
+    const source = ['\\documentclass{article}', '\\newcommand{\\secondlabel}{\\label{one}}', '\\begin{document}',
+      '\\section{One}\\label{one}', 'Old prose.', second, '\\end{document}', ''].join('\n');
+    await fs.writeFile(targetPath,source);
+    await assert.rejects(generateLatexReviewPdf({workspaceRoot:workspace, targetPath, source,
+      entries:[entry(source,old,replacement)], outputDirectory:path.join(workspace,'.codex-'+name)}), /duplicate labels/, name);
+    assert.equal(await fs.readFile(targetPath,'utf8'),source);
+  }
 });
 
 test('ambiguous cross-entry prose moves identify the source line and produce no review PDF',

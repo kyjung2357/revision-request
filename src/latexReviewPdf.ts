@@ -278,6 +278,91 @@ function misplacedReviewBoundary(body: string, entries: PdfReviewSourceEntry[]):
   return markers.next().done ? undefined : entries[entries.length - 1];
 }
 
+interface ComparisonToken {at: number; original: string; marked: string; entry: number}
+
+// latexdiff may align a repeated phrase across a neighboring equation, treating
+// destinations as changed text. Give each boundary two extra, unique matching
+// tokens in the disposable copies. Only exact, ordered matches may be removed.
+function comparisonTokens(source: string, entryCount: number): ComparisonToken[] {
+  const tokens: ComparisonToken[] = [];
+  let inline: {at: number; delimiter: string; first: number} | undefined;
+  let count = 0;
+  const syntax = /\\RRpdf(anchor|end)\{([A-Za-z0-9_-]+)\}|\\[\s\S]|\$\$?/g;
+  for (const match of maskNonCode(source).matchAll(syntax)) {
+    const original = match[0], at = match.index!;
+    if (match[1]) {
+      if (count >= entryCount * 2) throw new Error('The source contains conflicting PDF review boundaries.');
+      const key = match[1];
+      const marked = original + '\\RRpdfguard{' + key + '0' + match[2] + '}\\RRpdfguard{' + key + '1' + match[2] + '}';
+      tokens.push({at, original, marked, entry: Math.floor(count++ / 2)});
+    } else if (!inline && (original === '$' || original === '\\(')) {
+      inline = {at, delimiter: original, first: tokens.length};
+    } else if (inline && original === (inline.delimiter === '$' ? '$' : '\\)')) {
+      // Inline math is one opaque word to latexdiff. If it crosses a boundary,
+      // diff it like a display, restoring its original delimiters before TeX.
+      if (tokens.length > inline.first) {
+        const entry = tokens[inline.first]!.entry;
+        tokens.push({at: inline.at, original: inline.delimiter, marked: '\\begin{equation*}\\RRpdfguard{open' + count + '}', entry},
+          {at, original, marked: '\\RRpdfguard{close' + count + '}\\end{equation*}', entry});
+      }
+      inline = undefined;
+    }
+  }
+  return tokens.sort((a, b) => a.at - b.at);
+}
+
+function markComparison(source: string, tokens: ComparisonToken[]): string {
+  if (!tokens.length) return source;
+  const parts: string[] = [];
+  let start = 0;
+  for (const token of tokens) {
+    parts.push(source.slice(start, token.at), token.marked);
+    start = token.at + token.original.length;
+  }
+  return parts.join('') + source.slice(start);
+}
+
+function restoreComparison(body: string, tokens: ComparisonToken[]): {text: string; invalid?: number} {
+  if (!tokens.length) return {text: body};
+  const active = maskNonCode(body);
+  const parts: string[] = [];
+  let start = 0;
+  for (const token of tokens) {
+    const at = body.indexOf('\\RRpdfguard', start) - token.marked.indexOf('\\RRpdfguard');
+    if (at < start || !active.startsWith(token.marked, at)) return {text: body, invalid: token.entry};
+    parts.push(body.slice(start, at), token.original);
+    start = at + token.marked.length;
+  }
+  if (body.includes('\\RRpdfguard', start)) return {text: body, invalid: tokens.at(-1)!.entry};
+  return {text: parts.join('') + body.slice(start)};
+}
+
+/** Prepare only the disposable comparison copies. Validate the generated text
+ * before adapting the markup or passing it to any TeX engine. */
+export function prepareLatexdiffComparison(marked: {before: string; after: string}, entries: PdfReviewSourceEntry[]) {
+  const before = normalizeMathForDiff(marked.before), after = normalizeMathForDiff(marked.after);
+  // Compact request fragments may omit delimiters on the same physical line.
+  const hasMath = /\$|\\[()\[\]]|\\begin\s*\{(?:equation|align|gather|multline|displaymath|math|eqnarray|flalign)/;
+  const protect = entries.length > 1 && (hasMath.test(before) || hasMath.test(after));
+  const left = protect ? comparisonTokens(before, entries.length) : [];
+  const right = protect ? comparisonTokens(after, entries.length) : [];
+  // Only reinterpret delimiters around the same boundaries on both sides.
+  const matched = left.length === right.length && left.every((token, i) =>
+    token.original === right[i]!.original && token.marked === right[i]!.marked);
+  return {
+    before: matched ? markComparison(before, left) : before,
+    after: matched ? markComparison(after, right) : after,
+    restore(body: string) {
+      const {text, invalid} = restoreComparison(body, matched ? left : []);
+      const code = maskNonCode(text);
+      const misplaced = misplacedReviewBoundary(code, entries) ??
+        (invalid === undefined ? undefined : entries[invalid] ?? entries[0]);
+      return {text, code, misplaced};
+    },
+  };
+}
+type RestoreComparison = ReturnType<typeof prepareLatexdiffComparison>['restore'];
+
 function attachProseAnchors(tex: string, code: string): string {
   // Only defer a destination when literal prose immediately follows. A display,
   // heading or other TeX command must keep its own original position.
@@ -341,7 +426,7 @@ export async function findFastLatexdiff(env: NodeJS.ProcessEnv): Promise<{comman
 
 async function reviewComparison(before: string, after: string, output: string, preamble: string,
   input: LatexReviewPdfInput, onProgress: PdfCompilationProgressReporter | undefined,
-  command: string, env: NodeJS.ProcessEnv): Promise<string> {
+  command: string, env: NodeJS.ProcessEnv, restore: RestoreComparison): Promise<string> {
   // Fine markup can match fragments of separate deleted and retained displays.
   // Coarse markup compares each display as a unit before diffing its contents.
   for (const mode of ['fine', 'coarse']) {
@@ -356,9 +441,8 @@ async function reviewComparison(before: string, after: string, output: string, p
     const code = maskNonCode(stdout);
     const bodyStart = code.search(/\\begin\s*\{document\}/);
     if (bodyStart < 0) throw new Error('latexdiff did not produce a complete LaTeX document.');
-    const body = code.slice(bodyStart);
-    const misplaced = misplacedReviewBoundary(body, input.entries);
-    const adapted = adaptLatexReviewMarkup(stdout.slice(bodyStart));
+    const {text, code: body, misplaced} = restore(stdout.slice(bodyStart));
+    const adapted = adaptLatexReviewMarkup(text);
     if (mode === 'fine' && !misplaced && (hasSplitFraction(body) || adapted.unsafeAt !== undefined)) continue;
     if (!misplaced && adapted.unsafeAt === undefined) {
       const marked = attachProseAnchors(adapted.text, maskNonCode(adapted.text));
@@ -383,16 +467,40 @@ async function reviewComparison(before: string, after: string, output: string, p
 }
 
 async function writeReviewComparison(before: string, after: string, output: string, preamble: string,
-  input: LatexReviewPdfInput, onProgress?: PdfCompilationProgressReporter): Promise<void> {
+  input: LatexReviewPdfInput, restore: RestoreComparison, onProgress?: PdfCompilationProgressReporter): Promise<string> {
   const env = toolEnvironment();
   const fast = await findFastLatexdiff(env);
   let tex: string | undefined;
   if (fast) {
-    try { tex = await reviewComparison(before, after, output, preamble, input, onProgress, fast.command, fast.env); }
+    try { tex = await reviewComparison(before, after, output, preamble, input, onProgress, fast.command, fast.env, restore); }
     catch { /* Older fast variants and incompatible system diff tools can fail. Retry the standard comparison. */ }
   }
-  tex ??= await reviewComparison(before, after, output, preamble, input, onProgress, 'latexdiff', env);
+  tex ??= await reviewComparison(before, after, output, preamble, input, onProgress, 'latexdiff', env, restore);
   await fs.writeFile(path.join(output, 'review.tex'), tex, 'utf8');
+  return tex;
+}
+
+// TeX leaves ink outside the media box when old and new equations share
+// a row. Reserve space only where a diagnostic line has a verified marker.
+// Page numbers in the log can restart and need not be PDF page indices.
+export function displayRightPadding(tex: string, log: string, anchors: PdfReviewAnchor[]): Record<number, number> {
+  const widths = new Map<number, number>(), padding: Record<number, number> = {};
+  for (const match of log.matchAll(/^Overfull \\hbox \((\d+(?:\.\d+)?)pt too wide\) detected at line (\d+)/gm)) {
+    const line = Number(match[2]), width = Number(match[1]);
+    if (width > 0 && Number.isFinite(width)) widths.set(line, Math.max(width, widths.get(line) ?? 0));
+  }
+  if (!widths.size) return padding;
+  const pages = new Map(anchors.map(anchor => [anchor.entryId, anchor.page]));
+  let line = 1;
+  for (const token of maskNonCode(tex).matchAll(/\r\n?|\n|\\RRpdf(?:anchor|end)\{([A-Za-z0-9_-]+)\}/g)) {
+    if (!token[1]) { line++; continue; }
+    const width = widths.get(line), page = pages.get(token[1]);
+    if (width && page !== undefined) {
+      // Convert TeX points to PDF points. Cap extra space at ten inches.
+      padding[page] = Math.max(padding[page] ?? 0, Math.min(720, Math.ceil(width * 72 / 72.27)));
+    }
+  }
+  return padding;
 }
 
 // Compare the files TeX writes for later passes, including package-defined
@@ -425,6 +533,48 @@ async function feedbackDigest(output: string): Promise<string | undefined> {
   } catch { return undefined; }
 }
 
+function untouchedLabels(source: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  let changed = false, depth = 0;
+  const commands = /\\RRpdf(anchor|end)\{[A-Za-z0-9_-]+\}|\\label\s*\{([^{}\r\n]+)\}|\\[\s\S]|[{}]/g;
+  const code = maskNonCode(source);
+  const body = code.slice(Math.max(0, code.search(/\\begin\s*\{document\}/)));
+  for (const match of body.matchAll(commands)) {
+    // A standalone color declaration can span whole sections of a marked manuscript.
+    if (match[0] === '{' && (depth || !body.startsWith('{\\color{', match.index!) ||
+      (match.index && body[match.index - 1] !== '\n'))) depth++;
+    if (match[0] === '}' && depth) depth--;
+    if (match[1]) changed = match[1] === 'anchor';
+    // Macro arguments and changed lines cannot prove that a label was unchanged.
+    if (match[2]) counts.set(match[2], changed || depth ? NaN : (counts.get(match[2]) ?? 0) + 1);
+  }
+  return counts;
+}
+
+// Accept only warnings accounted for by unchanged literal labels in the input
+// and output snapshots. A macro, extra occurrence or unknown warning is ambiguous.
+function existingDuplicateLabels(log: string, aux: string, marked: {before: string; after: string}): string[] {
+  const fail = () => { throw new Error('The review PDF contains duplicate labels. Review these changes in the source preview.'); };
+  const flat = log.replace(/\r?\n/g, ''); // TeX can wrap the label or the diagnostic itself.
+  const warnings = [...flat.matchAll(/LaTeX Warning: Label \x60([A-Za-z0-9_.:-]+(?:@cref)?)' multiply defined\./g)];
+  if (!warnings.length || warnings.length !== (flat.match(/multiply defined/g) ?? []).length) fail();
+  const before = untouchedLabels(marked.before), after = untouchedLabels(marked.after);
+  const counts = new Map<string, number>();
+  for (const match of aux.matchAll(/^\\newlabel\{([^{}\r\n]+)\}/gm)) {
+    counts.set(match[1]!, (counts.get(match[1]!) ?? 0) + 1);
+  }
+  const names = new Set<string>();
+  for (const warning of warnings) {
+    const name = warning[1]!, base = name.replace(/@cref$/, '');
+    const count = counts.get(base);
+    if (!count || count < 2 || count !== before.get(base) || count !== after.get(base)) fail();
+    // cleveref writes a companion label for each real one.
+    if (name !== base && (count !== counts.get(name) || before.has(name) || after.has(name))) fail();
+    names.add(base);
+  }
+  return [...names];
+}
+
 /** Build a disposable project. Never write to the target, request, or their dependencies. */
 export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgress?:PdfCompilationProgressReporter):Promise<CompiledReviewPdf>{
   onProgress?.({stage: 'preparing', message: 'Copying LaTeX sources and dependencies…'});
@@ -438,11 +588,12 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const frozenInputs=new Map<string,Buffer>([[root,rootBytes]]),epsConversions=new Map<string,Buffer>();
   const rootText=rootBytes.toString('utf8');
   if(/\\(?:newcommand|renewcommand|providecommand)\s*\{?\\DIF(?:add|del)/.test(rootText))throw new Error('An existing latexdiff document cannot be used as a fresh review source.');
-  const before=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.before),path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions);
-  const after=await makeSnapshot(root,normalized,normalizeMathForDiff(marked.after),path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,new Set([target,...frozenInputs.keys()]));
+  const comparison = prepareLatexdiffComparison(marked, input.entries);
+  const before=await makeSnapshot(root,normalized,comparison.before,path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions);
+  const after=await makeSnapshot(root,normalized,comparison.after,path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,new Set([target,...frozenInputs.keys()]));
   const preamble=(await Promise.all(['review-preamble.tex', 'review-markup.tex'].map(file=>
     fs.readFile(path.join(__dirname,'..','media',file),'utf8')))).join('\n');
-  await writeReviewComparison(before, after, output, preamble, input, onProgress);
+  const reviewTex = await writeReviewComparison(before, after, output, preamble, input, comparison.restore, onProgress);
   const program=/^\s*%\s*!TEX\s+(?:program|TS-program)\s*=\s*([\w-]+)/im.exec(rootText)?.[1]?.toLowerCase()??'pdflatex';
   const engine=program==='xelatex'||program==='lualatex'?program:program==='pdflatex'||program==='latexmk'?'pdflatex':undefined;
   if(!engine)throw new Error('PDF review supports pdflatex, xelatex, or lualatex root directives.');
@@ -478,14 +629,21 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
       previousFeedback = feedback;
     }
   }
-  if(/(?:Label.*multiply defined|There were multiply-defined labels)/.test(log))throw new Error('The review PDF contains duplicate labels. Review these changes in the source preview.');
+  const duplicates = /(?:Label.*multiply defined|There were multiply-defined labels)/.test(log)
+    ? existingDuplicateLabels(log, (await readBounded(path.join(output,'review.aux'), MAX_OUTPUT, 'LaTeX labels')).toString('utf8'), marked)
+    : [];
   const pdf=new Uint8Array(await readBounded(path.join(output,'review.pdf'),MAX_PDF,'Generated PDF'));
   onProgress?.({stage: 'annotating', message: 'Locating changes in the compiled PDF…'});
   const anchors=await readReviewAnchors(pdf,input.entries.map(entry=>entry.id));
-  const warnings=[...new Set(log.split(/\r?\n/).filter(line=>/(?:LaTeX|Package).*Warning:|Overfull \\hbox/.test(line)))].slice(0,30);
+  const warnings=[...new Set(log.split(/\r?\n/).filter(line=>/(?:LaTeX|Package).*Warning:|Overfull \\hbox/.test(line)
+    && !(duplicates.length && /LaTeX Warning: (?:Label \x60|There were multiply-defined labels)/.test(line))))].slice(0,30);
   if(useExistingBibliography) warnings.unshift('Used the existing bibliography because no local bibliography database was found.');
   if(/(?:Citation|Reference)\b[^\r\n]*\bundefined\b|undefined (?:references|citations)\b/i.test(log)) {
     warnings.unshift('Some references or citations are unresolved in the review PDF.');
   }
-  return {pdf,anchors,warnings};
+  if (duplicates.length) {
+    warnings.unshift('The original has ' + duplicates.length + ' duplicate ' + (duplicates.length === 1 ? 'label' : 'labels') +
+      '. References may point to the wrong location.', 'Duplicate labels in the original: ' + duplicates.slice(0,30).join(', ') + (duplicates.length > 30 ? ', …' : ''));
+  }
+  return {pdf,anchors,warnings,rightPadding: displayRightPadding(reviewTex, log, anchors)};
 }

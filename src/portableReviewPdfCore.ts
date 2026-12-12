@@ -181,7 +181,7 @@ function addMenu(pdf: PDFDocument, page: PDFPage, font: PDFFont, manifest: PdfRe
   }
 }
 /** Create a standard PDF with form decisions; the source document is never modified. */
-export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input: PdfReviewManifest, anchors: PdfReviewAnchor[]): Promise<Uint8Array> {
+export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input: PdfReviewManifest, anchors: PdfReviewAnchor[], rightPadding?: Record<number,number>): Promise<Uint8Array> {
   checkPdf(compiledPdf);
   const manifest = validateManifest(JSON.parse(JSON.stringify(input)));
   const serialized = JSON.stringify(manifest);
@@ -189,6 +189,14 @@ export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input
   const pdf = await PDFDocument.load(compiledPdf,{updateMetadata:false,throwOnInvalidObject:true});
   inspectPageTree(pdf);
   if (pdf.getPageCount() > 2000 || pdf.isEncrypted) throw new Error('Unsupported PDF page count or encryption.');
+  if (rightPadding !== undefined) {
+    if (!rightPadding || typeof rightPadding !== 'object' || Array.isArray(rightPadding)) throw new Error('Invalid PDF right padding.');
+    for (const [key,points] of Object.entries(rightPadding)) {
+      const index=Number(key);
+      if (!Number.isInteger(index) || String(index)!==key || index<0 || index>=pdf.getPageCount() ||
+          !Number.isFinite(points) || points<0 || points>720) throw new Error('Invalid PDF page or right padding.');
+    }
+  }
   if (embeddedManifests(pdf).length) throw new Error('The source PDF already contains review data.');
   sanitizeCompiledPdf(pdf);
   const pageAnchors = new Map<number, (PdfReviewAnchor & {order:number})[]>(), ids = new Set<string>();
@@ -210,11 +218,12 @@ export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input
     if (page.getRotation().angle % 360 !== 0 || box.height<140) throw new Error('Review controls require unrotated PDF pages at least 140 points high.');
     list.sort((a,b)=>b.y-a.y || a.order-b.order);
     const capacity=Math.floor((box.height-104)/rowHeight),lanes=Math.ceil(list.length/capacity);
-    const newWidth=box.width+lanes*laneWidth;
+    const contentWidth=box.width+(rightPadding?.[pageIndex]??0);
+    const newWidth=contentWidth+lanes*laneWidth;
     if(newWidth>14400)throw new Error('Too many review controls on one PDF page. Group related changes and generate again.');
     page.setMediaBox(box.x,box.y,newWidth,box.height);page.setCropBox(box.x,box.y,newWidth,box.height);
     for(let lane=0;lane<lanes;lane++) {
-      const startX=box.x+box.width+lane*laneWidth,top=box.y+box.height-76,bottom=box.y+28;
+      const startX=box.x+contentWidth+lane*laneWidth,top=box.y+box.height-76,bottom=box.y+28;
       page.drawRectangle({x:startX,y:box.y,width:laneWidth,height:box.height,color:rgb(.985,.988,.992)});
       page.drawLine({start:{x:startX,y:box.y},end:{x:startX,y:box.y+box.height},color:rgb(.78,.82,.86),thickness:.5});
       page.drawText('REVISION REQUEST',{x:startX+12,y:box.y+box.height-22,size:8,font,color:rgb(.18,.27,.38)});

@@ -8,7 +8,7 @@ async function main(){
     installPdfDecodeBudget();
     const job=workerData;
     const value=job.operation==='read'?await readPortableReviewPdfCore(job.bytes):
-      job.operation==='create'?await createPortableReviewPdfCore(job.bytes,job.manifest,job.anchors):
+      job.operation==='create'?await createPortableReviewPdfCore(job.bytes,job.manifest,job.anchors,job.rightPadding):
       job.operation==='anchors'?await readPortableReviewAnchorsCore(job.bytes,job.ids):
       job.operation==='decision'?await updatePortableReviewPdfDecisionCore(job.bytes,job.entryId,job.decision,job.through):undefined;
     if(value===undefined)throw new Error('Unknown PDF worker operation.');
