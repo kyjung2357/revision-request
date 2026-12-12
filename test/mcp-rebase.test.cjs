@@ -23,11 +23,12 @@ const vscode = {
     isTrusted: true,
     get workspaceFolders() {return [{uri: current.folder, name: 'Fixture'}];},
     get textDocuments() {return [];},
+    get notebookDocuments() {return current.notebooks ?? [];},
     getWorkspaceFolder(uri) {
       const relative = path.relative(current.folder.fsPath, uri.fsPath);
       return relative && !relative.startsWith('..') && !path.isAbsolute(relative) ? {uri: current.folder, name: 'Fixture'} : undefined;
     },
-    findFiles: async () => [current.request],
+    findFiles: async () => current.files ?? [current.request],
   }
 };
 const originalLoad = Module._load;
@@ -53,7 +54,7 @@ async function setup() {
   await fs.writeFile(request.fsPath, text);
   await fs.writeFile(path.join(folder.fsPath, 'source.txt'), 'one\ncontext\nthree\ncontext\nFIVE\n');
   const rawRevision = hash(text), values = new Map();
-  current = {folder, request, allowed: false, calls: [],
+  current = {folder, request, allowed: false, calls: [], writes: 0, views: 0,
     state: {type: 'state', rawRevision, revision: hash(rawRevision + ':source-1'), verified: true,
       files: [{path: 'source.txt', before: 'one\ncontext\nthree\ncontext\nFIVE\n', hunks: [
         {id: 'first', oldStart: 1, newStart: 1, oldLines: 1, newLines: 1, decision: 'pending'},
@@ -62,9 +63,10 @@ async function setup() {
       ]}]}}
   const context = {workspaceState: {
     get: (key, fallback) => values.has(key) ? structuredClone(values.get(key)) : fallback,
-    update: async (key, value) => {values.set(key, structuredClone(value));}
+    update: async (key, value) => {current.writes++; values.set(key, structuredClone(value));}
   }};
-  const service = {setCompletionRecorder() {}, getState: async () => structuredClone(current.state),
+  const service = {setCompletionRecorder() {}, getState: async () => {current.views++; return structuredClone(current.state);},
+    isPdfGenerationActive: () => !!current.pdf, runExclusive: async fn => fn(),
     decide: async (...args) => {current.calls.push({method: 'decide', args});},
     undo: async (...args) => {current.calls.push({method: 'undo', args});}
   };
@@ -72,7 +74,7 @@ async function setup() {
   const call = (method, args = {}) => host.handler(method, args, folder.toString());
   const {requests} = await call('list_requests');
   assert.equal(requests.length, 1);
-  return {call, listed: requests[0], text};
+  return {call, listed: requests[0], text, host};
 }
 
 test('MCP binds raw JSON independently and returns source-aware review revisions with stable request IDs', async () => {
@@ -136,4 +138,122 @@ test('MCP still rejects a mismatched saved JSON revision even if the source-awar
   assert.equal(result.status, 'unavailable');
   assert.match(result.issue, /request changed/i);
   assert.equal(current.calls.length, 0);
+});
+test('summary pages report malformed requests without loading targets or repeatedly storing the registry', async () => {
+  const {call, listed, text} = await setup();
+  const at = name => Uri.file(path.join(current.folder.fsPath,name));
+  const a = at('a.txt.rr'), b = at('b.txt.rr'), c = at('c.txt.rr');
+  await fs.writeFile(a.fsPath,text.replace('source.txt','a.txt'));
+  await fs.writeFile(b.fsPath,text.replace('source.txt','b.txt'));
+  await fs.writeFile(c.fsPath,'{');
+  current.files = [b,current.request,c,a];
+  current.views = current.writes = 0;
+  const page1 = await call('list_requests',{summary:true,limit:2});
+  assert.equal(page1.nextOffset,2);
+  assert.equal(page1.total,4);
+  assert.deepEqual(page1.requests.map(row=>row.path),['a.txt','b.txt']);
+  assert.equal(current.writes,1);
+  const page2 = await call('list_requests',{summary:true,offset:2,limit:2});
+  assert.equal(page2.requests[0].requestId,listed.requestId);
+  assert.equal(page2.requests[0].pending,2);
+  assert.equal(page2.requests[0].verified,false);
+  assert.equal(page2.errors[0].requestPath,'c.txt.rr');
+  assert.equal(page2.nextOffset,undefined);
+  await call('list_requests',{summary:true});
+  assert.equal(current.writes,1);
+  assert.equal(current.views,0);
+});
+
+test('read_target caches request paths but notices changed, moved and invalidated requests', async () => {
+  const {call,host} = await setup();
+  const other = Uri.file(path.join(current.folder.fsPath,'other.txt.rr'));
+  await fs.writeFile(other.fsPath,JSON.stringify({path:'other.txt'}));
+  current.files = [other];
+  let reads = 0;
+  const read = host.readRequestFile.bind(host);
+  host.readRequestFile = async (...args) => {reads++; return read(...args);};
+  const run = async ()=>(await call('read_target',{path:'source.txt'})).existingRequestPaths;
+  await run(); await run(); assert.equal(reads,1);
+  await fs.writeFile(other.fsPath,JSON.stringify({path:'source.txt'}));
+  assert.deepEqual(await run(),['other.txt.rr','source.txt.rr']);
+  host.invalidateRequest(other); await run(); assert.equal(reads,3);
+  current.files = [];
+  assert.deepEqual(await run(),['source.txt.rr']);
+});
+
+test('busy PDF and dirty notebook copies block creation and invalid notebooks are never published', async () => {
+  const {call} = await setup();
+  const file = name=>path.join(current.folder.fsPath,name);
+  const source = '{"nbformat":4,"nbformat_minor":4,"cells":[],"metadata":{}}';
+  const proposed = source.replace('minor":4','minor":5');
+  await fs.writeFile(file('a.ipynb'),source);
+  await fs.writeFile(file('b.ipynb'),proposed);
+  const args={path:'a.ipynb',proposedPath:'b.ipynb',expectedHash:hash(source),expectedProposedHash:hash(proposed),clientRequestId:'compare'};
+  current.notebooks = [{uri:Uri.file(file('b.ipynb')),isDirty:true}];
+  for (const [method,input] of [['read_target',{path:'b.ipynb'}],['search_target',{path:'b.ipynb',query:'cells'}],['create_request_from_files',args]]) {
+    await assert.rejects(call(method,input),e=>e.code==='DIRTY_DOCUMENT');
+  }
+  current.notebooks = [];
+  const bad={path:'a.ipynb',expectedHash:hash(source),request:[{line:1,before:'"nbformat":4',after:'"nbformat":3'}]};
+  const validation=await call('validate_request',bad);
+  assert.equal(validation.errors[0].code,'INVALID_NOTEBOOK');
+  await assert.rejects(call('create_request',{...bad,clientRequestId:'bad'}),e=>e.code==='INVALID_NOTEBOOK');
+  current.pdf = true;
+  for (const method of ['create_request','create_request_from_files','update_request','decide','undo']) {
+    await assert.rejects(call(method,args),e=>e.code==='BUSY');
+  }
+  await assert.rejects(fs.stat(file('a.ipynb.rr')),{code:'ENOENT'});
+});
+
+test('validation rejects final pretty JSON over the size limit before the output is opened', async () => {
+  const {call}=await setup();
+  const pathName = path.join(current.folder.fsPath,'big.txt');
+  const source = 'x\n'.repeat(419);
+  await fs.writeFile(pathName,source);
+  const request = Array.from({length:419},(_,i)=>({line:i+1,before:'x',after:'y',reason:'r'.repeat(49960)}));
+  const args = {path:'big.txt',expectedHash:hash(source),request};
+  const report = await call('validate_request',args);
+  assert.equal(report.valid,false);
+  assert.equal(report.errors[0].code,'REQUEST_TOO_LARGE');
+  await assert.rejects(call('create_request',{...args,clientRequestId:'oversize'}), /20 MiB/);
+  await assert.rejects(fs.stat(pathName+'.rr'),{code:'ENOENT'});
+});
+
+test('discovery retains the current page and never revives a superseded ID on an A-B-A edit', async () => {
+  const {host,call,listed,text} = await setup();
+  const key='mcp.requestRegistry.v1';
+  const original=host.context.workspaceState.get(key)[0];
+  await host.context.workspaceState.update(key,[original,...Array.from({length:999},(_,i)=>({
+    ...original, uri:original.uri+'.'+i,requestId:'old-'+i,createdAt:original.createdAt+1
+  }))]);
+  const extra=Uri.file(path.join(current.folder.fsPath,'extra.txt.rr'));
+  await fs.writeFile(extra.fsPath,text.replace('source.txt','extra.txt'));
+  current.files=[current.request,extra];
+  const page=await call('list_requests',{summary:true});
+  assert.equal(page.requests.length,2);
+  const retained = host.context.workspaceState.get(key);
+  assert.equal(retained.length,1000);
+  for(const req of page.requests) assert.ok(retained.some(r=>r.requestId===req.requestId));
+  // Old IDs can expire at capacity. Keep room to test supersession separately.
+  await host.context.workspaceState.update(key,[original]);
+  current.files=[current.request];
+  await fs.writeFile(current.request.fsPath,text.replace('ONE','Another'));
+  const b=(await call('list_requests',{summary:true})).requests[0].requestId;
+  await fs.writeFile(current.request.fsPath,text);
+  const a=(await call('list_requests',{summary:true})).requests[0].requestId;
+  assert.equal(new Set([listed.requestId,b,a]).size,3);
+  assert.equal((await call('get_request_status',{requestId:listed.requestId})).status,'unavailable');
+});
+test('literal search uses original offsets and parse previews preserve Unicode',()=>{
+  const {searchTarget,readRange}=require('../src/mcpText.ts');
+  const source={content:'İ'.repeat(200)+'needle[1].\r\nNEEDLE21',hash:'h',path:'x'};
+  const {matches}=searchTarget(source,{query:'NEEDLE[1].',caseSensitive:false});
+  assert.equal(matches.length,1);
+  assert.ok(matches[0].text.endsWith('needle[1].'));
+  const bom=readRange({...source,content:'\ufeff'},{includeLineNumbers:true});
+  assert.equal(bom.totalLines,0);
+  assert.equal(bom.content,'\ufeff');
+  const {validationIssue}=require('../src/mcpProposals.ts');
+  const actual=validationIssue(new Error('Request 1.before'),'a'.repeat(511)+'😀',[{line:1}]).actual;
+  assert.equal(Buffer.from(actual).toString(),actual);
 });

@@ -7,6 +7,15 @@ import {
   type BridgeManifest, type BridgeMethod, type BridgeRequest, type BridgeResponse,
   type McpHandler, type McpWorkspace
 } from './mcpTypes';
+import {workspaceKey} from './mcpWorkspaces';
+
+const MAX_WAIT_MS = 30_000;
+const MAX_PROBE_MS = 2_500;
+const MAX_REGISTRY_FILES = 2_048;
+const BATCH_SIZE = 8;
+const cancelled = () => new McpBridgeError('REQUEST_CANCELLED', 'The local MCP request was cancelled.');
+const timedOut = () => new McpBridgeError('BRIDGE_TIMEOUT', 'VS Code did not respond within the local MCP deadline.');
+const incomplete = () => new McpBridgeError('DISCOVERY_INCOMPLETE', 'Could not verify every matching VS Code window. Check the local bridge registry and try again.');
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -60,17 +69,23 @@ export async function startMcpBridge(options: {
   const registryDir = path.resolve(options.registryDir);
   await fs.mkdir(registryDir, {recursive: true, mode: 0o700});
   const manifestPath = path.join(registryDir, instanceId + '.json');
-  const sockets = new Set<net.Socket>();
+  const sockets = new Map<net.Socket, AbortController>();
   let disposed = false, port = 0, publications: Promise<void> = Promise.resolve();
   const server = net.createServer(socket => {
     if (sockets.size >= 32 || disposed) { socket.destroy(); return; }
-    sockets.add(socket);
-    socket.setTimeout(30_000, () => socket.destroy());
-    socket.on('error', () => socket.destroy());
-    socket.once('close', () => sockets.delete(socket));
+    const controller = new AbortController();
+    sockets.set(socket, controller);
+    let replied = false;
+    const disconnect = () => { if (!replied) controller.abort(cancelled()); };
+    socket.setTimeout(MAX_WAIT_MS, () => { disconnect(); socket.destroy(); });
+    socket.on('error', () => { disconnect(); socket.destroy(); });
+    socket.once('end', disconnect);
+    socket.once('close', () => { disconnect(); sockets.delete(socket); });
     const reply = (response: BridgeResponse) => {
-      if (socket.destroyed) return;
+      if (replied || socket.destroyed) return;
       const text = JSON.stringify(response) + '\n';
+      replied = true;
+      socket.setTimeout(MAX_WAIT_MS);
       if (Buffer.byteLength(text) > BRIDGE_MAX_BYTES) {
         socket.end(JSON.stringify({id: response.id, error: {code: 'MESSAGE_TOO_LARGE', message: 'The local response exceeds its size limit.'}}) + '\n');
       } else socket.end(text);
@@ -78,6 +93,7 @@ export async function startMcpBridge(options: {
     receiveFrame(socket, frame => {
       void (async () => {
         let id = '';
+        let expiry: ReturnType<typeof setTimeout> | undefined;
         try {
           const request: unknown = JSON.parse(frame.toString('utf8'));
           if (!record(request)) throw new McpBridgeError('INVALID_MESSAGE', 'Invalid local request.');
@@ -93,9 +109,25 @@ export async function startMcpBridge(options: {
               !options.workspaces().some(workspace => workspace.uri === request.workspaceUri)) {
             throw new McpBridgeError('WORKSPACE_UNAVAILABLE', 'Open the configured local workspace in a trusted VS Code window.');
           }
-          const result = await options.handler(request.method as BridgeMethod, request.args, request.workspaceUri);
+          // Older adapters omit the absolute deadline. Apply the same local ceiling
+          // in either case, even if the socket continues to receive data.
+          if (request.deadlineMs !== undefined && !Number.isSafeInteger(request.deadlineMs)) {
+            throw new McpBridgeError('INVALID_MESSAGE', 'Invalid local MCP deadline.');
+          }
+          const deadline = Math.min(Date.now() + MAX_WAIT_MS, (request.deadlineMs as number | undefined) ?? Infinity);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw timedOut();
+          socket.setTimeout(0);
+          expiry = setTimeout(() => {
+            const error = timedOut();
+            controller.abort(error);
+            reply({id, error: errorResult(error)});
+          }, remaining).unref();
+          controller.signal.throwIfAborted();
+          const result = await options.handler(request.method as BridgeMethod, request.args, request.workspaceUri, controller.signal);
           reply({id, result});
         } catch (error) { reply({id, error: errorResult(error)}); }
+        finally { clearTimeout(expiry); }
       })();
     }, error => reply({id: '', error: errorResult(error)}));
   });
@@ -122,7 +154,7 @@ export async function startMcpBridge(options: {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    for (const socket of sockets) socket.destroy();
+    for (const [socket, controller] of sockets) { controller.abort(cancelled()); socket.destroy(); }
     server.close();
     void publications.catch(() => undefined).then(() => fs.rm(manifestPath, {force: true}).catch(() => undefined));
   };
@@ -141,11 +173,14 @@ function validManifest(value: unknown): value is BridgeManifest {
 }
 
 export function callBridge(
-  manifest: BridgeManifest, workspaceUri: string, method: BridgeMethod, args: Record<string, unknown> = {}, timeoutMs = 30_000
+  manifest: BridgeManifest, workspaceUri: string, method: BridgeMethod, args: Record<string, unknown> = {},
+  timeoutMs = MAX_WAIT_MS, signal?: AbortSignal
 ): Promise<unknown> {
+  if (signal?.aborted) return Promise.reject(cancelled());
+  if (timeoutMs <= 0) return Promise.reject(timedOut());
   if (!validManifest(manifest)) return Promise.reject(new McpBridgeError('INVALID_INSTANCE', 'Invalid local bridge instance.'));
-  const id = randomUUID();
-  const request: BridgeRequest = {id, version: 1, instanceId: manifest.instanceId, token: manifest.token, workspaceUri, method, args};
+  const id = randomUUID(), deadlineMs = Date.now() + Math.min(MAX_WAIT_MS, timeoutMs);
+  const request: BridgeRequest = {id, version: BRIDGE_PROTOCOL, instanceId: manifest.instanceId, token: manifest.token, workspaceUri, method, args, deadlineMs};
   const serialized = JSON.stringify(request) + '\n';
   if (Buffer.byteLength(serialized) > BRIDGE_MAX_BYTES) return Promise.reject(new McpBridgeError('MESSAGE_TOO_LARGE', 'The local request exceeds its size limit.'));
   return new Promise((resolve, reject) => {
@@ -153,11 +188,17 @@ export function callBridge(
     let finished = false;
     const finish = (error?: Error, result?: unknown) => {
       if (finished) return;
-      finished = true; socket.destroy();
+      finished = true;
+      clearTimeout(expiry);
+      signal?.removeEventListener('abort', cancel);
+      socket.destroy();
       if (error) reject(error); else resolve(result);
     };
-    socket.setTimeout(timeoutMs, () => finish(new McpBridgeError('BRIDGE_TIMEOUT', 'VS Code did not respond to the local MCP request.')));
-    socket.once('error', () => finish(new McpBridgeError('CONNECTION_FAILED', 'The VS Code window is not reachable. Reopen the configured workspace.')));
+    const cancel = () => finish(cancelled());
+    const expiry = setTimeout(() => finish(timedOut()), deadlineMs - Date.now());
+    signal?.addEventListener('abort', cancel, {once: true});
+    socket.once('error', error => finish(new McpBridgeError((error as NodeJS.ErrnoException).code === 'ECONNREFUSED' ? 'CONNECTION_FAILED' : 'CONNECTION_CLOSED',
+      'The VS Code window is not reachable. Reopen the configured workspace.')));
     socket.once('connect', () => socket.write(serialized));
     receiveFrame(socket, frame => {
       try {
@@ -170,37 +211,72 @@ export function callBridge(
   });
 }
 
+interface Candidate {manifest: BridgeManifest; workspaceUri: string}
+
 /** Resolve the explicitly configured workspace, never the focused/latest window. */
 export class BridgeClient {
   constructor(readonly options: {registryDir: string; workspaceUri: string; instanceId?: string}) {}
-  private async candidates(): Promise<BridgeManifest[]> {
+  private async candidates(check: () => void): Promise<Candidate[]> {
     let names: string[];
     try { names = await fs.readdir(this.options.registryDir); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-    const results: BridgeManifest[] = [];
-    for (const name of names.filter(name => /^[a-f0-9-]{36}\.json$/.test(name)).slice(0, 128)) {
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw incomplete(); }
+    names = names.filter(name => /^[a-f0-9-]{36}\.json$/.test(name) &&
+      (!this.options.instanceId || name === this.options.instanceId + '.json'));
+    // Never infer a unique window from the first N results of a partial scan.
+    if (names.length > MAX_REGISTRY_FILES) throw incomplete();
+    const key = workspaceKey(this.options.workspaceUri);
+    const results: Candidate[] = [];
+    const inspect = async (name: string) => {
       try {
         const filename = path.join(this.options.registryDir, name);
-        if ((await fs.stat(filename)).size > 64 * 1024) continue;
+        if ((await fs.stat(filename)).size > 64 * 1024) throw incomplete();
         const candidate: unknown = JSON.parse(await fs.readFile(filename, 'utf8'));
-        if (validManifest(candidate) && candidate.workspaces.some(workspace => workspace.uri === this.options.workspaceUri) &&
-            (!this.options.instanceId || candidate.instanceId === this.options.instanceId)) results.push(candidate);
-      } catch { /* Ignore incomplete, stale, or unrelated discovery records. */ }
+        if (!validManifest(candidate) || name !== candidate.instanceId + '.json') return;
+        const workspace = candidate.workspaces.find(item => {
+          try { return workspaceKey(item.uri) === key; } catch { return false; }
+        });
+        if (workspace) results.push({manifest: candidate, workspaceUri: workspace.uri});
+      } catch (error) {
+        // A removed or malformed record cannot identify a live bridge. An
+        // unreadable record might be another matching window, so fail closed.
+        if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw incomplete();
+      }
+    };
+    for (let i = 0; i < names.length; i += BATCH_SIZE) {
+      check();
+      await Promise.all(names.slice(i, i + BATCH_SIZE).map(inspect));
     }
     return results;
   }
-  async call(method: BridgeMethod, args: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<unknown> {
-    const candidates = await this.candidates();
-    const probes = await Promise.all(candidates.map(async manifest => {
+  async call(method: BridgeMethod, args: Record<string, unknown> = {}, timeoutMs = MAX_WAIT_MS, signal?: AbortSignal): Promise<unknown> {
+    const deadline = Date.now() + timeoutMs;
+    const check = () => {
+      if (signal?.aborted) throw cancelled();
+      if (Date.now() >= deadline) throw timedOut();
+    };
+    check();
+    const candidates = await this.candidates(check);
+    const live: (Candidate & {capabilities: unknown})[] = [];
+    const probe = async ({manifest, workspaceUri}: Candidate) => {
       try {
-        const capabilities = await callBridge(manifest, this.options.workspaceUri, 'capabilities', {}, Math.min(2500, timeoutMs));
-        return {manifest, capabilities};
-      } catch { return undefined; }
-    }));
-    const live = probes.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
+        const capabilities = await callBridge(manifest, workspaceUri, 'capabilities', {}, Math.min(MAX_PROBE_MS, deadline - Date.now()), signal);
+        if (!record(capabilities) || capabilities.workspaceUri !== workspaceUri) throw incomplete();
+        live.push({manifest, workspaceUri, capabilities: {...capabilities, workspaceUri: this.options.workspaceUri}});
+      } catch (error) {
+        // Closed windows may leave old manifests. A busy or slow window can
+        // still own this workspace: never dispatch elsewhere on a timeout.
+        if (error instanceof McpBridgeError && ['CONNECTION_FAILED', 'WORKSPACE_UNAVAILABLE', 'UNAUTHORIZED'].includes(error.code)) return;
+        throw error;
+      }
+    };
+    for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
+      check();
+      await Promise.all(candidates.slice(i, i + BATCH_SIZE).map(probe));
+      if (live.length > 1) throw new McpBridgeError('AMBIGUOUS_WORKSPACE', 'This workspace is open in multiple VS Code windows. Close the duplicate window or configure --instance-id explicitly.');
+    }
+    check();
     if (!live.length) throw new McpBridgeError('WORKSPACE_UNAVAILABLE', 'Open the configured local workspace in VS Code with Revision Request enabled and trusted.');
-    if (live.length !== 1) throw new McpBridgeError('AMBIGUOUS_WORKSPACE', 'This workspace is open in multiple VS Code windows. Close the duplicate window or configure --instance-id explicitly.');
     if (method === 'capabilities') return live[0].capabilities;
-    return callBridge(live[0].manifest, this.options.workspaceUri, method, args, timeoutMs);
+    return callBridge(live[0].manifest, live[0].workspaceUri, method, args, deadline - Date.now(), signal);
   }
 }

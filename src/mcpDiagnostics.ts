@@ -48,8 +48,8 @@ async function adapterHash(filename: string): Promise<string | undefined> {
 /** Read-only diagnostics. Never return bridge discovery records, credentials, or raw exceptions. */
 export async function collectMcpDiagnostics(
   options: McpDiagnosticOptions,
-  probe: () => Promise<unknown> = () => new BridgeClient({registryDir: options.registryDir,
-    workspaceUri: options.workspace!.uri, instanceId: options.bridgeInstanceId}).call('capabilities'),
+  probe: (instanceId?: string) => Promise<unknown> = instanceId => new BridgeClient({registryDir: options.registryDir,
+    workspaceUri: options.workspace!.uri, instanceId}).call('capabilities'),
 ): Promise<McpDiagnosticReport> {
   const report: McpDiagnosticReport = {generatedAt: new Date().toISOString(), extensionVersion: options.extensionVersion,
     workspaceName: options.workspace?.name, workspaceUri: options.workspace?.uri, checks: []};
@@ -74,18 +74,38 @@ export async function collectMcpDiagnostics(
     if (options.bridgeStarting) add('Bridge', 'unknown', 'The bridge is still starting.', 'Wait a moment and run diagnostics again.');
     else add('Bridge', 'blocked', options.bridgeStartFailed ? 'The local bridge failed to start.' : 'The local bridge is not running in this window.', reload);
   } else {
-    try {
-      capabilities = record(await probe());
-      if (!capabilities || capabilities.workspaceUri !== options.workspace.uri || typeof capabilities.allowAgentDecisions !== 'boolean') {
-        capabilities = undefined;
-        add('Bridge', 'blocked', 'The authenticated bridge returned an unexpected capability response.', reload);
-      } else add('Bridge', 'ok', 'This window answered an authenticated request for the selected workspace.');
-    } catch (error) {
-      const code = record(error)?.code;
-      const ambiguous = code === 'AMBIGUOUS_WORKSPACE';
-      add('Bridge', 'blocked', ambiguous ? 'Multiple live windows match this workspace.' : 'The local bridge did not answer the authenticated probe.',
-        ambiguous ? 'Close the duplicate workspace window or use an explicitly pinned instance, then reconnect the agent.' : reload);
-    }
+    // Copy MCP Configuration does not pin a window. Test its route separately
+    // so a healthy local instance cannot mask a duplicate or unresponsive peer.
+    const inspect = async (stage: string, instanceId?: string) => {
+      try {
+        const result = record(await probe(instanceId));
+        if (!result || result.workspaceUri !== options.workspace!.uri || typeof result.allowAgentDecisions !== 'boolean') {
+          add(stage, 'blocked', 'The authenticated bridge returned an unexpected capability response.', reload);
+          return;
+        }
+        add(stage, 'ok', instanceId ? 'This window answered an authenticated request for the selected workspace.'
+          : 'The default MCP configuration found one matching window.');
+        return result;
+      } catch (error) {
+        switch (record(error)?.code) {
+          case 'AMBIGUOUS_WORKSPACE':
+            add(stage, 'blocked', 'Multiple live windows match this workspace.',
+              'Close the duplicate workspace window or use an explicitly pinned instance, then reconnect the agent.');
+            break;
+          case 'BRIDGE_TIMEOUT':
+            add(stage, 'blocked', 'A matching VS Code window did not respond in time.',
+              'Wait for the window to finish its current work or reload the unresponsive window, then retry.');
+            break;
+          case 'DISCOVERY_INCOMPLETE':
+            add(stage, 'blocked', 'The local bridge registry could not be checked completely.',
+              'Check registry access and restart the affected VS Code windows before reconnecting.');
+            break;
+          default: add(stage, 'blocked', 'The local bridge did not answer the authenticated probe.', reload);
+        }
+      }
+    };
+    capabilities = await inspect('Bridge', options.bridgeInstanceId);
+    await inspect('Workspace routing');
   }
 
   if (capabilities) {

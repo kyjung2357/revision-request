@@ -3,7 +3,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const {fileURLToPath, pathToFileURL} = require('node:url');
-const {randomUUID} = require('node:crypto');
+const {createHash, randomUUID} = require('node:crypto');
 const {setTimeout: delay} = require('node:timers/promises');
 const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_WORKSPACES = 16;
@@ -79,11 +79,22 @@ async function validatePaths(entry, {allowUnavailableWorkspaces = false} = {}) {
     }
   }
 }
-async function readConfiguration(filename, options) {
-  const info = await fs.stat(filename).catch(() => undefined);
-  if (!info) throw new Error('Revision Request is not configured. Run the plugin setup skill or configure.cjs with the Generic JSON copied from VS Code.');
+const missingConnection = 'Revision Request is not configured. Run Revision Request: Connect to Codex, or configure.cjs with the Generic JSON copied from VS Code.';
+async function readSettings(filename) {
+  const info = await fs.lstat(filename).catch(error => {if (error.code !== 'ENOENT') throw error;});
+  if (!info) return undefined;
   if (!info.isFile() || info.size > MAX_CONFIG_BYTES) throw new Error('Use a regular connection JSON file no larger than 64 KiB.');
-  const entry = parseConfiguration(await fs.readFile(filename, 'utf8'));
+  return fs.readFile(filename, 'utf8');
+}
+const signature = text => text === undefined ? null : createHash('sha256').update(text).digest('hex');
+// Management still needs to list or repair a connection whose adapter has moved.
+async function configurationSnapshot(filename) {
+  const text = await readSettings(filename);
+  return {entry: text === undefined ? undefined : parseConfiguration(text), signature: signature(text)};
+}
+async function readConfiguration(filename, options) {
+  const {entry} = await configurationSnapshot(filename);
+  if (!entry) throw new Error(missingConnection);
   await validatePaths(entry, options);
   return entry;
 }
@@ -98,7 +109,7 @@ function mergeConfiguration(previous, incoming) {
   if ([['command', previous.command, incoming.command], ['adapter', previous.args[0], incoming.args[0]],
     ['registry directory', previous.args[2], incoming.args[2]]].some(([, left, right]) => pathIdentity(left) !== pathIdentity(right)) ||
       previous.instanceId !== incoming.instanceId || JSON.stringify(previous.env) !== JSON.stringify(incoming.env)) {
-    throw new Error('Cannot --add workspaces with a different command, adapter, registry directory, environment, or instance pin. Keep the existing connection or use --replace to replace all its workspaces explicitly.');
+    throw new Error('Cannot --add workspaces with a different command, adapter, registry directory, environment, or instance pin. Use --refresh-runtime from a registered root to update moved paths without losing registrations.');
   }
   const args = previous.args.slice(0, previous.instanceId === undefined ? undefined : -2);
   const known = new Set(previous.workspaces.map(pathIdentity));
@@ -108,6 +119,40 @@ function mergeConfiguration(previous, incoming) {
   }
   if (previous.instanceId !== undefined) args.push('--instance-id', previous.instanceId);
   return parseConfiguration(serialize({...previous, args}));
+}
+function workspaceIndex(entry, uri) {
+  const key = workspaceLocation(uri).key;
+  return entry.workspaces.findIndex(directory => pathIdentity(directory) === key);
+}
+function refreshRuntime(previous, incoming) {
+  if (incoming.workspaces.length !== 1 || workspaceIndex(previous, incoming.workspaceUris[0]) < 0) {
+    throw new Error('Use Generic JSON from one already registered workspace to refresh runtime paths.');
+  }
+  if (incoming.instanceId !== undefined && incoming.instanceId !== previous.instanceId) {
+    throw new Error('Refreshing runtime paths cannot change the saved instance pin.');
+  }
+  const args = [...incoming.args.slice(0, 3), ...previous.args.slice(3)];
+  return parseConfiguration(serialize({...previous, command: incoming.command, args}));
+}
+function removeWorkspace(previous, workspaceUri, disconnect) {
+  const index = workspaceIndex(previous, workspaceUri);
+  if (index < 0) throw new Error('That workspace is not registered. Use a saved workspace URI.');
+  if (previous.workspaces.length === 1) {
+    if (!disconnect) throw new Error('This is the last workspace. Add --disconnect to remove the saved plugin connection.');
+    return undefined;
+  }
+  if (disconnect) throw new Error('--disconnect requires exactly one remaining registered workspace.');
+  const args = previous.args.slice();
+  args.splice(3 + 2 * index, 2);
+  return parseConfiguration(serialize({...previous, args}));
+}
+// Refuse to rewrite/delete other client settings if --config points at a shared file.
+function assertDedicatedSettings(text) {
+  const value = JSON.parse(text.replace(/^\uFEFF/, ''));
+  if (Object.keys(value).length !== 1 || Object.keys(value.mcpServers).length !== 1 ||
+      Object.keys(value.mcpServers.revision_request).some(key => !['command', 'args', 'env'].includes(key))) {
+    throw new Error('Use the dedicated Revision Request connection file. This file has additional settings.');
+  }
 }
 async function acquireLock(filename) {
   const lock = filename + '.lock';
@@ -122,25 +167,57 @@ async function acquireLock(filename) {
 }
 async function saveConfiguration(text, filename, replace = false, add = false) {
   if (replace && add) throw new Error('--add and --replace cannot be combined.');
-  let entry = parseConfiguration(text);
-  await validatePaths(entry);
-  await fs.mkdir(path.dirname(filename), {recursive: true, mode: 0o700});
+  return updateConfiguration(filename, {mode: replace ? 'replace' : add ? 'add' : 'create', text});
+}
+// On Windows a transient sharing violation can prevent an atomic rename or
+// disconnect. Never remove the destination to force a replacement.
+async function commitExisting(filename, previousText, commit) {
+  for (let attempt = 0; ; attempt++) {
+    if (await readSettings(filename) !== previousText) {
+      throw new Error('Connection settings changed during setup. Retry using the current saved configuration.');
+    }
+    try { return await commit(); }
+    catch (error) {
+      if (process.platform !== 'win32' || attempt >= 5 || !['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+      await delay(20 * (attempt + 1));
+    }
+  }
+}
+async function updateConfiguration(filename, {mode, text, workspaceUri, disconnect, expectedSignature}) {
+  if (!['create', 'add', 'replace', 'refresh-runtime', 'remove'].includes(mode)) throw new Error('Unknown configuration action.');
+  let entry;
+  if (mode !== 'remove') {
+    entry = parseConfiguration(text);
+    await validatePaths(entry);
+  }
+  if (mode === 'remove' || mode === 'refresh-runtime') {
+    if (await readSettings(filename) === undefined) throw new Error(missingConnection);
+  } else await fs.mkdir(path.dirname(filename), {recursive: true, mode: 0o700});
   const lock = await acquireLock(filename);
   let temporaryDirectory;
   try {
-    const previous = await fs.lstat(filename).catch(error => {if (error.code !== 'ENOENT') throw error;});
-    if (previous && (!previous.isFile() || previous.isSymbolicLink())) throw new Error('Update only a regular connection JSON file.');
-    if (previous && !replace && !add) throw new Error('A connection is already configured. Use --add to register another workspace, or --replace to replace all configured workspaces.');
-    let previousText;
-    if (previous) {
-      if (previous.size > MAX_CONFIG_BYTES) throw new Error('Use a regular connection JSON file no larger than 64 KiB.');
-      previousText = await fs.readFile(filename, 'utf8');
-      if (add) {
-        const existing = parseConfiguration(previousText);
+    const previousText = await readSettings(filename);
+    if (expectedSignature !== undefined && expectedSignature !== signature(previousText)) {
+      throw new Error('Connection settings changed while you were choosing. Review the current registrations and retry.');
+    }
+    if (previousText === undefined && (mode === 'remove' || mode === 'refresh-runtime')) throw new Error(missingConnection);
+    if (previousText !== undefined && mode !== 'replace') {
+      if (mode === 'create') throw new Error('A connection is already configured. Use --add to register another workspace, or --replace to replace all configured workspaces.');
+      const existing = parseConfiguration(previousText);
+      assertDedicatedSettings(previousText);
+      if (mode === 'remove') {
+        entry = removeWorkspace(existing, workspaceUri, disconnect);
+        if (!entry) {
+          await commitExisting(filename, previousText, () => fs.unlink(filename));
+          return undefined;
+        }
+      } else if (mode === 'refresh-runtime') {
+        entry = refreshRuntime(existing, entry);
+      } else {
         await validatePaths(existing, {allowUnavailableWorkspaces: true});
         entry = mergeConfiguration(existing, entry);
-        if (JSON.stringify(entry.args) === JSON.stringify(existing.args)) return existing;
       }
+      if (serialize(entry) === serialize(existing)) return existing;
     }
     const serialized = serialize(entry);
     // Readers see either complete version. The lock serializes cooperating setup writers.
@@ -148,12 +225,8 @@ async function saveConfiguration(text, filename, replace = false, add = false) {
     await fs.mkdir(temporaryDirectory, {mode: 0o700});
     const temporary = path.join(temporaryDirectory, 'mcp.json');
     await fs.writeFile(temporary, serialized, {flag: 'wx', mode: 0o600});
-    if (previous) {
-      const current = await fs.lstat(filename);
-      if (!current.isFile() || current.isSymbolicLink() || await fs.readFile(filename, 'utf8') !== previousText) {
-        throw new Error('Connection settings changed during setup. Retry using the current saved configuration.');
-      }
-      await fs.rename(temporary, filename);
+    if (previousText !== undefined) {
+      await commitExisting(filename, previousText, () => fs.rename(temporary, filename));
     } else {
       // An exclusive hard link publishes the complete file without overwriting a concurrent create.
       await fs.link(temporary, filename);
@@ -171,4 +244,5 @@ async function saveConfiguration(text, filename, replace = false, add = false) {
     }
   }
 }
-module.exports = {MAX_CONFIG_BYTES, MAX_WORKSPACES, configurationPath, parseConfiguration, validatePaths, readConfiguration, saveConfiguration};
+module.exports = {MAX_CONFIG_BYTES, MAX_WORKSPACES, configurationPath, parseConfiguration, validatePaths,
+  readConfiguration, saveConfiguration, configurationSnapshot, workspaceIndex, updateConfiguration};

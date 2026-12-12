@@ -3,8 +3,13 @@
     "multiline-blocks",
     "optional-reasons",
     "null-insert-delete",
-    "multi-workspace-routing"
+    "multi-workspace-routing",
+    "target-ranges",
+    "proposal-validation",
+    "pending-amendments",
+    "request-summaries",
+    "reason-updates"
   ],
-  "formatGuideSha256": "b0ee5104335aa3ccf47bd7867ee4d02e4ac31181a6253b2e5de1f8a4eb4e5c70",
-  "extensionVersion": "0.4.6"
+  "formatGuideSha256": "0051c8adbf3f0c6142d5124e3837b484d8a0fa112e8aea0b0e39c3e89820ca29",
+  "extensionVersion": "0.5.0"
 }

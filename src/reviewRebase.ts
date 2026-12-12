@@ -12,6 +12,7 @@ export interface TrackedEntry {
   start: number;
   end: number;
   decision: Decision;
+  editedInReview?: true;
   conflict?: string;
   undoBlocked?: string;
 }
@@ -23,6 +24,7 @@ export interface TrackedReview {
 }
 export interface TrackedHunk extends Hunk {
   decision: Decision;
+  editedInReview?: true;
   conflict?: string;
   undoBlocked?: string;
 }
@@ -63,6 +65,7 @@ export function validateTrackedReview(value: unknown): TrackedReview {
       !Number.isSafeInteger(hunk.oldLines) || hunk.oldLines < 0 || !Number.isSafeInteger(hunk.newLines) || hunk.newLines < 0 ||
       !Array.isArray(hunk.contextBefore) || !Array.isArray(hunk.contextAfter) ||
       [...hunk.contextBefore, ...hunk.contextAfter].some(item => typeof item !== 'string') ||
+      (entry.editedInReview !== undefined && entry.editedInReview !== true) ||
       (entry.conflict !== undefined && typeof entry.conflict !== 'string') || (entry.undoBlocked !== undefined && typeof entry.undoBlocked !== 'string')) {
       throw new Error('Invalid saved review ranges.');
     }
@@ -138,6 +141,11 @@ function mappedRange(entry: TrackedEntry, edits: Edit[]): [number, number] {
   const start = point(entry.start, edits, true);
   return [start, Math.max(start, point(entry.end, edits, entry.start === entry.end))];
 }
+// An empty range can still own a physical separator. At an unterminated EOF
+// the inserted text begins with that separator. At a line boundary it does not.
+function insideLine(text: string, offset: number): boolean {
+  return offset > (text.startsWith('\uFEFF') ? 1 : 0) && text[offset - 1] !== '\r' && text[offset - 1] !== '\n';
+}
 function compareSourceEdits(previousText: string, currentText: string, timeBudgetMs: number) {
   if (previousText.startsWith('\uFEFF') !== currentText.startsWith('\uFEFF')) throw new Error('The original UTF-8 BOM changed. Create a fresh request.');
   const offset = previousText.startsWith('\uFEFF') ? 1 : 0;
@@ -165,7 +173,8 @@ export function rebaseTrackedReview(value: TrackedReview, currentText: string, t
     let [start, end] = mappedRange(entry, edits);
     const alternate = mappedRange(entry, reverse);
     const ambiguous = start !== alternate[0] || end !== alternate[1];
-    const changed = touched(entry, edits) || touched(entry, reverse);
+    const changed = touched(entry, edits) || touched(entry, reverse) ||
+      (entry.start === entry.end && insideLine(review.text, entry.start) !== insideLine(currentText, start));
     // A replacement crossing several blocks can collapse earlier spans. Retain
     // each decision row, but show current source text at most once.
     start = Math.max(previousEnd, start); end = Math.max(start, end); previousEnd = end;
@@ -225,7 +234,7 @@ export function reconfigureTrackedReview(value: TrackedReview, file: RequestFile
     if (changed && (previous.decision !== 'pending' || previous.conflict || hunk.before !== previous.hunk.before || hunk.start !== previous.hunk.start || hunk.end !== previous.hunk.end)) {
       throw new Error('Only an unchanged pending original block can receive an edited proposal.');
     }
-    return {...previous, hunk: {...hunk}};
+    return {...previous, hunk: {...hunk}, ...(changed ? {editedInReview: true as const} : {})};
   });
   for (const entry of review.entries) if (!used.has(entry.hunk.id) && (entry.decision !== 'pending' || entry.conflict)) {
     throw new Error('A reviewed or conflicting entry cannot be removed by proposal editing.');
@@ -310,6 +319,7 @@ export function projectTrackedReview(value: TrackedReview): TrackedProjection {
     const hunk: TrackedHunk = {...entry.hunk, start, end: entry.end, before,
       after: pending ? entry.hunk.after : before, oldStart, newStart: oldStart,
       oldLines: countLines(before), newLines: pending ? entry.hunk.newLines : countLines(before), decision: entry.decision,
+      ...(entry.editedInReview ? {editedInReview: true} : {}),
       ...(entry.conflict ? {conflict: entry.conflict} : {}), ...(entry.undoBlocked ? {undoBlocked: entry.undoBlocked} : {})};
     if (!pending) {delete hunk.displayAfter; delete hunk.draftAfter;}
     return hunk;

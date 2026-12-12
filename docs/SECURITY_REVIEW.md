@@ -2,6 +2,8 @@
 
 Reviewed on 2026-11-15 against the working source for 0.2.2. This report covers hostile revision requests and returned review PDFs, with focused checks of file writes, PDF parsing/export, and local LaTeX generation. It is not a certification or a full audit of VS Code, TeX, or PDF viewers. Reproductions used disposable files, never private source files.
 
+The findings and test counts below apply to 0.2.2. They do not cover the MCP changes in 0.5.0. See [workspace registration and removal](MCP.md#manage-plugin-workspaces-in-vs-code) and [agent decision permissions](MCP.md#the-agent-cannot-approve-by-default) for the current behavior.
+
 ## Findings and changes
 
 | Finding | Impact before the fix | Change |

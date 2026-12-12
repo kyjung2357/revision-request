@@ -1399,8 +1399,19 @@ export async function run(): Promise<void> {
       assert.equal(capabilities.allowAgentDecisions, false, 'A repository-supplied workspace override must never enable decisions');
       await withMcpClient(async client => {
         const names = (await client.listTools()).tools.map(item => item.name);
-        for (const name of ['rr_read_target', 'rr_create_request', 'rr_create_request_from_files', 'rr_get_request_status', 'rr_open_preview', 'rr_get_format']) assert.ok(names.includes(name));
+        for (const name of ['rr_read_target', 'rr_search_target', 'rr_validate_request', 'rr_create_request', 'rr_create_request_from_files',
+          'rr_get_request', 'rr_update_request', 'rr_get_request_status', 'rr_open_preview', 'rr_get_format']) assert.ok(names.includes(name), name);
         assert.equal(names.includes('rr_decide'), false); assert.equal(names.includes('rr_undo'), false);
+        type Component = {version: string; features: string[]; formatGuideSha256: string};
+        const diagnosis = await tool<{adapter: Component; extension: Component; bridge: {status: string}}>(client, 'rr_diagnose');
+        assert.equal(diagnosis.bridge.status, 'connected');
+        for (const component of [diagnosis.adapter, diagnosis.extension]) {
+          assert.equal(component.version, extension!.packageJSON.version);
+          for (const feature of ['target-ranges', 'proposal-validation', 'pending-amendments', 'request-summaries', 'reason-updates']) {
+            assert.ok(component.features.includes(feature), feature);
+          }
+        }
+        assert.equal(diagnosis.extension.formatGuideSha256, diagnosis.adapter.formatGuideSha256);
         const format = await client.callTool({name: 'rr_get_format', arguments: {}});
         assert.notEqual(format.isError, true); assert.equal((format.structuredContent as {language: string}).language, 'en');
         const item = await mcpTarget('mcp-default'); const made = await propose(client, item);
@@ -1418,6 +1429,156 @@ export async function run(): Promise<void> {
       await vscode.workspace.fs.writeFile(settingsUri, previousSettings);
       await agentConfig.update('mcp.allowAgentDecisions', previousGlobal, vscode.ConfigurationTarget.Global);
     }
+  });
+
+  await check('MCP range reads, literal search and proposal validation share one saved snapshot', async () => {
+    await withMcpClient(async client => {
+      const item = await mcpTarget('mcp-range-search', '\uFEFFheader\r\nAlpha. 첫째\r\ncontext\r\nalpha. 마지막');
+      const file = {workspaceUri: workspace!.toString(), path: item.relative};
+      const output = vscode.Uri.joinPath(workspace!, item.relative + '.rr');
+      const expectedHash = createHash('sha256').update(Buffer.from(item.before)).digest('hex');
+      type Line = {line: number; text: string};
+      const range = await tool<{hash: string; content: string; lines: Line[]; totalLines: number}>(client, 'rr_read_target',
+        {...file, startLine: 2, endLine: 3, includeLineNumbers: true});
+      assert.equal(range.content, 'Alpha. 첫째\r\ncontext\r\n');
+      assert.equal(range.totalLines, 4);
+      assert.equal(range.hash, expectedHash);
+      assert.deepEqual(range.lines, [{line: 2, text: 'Alpha. 첫째'}, {line: 3, text: 'context'}]);
+      await toolRefused(client, 'rr_read_target', {...file, startLine: 3, endLine: 2}, /endLine|range/i);
+      type Search = {hash: string; matches: Line[]; nextStartLine?: number};
+      const query = {...file, query: 'alpha.', caseSensitive: false, limit: 1};
+      const first = await tool<Search>(client, 'rr_search_target', query);
+      assert.equal(first.hash, expectedHash);
+      assert.deepEqual(first.matches.map(row => [row.line, row.text]), [[2, 'Alpha. 첫째']]);
+      assert.equal(first.nextStartLine, 4);
+      const next = await tool<Search>(client, 'rr_search_target', {...query, startLine: first.nextStartLine});
+      assert.deepEqual(next.matches.map(row => [row.line, row.text]), [[4, 'alpha. 마지막']]);
+      assert.equal(next.nextStartLine, undefined);
+      const exact = await tool<Search>(client, 'rr_search_target', {...file, query: 'alpha.'});
+      assert.deepEqual(exact.matches.map(row => row.line), [4]);
+
+      type Issue = {code: string; entryIndex?: number; line?: number; actual?: string};
+      type Validation = {valid: boolean; errors: Issue[]; warnings: Issue[]; serializedBytes: number};
+      const checkProposal = (request: {line: number; before: string; after: string}[]) =>
+        tool<Validation>(client, 'rr_validate_request', {...file, expectedHash, request});
+      const mismatch = await checkProposal([{line: 2, before: 'missing', after: 'updated'}]);
+      assert.equal(mismatch.valid, false);
+      assert.equal(mismatch.errors[0]!.code, 'BEFORE_MISMATCH');
+      assert.equal(mismatch.errors[0]!.entryIndex, 0);
+      assert.equal(mismatch.errors[0]!.line, 2);
+      assert.equal(mismatch.errors[0]!.actual, 'Alpha. 첫째');
+      const grouped = await checkProposal([{line: 2, before: 'Alpha. 첫째\ncontext\nalpha. 마지막', after: 'A\ncontext\nB'}]);
+      assert.ok(grouped.warnings.some(warning => warning.code === 'UNCHANGED_LINE_INSIDE_BLOCK'));
+      const request = [{line: 2, before: 'Alpha.', after: 'Beta.'}, {line: 4, before: 'alpha.', after: 'beta.'}];
+      const valid = await checkProposal(request);
+      assert.equal(valid.valid, true);
+      assert.deepEqual(valid.errors, []);
+      assert.deepEqual(valid.warnings, []);
+      await assert.rejects(fs.stat(output.fsPath), {code: 'ENOENT'}, 'Validation must leave the request path unused');
+      assert.deepEqual(await bytes(item.target), Buffer.from(item.before));
+      const created = await tool<McpStatus>(client, 'rr_create_request', {...file, expectedHash, request, clientRequestId: randomUUID()});
+      assert.equal(created.pending, 2);
+      assert.equal(valid.serializedBytes, (await bytes(output)).length);
+      assert.deepEqual(await bytes(item.target), Buffer.from(item.before));
+    });
+  });
+
+  await check('MCP edits pending JSON indices without changing the source, human decisions or Undo history', async () => {
+    await withMcpClient(async client => {
+      const item = await mcpTarget('mcp-amend-pending', 'one\ncontext\ntwo\ncontext\nthree\ncontext\nfour\ncontext\nfive\n');
+      const {hash} = await tool<{hash: string}>(client, 'rr_read_target', {path: item.relative});
+      // The saved order intentionally differs from the preview's source order.
+      const entries = [
+        {line: 3, before: 'two', after: 'TWO', reason: 'Original suggestion'},
+        {line: 1, before: 'one', after: 'ONE'},
+        {line: 5, before: 'three', after: 'THREE'},
+        {line: 7, before: 'four', after: 'FOUR'},
+      ];
+      const created = await tool<McpStatus>(client, 'rr_create_request', {path: item.relative, expectedHash: hash,
+        request: entries, clientRequestId: randomUUID()});
+      const request = vscode.Uri.joinPath(workspace!, created.requestPath);
+      const key = {requestId: created.requestId};
+      type Details = McpStatus & {entries: (typeof entries[number] & {entryIndex: number; status: string})[]};
+      const original = await tool<Details>(client, 'rr_get_request', {...key, limit: 1});
+      assert.deepEqual(original.entries, [{...entries[0], entryIndex: 0, status: 'pending'}]);
+      const hunkId = (status: McpStatus, entryIndex: number) => status.hunks.find(hunk => hunk.entryIndex === entryIndex)!.id;
+      await api.decide(request, item.relative, hunkId(created, 1), 'accepted', await latestRevision(request));
+      const afterFirst = await tool<McpStatus>(client, 'rr_get_request_status', key);
+      await api.decide(request, item.relative, hunkId(afterFirst, 3), 'ignored', await latestRevision(request));
+      const source = Buffer.from(item.before.replace('one', 'ONE'));
+      assert.deepEqual(await bytes(item.target), source);
+      const reviewed = await bytes(request);
+      const page = await tool<Details>(client, 'rr_get_request', {...key, offset: 1, limit: 2});
+      assert.deepEqual(page.entries.map(entry => [entry.entryIndex, entry.line, entry.status]), [[1, 1, 'accepted'], [2, 5, 'pending']]);
+      assert.deepEqual(page.hunks.map(hunk => hunk.entryIndex).sort(), [1, 2]);
+      const current = {...key, revision: page.revision};
+      await toolRefused(client, 'rr_update_request', {...key, revision: original.revision, remove: [2]}, /changed|stale|revision/i);
+      await toolRefused(client, 'rr_update_request', {...current, remove: [1]}, /NOT_PENDING|pending/i);
+      await toolRefused(client, 'rr_update_request', {...current, remove: [3]}, /NOT_PENDING|pending/i);
+      await toolRefused(client, 'rr_update_request', {...current, remove: [0, 2]}, /NO_PENDING|pending/i);
+      assert.deepEqual(await bytes(request), reviewed, 'Rejected amendments must leave the saved proposal untouched');
+      const replacement = {...entries[0]!, after: 'Second', reason: 'Reworded'};
+      const added = {line: 9, before: 'five', after: 'FIVE'};
+      const updated = await tool<McpStatus>(client, 'rr_update_request', {...current,
+        replace: [{...replacement, entryIndex: 0}], remove: [2], add: [added]});
+      assert.notEqual(updated.requestId, created.requestId);
+      assert.notEqual(updated.revision, page.revision);
+      assert.equal(updated.requestPath, created.requestPath);
+      assert.deepEqual([updated.accepted, updated.ignored, updated.pending], [1, 1, 2]);
+      assert.equal((await tool<McpStatus>(client, 'rr_get_request_status', key)).status, 'unavailable');
+      const details = await tool<Details>(client, 'rr_get_request', {requestId: updated.requestId});
+      assert.deepEqual(details.entries, [
+        {...replacement, entryIndex: 0, status: 'pending'}, {...entries[1], entryIndex: 1, status: 'accepted'},
+        {...entries[3], entryIndex: 2, status: 'ignored'}, {...added, entryIndex: 3, status: 'pending'},
+      ]);
+      assert.deepEqual(await bytes(item.target), source);
+      await api.undo(request, item.relative, hunkId(details, 1), await latestRevision(request));
+      assert.deepEqual(await bytes(item.target), Buffer.from(item.before));
+      const undone = await tool<McpStatus>(client, 'rr_get_request_status', {requestId: updated.requestId});
+      assert.deepEqual([undone.accepted, undone.ignored, undone.pending], [0, 1, 3]);
+    });
+  });
+
+  await check('MCP can explain a pending suggestion without editing code, losing reasons or changing decisions', async () => {
+    await withMcpClient(async client => {
+      const item = await mcpTarget('mcp-reasons');
+      const {status, request} = await propose(client, item);
+      const key = ({requestId, revision}: McpStatus) => ({requestId, revision});
+      const update = (current: McpStatus, changes: object) =>
+        tool<McpStatus>(client, 'rr_update_request', {...key(current), ...changes});
+      type Proposal = McpStatus & {entries: {entryIndex: number; after: string; reason?: string}[]};
+      const inspect = (current: McpStatus) => tool<Proposal>(client, 'rr_get_request', {requestId: current.requestId});
+      const reason = '이 문단에서 정의한 기호를 유지합니다.\nUse <x> literally.';
+      const reasons = [{entryIndex: 0, reason}];
+      const original = await bytes(request);
+      for (const changes of [{reasons: []}, {reasons: [{entryIndex: 0}]}, {reasons: [{entryIndex: 0, reason: null}]},
+        {reasons: [{entryIndex: 0, reason: '한'.repeat(17000)}]}, {reasons, remove: [0]},
+        {reasons: [{entryIndex: 0, reason, after: 'unexpected'}]}]) {
+        await toolRefused(client, 'rr_update_request', {...key(status), ...changes});
+      }
+      assert.deepEqual(await bytes(request), original);
+      const explained = await update(status, {reasons});
+      assert.notEqual(explained.requestId, status.requestId);
+      assert.deepEqual(explained.hunks.map(hunk => hunk.hasReason), [true, false]);
+      const saved = JSON.parse((await bytes(request)).toString('utf8'));
+      const expected = JSON.parse(original.toString('utf8'));
+      expected.request[0].reason = reason;
+      assert.deepEqual(saved, expected);
+      assert.equal((await inspect(explained)).entries[0]!.reason, reason);
+      assert.equal((await api.getState(request)).files[0]!.hunks[0]!.explanation, reason);
+      const revised = await update(explained, {replace: [{entryIndex: 0, line: 1, before: 'first', after: 'First'}]});
+      assert.equal((await inspect(revised)).entries[0]!.reason, reason);
+      const cleared = await update(revised, {reasons: [{entryIndex: 0, reason: ''}]});
+      assert.equal(cleared.hunks[0]!.hasReason, false);
+      assert.equal((await inspect(cleared)).entries[0]!.reason, '');
+      await api.decide(request, item.relative, cleared.hunks[1]!.id, 'ignored', await latestRevision(request));
+      const pending = await inspect(cleared);
+      await toolRefused(client, 'rr_update_request', {...key(pending), reasons: [{entryIndex: 1, reason}]}, /NOT_PENDING/);
+      const final = await update(pending, {reasons});
+      assert.deepEqual([final.pending, final.ignored, final.accepted], [1, 1, 0]);
+      assert.equal((await inspect(final)).entries[0]!.after, 'First');
+      assert.deepEqual(await bytes(item.target), Buffer.from(item.before));
+    });
   });
 
   await check('Bundled MCP creates one multiline decision without a reason or source mutation', async () => {
@@ -1597,6 +1758,11 @@ export async function run(): Promise<void> {
         const complete = await tool<McpStatus>(client, 'rr_get_request_status', {requestId: made.status.requestId});
         assert.equal(complete.status, 'completed'); assert.equal(complete.cleanup, 'deleted');
         assert.equal(complete.accepted, 1); assert.equal(complete.ignored, 1); assert.equal(complete.pending, 0);
+        assert.deepEqual(complete.hunks.map(hunk => [hunk.entryIndex, hunk.originalLine, hunk.operation,
+          hunk.originalLineCount, hunk.proposedLineCount, hunk.decision]), [
+          [0, 1, 'replace', 1, 1, 'accepted'], [1, 3, 'replace', 1, 1, 'ignored']
+        ], 'A deleted completion receipt retains the original locations and operations.');
+        await toolRefused(client, 'rr_get_request', {requestId: complete.requestId}, /unavailable|deleted|live/i);
         const retained = await tool<{requests: McpStatus[]}>(client, 'rr_list_requests', {includeCompleted: true});
         assert.ok(retained.requests.some(request => request.requestId === complete.requestId && request.status === 'completed'));
         await assert.rejects(async () => vscode.workspace.fs.stat(made.request)); assert.deepEqual(await bytes(item.target), afterAccepted);

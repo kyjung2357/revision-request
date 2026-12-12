@@ -17,6 +17,10 @@ You can also check **Generate a review PDF** in **Create Revision Request**. The
 
 Only entries that were pending at export receive PDF controls. The PDF is compiled from the current saved original: already accepted edits appear as ordinary text, and ignored edits retain the original wording. Only pending proposals receive red/blue comparison markup. Previously accepted or ignored entries keep their existing decisions; the printed change numbers retain their positions in the original request array. The **⋯** menu contains **Why** and **Accept all up to here**; the latter accepts still-pending entries through that change and preserves existing choices. In external PDF apps this menu requires PDF JavaScript support. The built-in viewer supplies its own menu. The explanation is also supplied as a PDF note/tooltip for other viewers.
 
+### What the recipient can read
+
+A review PDF embeds the request JSON for import. The attachment can include original fragments, proposed text, decisions and reasons for **all** entries, including ones already accepted or ignored. Only pending entries get interactive controls. Inspect the entire request before sharing a PDF. For each pending entry, the reviewer can read a supplied `reason` under **⋯ → Show change explanation** in the built-in PDF viewer. A missing or blank reason leaves that action unavailable.
+
 ## Viewer support
 
 | Environment | Behavior |
@@ -47,6 +51,8 @@ Review markup protects complete citations and references, including starred form
 Preamble, macro-definition, comment-only, whitespace-only, and label-only changes need source review. Separate entries that share a physical source line must be merged before PDF generation. When latexdiff mixes the boundaries of neighboring changes, the generator retries by comparing whole equations. If the boundaries are still ambiguous, the error identifies the change number and source line. Every exported entry must also have a verifiable position in the compiled PDF. After a successful build, the preview shows the first compiler warning and lists the rest under **Additional compiler warnings**. Unresolved references or citations appear first. This is a rendered comparison, not a mathematical correctness check.
 
 ## Keep the export and source together
+
+If someone amends the proposal through MCP, even just a `reason`, the old PDF belongs to the previous proposal. Resolve any outstanding returned review before changing the proposal. Use **Generate PDF from RR** to export the current version for another review. An MCP amendment neither rebuilds the PDF nor imports saved choices. While a PDF build or confirmation is active, MCP writes can return `BUSY`.
 
 Keep the exporting workspace and original `.rr`. The extension records the exported request, source fingerprint, and entry identities locally. The returned PDF must match that export exactly; modified proposals, later source changes, conflicting local decisions, missing fields, and flattened PDFs cannot authorize application. Ordinary local source tracking does not silently rebase a returned PDF onto a changed original.
 

@@ -229,6 +229,8 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 
 /* Draw the ellipsis at the button center, independent of font glyph metrics. */
 .review-menu-toggle { position: relative; font-size: 0; }
+.inline-actions .badge ~ .review-menu-toggle { flex: 0 0 24px; }
+.review-menu-toggle.has-explanation::after { content: ""; position: absolute; top: 2px; left: calc(50% + 6px); width: 4px; height: 4px; border-radius: 50%; background: var(--vscode-textLink-foreground, #3794ff); pointer-events: none; }
 .review-menu-toggle::before { content: ""; position: absolute; top: 50%; left: 50%; width: 2px; height: 2px; transform: translate(-50%, -50%); border-radius: 50%; background: currentColor; box-shadow: -4px 0 currentColor, 4px 0 currentColor; pointer-events: none; }
 
 /* The floating actions menu never participates in source-row layout. */

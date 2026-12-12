@@ -76,7 +76,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Optional explanation; omit it or use an empty string when none is needed. Blank or absent keeps Why disabled with its label hidden. At most 50000 UTF-8 bytes."
+            "description": "Optional plain-text explanation shown under Show change explanation. Include it whenever the user requests an explanation or the change needs context. Keep review explanations out of source comments. At most 50000 UTF-8 bytes."
           },
           "status": {
             "type": "string",

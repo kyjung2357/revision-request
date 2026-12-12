@@ -160,3 +160,32 @@ test('scoped calls report client activity only to their selected workspace', asy
   assert.deepEqual(toolReports().map(row => row.workspaceUri).sort(), [...workspaces].sort(),
     'Aggregate diagnostics intentionally observes all registered workspaces');
 });
+
+test('format is local, connection errors survive cached decisions, and old hosts refuse unsupported options',async t=>{
+  let probes = 0, failure;
+  const server=createMcpServer({call:async method=>{
+    if(method==='capabilities') {
+      probes++;
+      if (failure) throw new McpBridgeError(failure,'Probe failed');
+      return {...caps,features:[],allowAgentDecisions:true};
+    }
+    if(method==='client_status') return {};
+    throw new Error('Unexpected dispatch');
+  }},{workspaceUri:fixtureWorkspace,plugin});
+  const client=new Client({name:'older-host',version:'1.0.0'});
+  const [left,right]=InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(right),client.connect(left)]);
+  t.after(async()=>{await client.close();await server.close();});
+  await client.listTools();
+  await new Promise(resolve=>setImmediate(resolve));
+  const before=probes;
+  await client.callTool({name:'rr_get_format',arguments:{}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(probes,before);
+  const unsupported=await client.callTool({name:'rr_read_target',arguments:{path:'paper.tex',startLine:30}});
+  assert.equal(unsupported.structuredContent.error.code,'UNSUPPORTED_FEATURE');
+  for (failure of ['AMBIGUOUS_WORKSPACE','WORKSPACE_UNAVAILABLE','BRIDGE_TIMEOUT']) {
+    const result=await client.callTool({name:'rr_decide',arguments:{requestId:'test',revision:'a'.repeat(64),decision:'ignored'}});
+    assert.equal(result.structuredContent.error.code,failure);
+  }
+});

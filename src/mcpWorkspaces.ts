@@ -9,11 +9,11 @@ export interface WorkspaceRoute {workspaceUri?: string; bridge: Pick<BridgeClien
 /** Match equivalent local URIs while retaining the registry's exact configured URI. */
 export function workspaceKey(uri: string): string {
   try {
-    if (typeof uri !== 'string' || uri.length > 4096 || !/^file:\/\//i.test(uri) || /^file:\/\/[^/]/i.test(uri)) throw new Error();
+    if (typeof uri !== 'string' || uri.length > 4096 || !/^file:\/\/\//i.test(uri) || /[?#\\\u0000-\u0020]/.test(uri)) throw new Error();
     const value = new URL(uri);
     if (value.protocol !== 'file:' || value.host || value.username || value.password || value.search || value.hash) throw new Error();
     const local = fileURLToPath(value);
-    if (!path.isAbsolute(local) || local.includes('\0')) throw new Error();
+    if (!path.isAbsolute(local) || local.includes('\0') || (process.platform === 'win32' && /^[\\/]{2}/.test(local))) throw new Error();
     const resolved = path.resolve(local);
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   } catch { throw new McpBridgeError('INVALID_WORKSPACE', 'Use a local file URI from rr_list_workspaces or Copy MCP Configuration.'); }

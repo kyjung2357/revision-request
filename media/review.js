@@ -408,9 +408,13 @@
     actions.append(refresh);
     gutter.append(actions); cell.classList.add('with-original-action'); cell.append(gutter);
   }
+  function hasExplanation(hunk) {
+    return typeof hunk?.explanation === 'string' && Boolean(hunk.explanation.trim());
+  }
   function hunkControls(file, hunk, decision, busy, editor = false) {
     const actions = element('div', 'inline-actions');
     const key = editor ? 'edit' : file.path + ':' + hunk.id;
+    const explained = hasExplanation(hunk);
     if (decision === 'pending') {
       actions.append(
         button('Accept', 'button button-accept button-inline',
@@ -429,9 +433,9 @@
           { disabled: busy || !state.trusted || Boolean(hunk.undoBlocked) || (decision === 'accepted' && Boolean(file.issue)),
             key: key + ':undo', hunk: hunk.id, label: 'Undo ' + decision + ' change ' + (hunk.index + 1),
             title: hunk.undoBlocked || (decision === 'accepted' && file.issue ? file.issue : 'Restore this change to pending review') }));
-      return actions;
+      if (!explained) return actions;
     }
-    if (!editor) {
+    if (decision === 'pending' && !editor) {
       for (const [index, decision] of ['accepted','ignored'].entries()) {
         actions.children[index].dataset.quickDecision = decision;
       }
@@ -439,7 +443,9 @@
     const more = button('⋯', 'button button-ghost button-inline why-toggle review-menu-toggle', event => {
       event.stopPropagation(); toggleActionMenu(file, hunk);
     }, { disabled: busy || (editor ? editing.saving : Boolean(editing)), key: key + ':why', hunk: hunk.id,
-      label: 'More actions for change ' + (hunk.index + 1), title: 'More actions' });
+      label: 'More actions for change ' + (hunk.index + 1) + (explained ? ', explanation available' : ''),
+      title: explained ? 'More actions · Change explanation available' : 'More actions' });
+    more.classList.toggle('has-explanation', explained);
     more.dataset.whyId = hunk.id;
     more.setAttribute('aria-haspopup', 'menu');
     more.setAttribute('aria-expanded', String(openMenu?.hunkId === hunk.id));
@@ -447,7 +453,8 @@
     more.addEventListener('keydown', event => {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); if (!openMenu) toggleActionMenu(file, hunk); focusMenuItem(event.key === 'ArrowUp'); }
     });
-    actions.append(more);
+    if (decision === 'pending') actions.append(more);
+    else actions.insertBefore(more, actions.lastElementChild); // Keep Undo on the right edge.
     return actions;
   }
   function editorAnchor(edit) {
@@ -1423,10 +1430,13 @@
     if (openMenu?.hunkId === hunk.id) { closeActionMenu(true); return; }
     captureEditor(); closeExplanation(); closeActionMenu();
     const requestId = 'menu-' + Date.now() + '-' + (++menuSequence);
-    const draft = editing?.draft ?? hunk.draftAfter ?? hunk.after.replace(/\r\n|\r/g,'\n').replace(/\n$/,'');
-    openMenu = {filePath:file.path,hunkId:hunk.id,revision:state.revision,requestId,loading:!hunk.conflict && !file.issue,actions:hunk.reviewActions,error:hunk.conflict || file.issue};
+    const loadActions = decisionOf(hunk) === 'pending' && !hunk.conflict && !file.issue;
+    openMenu = {filePath:file.path,hunkId:hunk.id,revision:state.revision,requestId,loading:loadActions,actions:hunk.reviewActions,error:hunk.conflict || file.issue};
     render(); focusMenuItem();
-    if (!hunk.conflict && !file.issue) post({type:'reviewActions',filePath:file.path,hunkId:hunk.id,revision:state.revision,draft,editId:requestId});
+    if (loadActions && openMenu) {
+      const draft = editing?.draft ?? hunk.draftAfter ?? hunk.after.replace(/\r\n|\r/g,'\n').replace(/\n$/,'');
+      post({type:'reviewActions',filePath:file.path,hunkId:hunk.id,revision:state.revision,draft,editId:requestId});
+    }
   }
   function transformDraft(file, hunk, action) {
     if (!state || state.busy || awaitingDecision || quickPending || !state.trusted || file.issue || hunk.conflict) return;
@@ -1459,23 +1469,7 @@
     if (editing) submitEditorDecision('acceptThrough');
     else decide({type:'acceptThrough', filePath:file.path, hunkId:hunk.id});
   }
-  function renderActionMenu(app, file) {
-    if (!openMenu || !file) return;
-    const hunk = file.hunks.find(item => item.id === openMenu.hunkId);
-    if (!hunk || decisionOf(hunk) !== 'pending' || openMenu.revision !== state.revision || !actionMenuAnchor()) { closeActionMenu(); return; }
-    const menu = element('section','review-action-menu');
-    menu.id = 'rr-actions'; menu.tabIndex = -1; menu.setAttribute('role','menu'); menu.setAttribute('aria-label','Change actions');
-    const acceptanceIssue = acceptThroughProblem(file, hunk);
-    const acceptEarlier = button('Accept all up to here', 'review-menu-item review-action-accept-through',
-      () => acceptThrough(file, hunk), {disabled:Boolean(acceptanceIssue), key:'menu:acceptThrough',
-        title:acceptanceIssue || 'Accept every pending change above and including this block', label:'Accept all up to here'});
-    acceptEarlier.setAttribute('role', 'menuitem'); menu.append(acceptEarlier);
-    const hasReason = typeof hunk.explanation === 'string' && Boolean(hunk.explanation.trim());
-    const why = button('Show change explanation','review-menu-item review-action-why',() => {
-      const id = hunk.id; closeActionMenu(); openWhy = id; saveViewState(); render();
-      root.querySelector('.why-popover')?.focus({preventScroll:true});
-    },{disabled:!hasReason,label:'Show change explanation',key:'menu:why',title:hasReason?'Show the explanation for this change':'No explanation provided'});
-    why.setAttribute('role','menuitem'); menu.append(why);
+  function renderDraftActions(menu, file, hunk) {
     for (const fallback of fallbackActions) {
       const item = openMenu.actions?.find(action => action.id === fallback.id) || {...fallback,enabled:false,reason:'This action is unavailable for this change.'};
       const reason = hunk.conflict || file.issue || (openMenu.loading ? 'Checking this draft…' : !state.trusted ? 'Trust this workspace to edit proposals.' : openMenu.error || item.reason);
@@ -1487,6 +1481,28 @@
       if (!enabled && reason) control.append(element('span','review-menu-reason',reason));
       menu.append(control);
     }
+  }
+  function renderActionMenu(app, file) {
+    if (!openMenu) return;
+    const hunk = file?.hunks.find(item => item.id === openMenu.hunkId);
+    const pending = hunk && decisionOf(hunk) === 'pending';
+    const hasReason = hasExplanation(hunk);
+    if (!hunk || (!pending && !hasReason) || openMenu.filePath !== file.path || openMenu.revision !== state.revision || !actionMenuAnchor()) { closeActionMenu(); return; }
+    const menu = element('section','review-action-menu');
+    menu.id = 'rr-actions'; menu.tabIndex = -1; menu.setAttribute('role','menu'); menu.setAttribute('aria-label','Change actions');
+    if (pending) {
+      const acceptanceIssue = acceptThroughProblem(file, hunk);
+      const acceptEarlier = button('Accept all up to here', 'review-menu-item review-action-accept-through',
+        () => acceptThrough(file, hunk), {disabled:Boolean(acceptanceIssue), key:'menu:acceptThrough',
+          title:acceptanceIssue || 'Accept every pending change above and including this block', label:'Accept all up to here'});
+      acceptEarlier.setAttribute('role', 'menuitem'); menu.append(acceptEarlier);
+    }
+    const why = button('Show change explanation','review-menu-item review-action-why',() => {
+      const id = hunk.id; closeActionMenu(); openWhy = id; saveViewState(); render();
+      root.querySelector('.why-popover')?.focus({preventScroll:true});
+    },{disabled:!hasReason,label:'Show change explanation',key:'menu:why',title:hasReason?'Show the explanation for this change':'No explanation provided'});
+    why.setAttribute('role','menuitem'); menu.append(why);
+    if (pending) renderDraftActions(menu, file, hunk);
     menu.addEventListener('keydown',event=>{
       const items = Array.from(menu.querySelectorAll('[role="menuitem"]:not(:disabled)'));
       if (event.key === 'Escape') {event.preventDefault();event.stopPropagation();closeActionMenu(true);return;}
@@ -1528,10 +1544,10 @@
     if (focusAnchor && quickReview && !editing && !openMenu) focusQuickSelection();
   }
   function renderExplanation(app, file) {
-    if (!openWhy || !file) return;
-    const hunk = file.hunks.find(item => item.id === openWhy);
+    if (!openWhy) return;
+    const hunk = file?.hunks.find(item => item.id === openWhy);
     const anchor = whyAnchor(openWhy);
-    if (!hunk || typeof hunk.explanation !== 'string' || !hunk.explanation.trim() || !anchor) {
+    if (!hasExplanation(hunk) || !anchor) {
       openWhy = null;
       saveViewState();
       return;
@@ -2312,14 +2328,19 @@
     if (root.firstElementChild !== app) root.replaceChildren(app);
     observeComparison(app.querySelector('[data-scroll-area]'));
     viewRows = Array.from(root.querySelectorAll('[data-row-key]'));
-    if (!notebook) { renderExplanation(app, file); renderActionMenu(app, file); }
     renderCompletion(app);
     updateLayout(); restoreViewport();
+    // A rebuilt document can temporarily place a scrolled anchor outside the viewport.
+    if (!notebook) {
+      renderExplanation(app, file); renderActionMenu(app, file);
+      positionExplanation(); positionActionMenu();
+    }
     let replacement = activeKey
       ? Array.from(root.querySelectorAll('[data-focus-key]')).find(node => node.dataset.focusKey === activeKey && !node.disabled)
       : null;
     if (!replacement && activeHunk) {
-      replacement = Array.from(root.querySelectorAll('button[data-hunk]')).find(node => node.dataset.hunk === activeHunk && !node.disabled)
+      const controls = Array.from(root.querySelectorAll('button[data-hunk]:not(:disabled)')).filter(node => node.dataset.hunk === activeHunk);
+      replacement = controls.find(node => !node.classList.contains('review-menu-toggle')) || controls[0]
         || Array.from(root.querySelectorAll('[data-hunk-id]')).find(node => node.dataset.hunkId === activeHunk);
     }
     if (!replacement && notebook && activeNotebookGroup) {
@@ -2433,18 +2454,18 @@
       return;
     }
     if (message.type === 'reviewActionsResult') {
-      if (!openMenu || message.editId !== openMenu.requestId) return;
-      const focusedItem = document.activeElement?.closest('.review-action-menu [role="menuitem"]');
-      const focusKey = focusedItem?.dataset.focusKey;
+      if (!openMenu?.loading || message.editId !== openMenu.requestId) return;
+      const menu = root.querySelector('.review-action-menu');
+      const file = state.files.find(item => item.path === openMenu.filePath);
+      const hunk = file?.hunks.find(item => item.id === openMenu.hunkId);
+      if (!menu || !hunk || decisionOf(hunk) !== 'pending' || openMenu.revision !== state.revision) return;
       openMenu.loading = false; openMenu.actions = Array.isArray(message.reviewActions) ? message.reviewActions : [];
       openMenu.error = typeof message.error === 'string' ? message.error : null;
-      render();
-      // Loading language actions must not move a user's selection onto Accept.
-      if (focusKey) {
-        const item = Array.from(root.querySelectorAll('.review-action-menu [role="menuitem"]'))
-          .find(node => node.dataset.focusKey === focusKey && !node.disabled);
-        (item || root.querySelector('.review-action-menu'))?.focus({preventScroll:true});
-      } else if (!document.activeElement?.closest('.review-action-menu')) focusMenuItem();
+      // Replacing the whole menu between pointerdown and pointerup drops the click on Why.
+      for (const item of menu.querySelectorAll('[data-review-action]')) item.remove();
+      renderDraftActions(menu, file, hunk);
+      if (menu.getBoundingClientRect().bottom > window.innerHeight - 8) positionActionMenu();
+      if (!menu.contains(document.activeElement)) focusMenuItem();
       return;
     }
     if (message.type === 'transformResult') {

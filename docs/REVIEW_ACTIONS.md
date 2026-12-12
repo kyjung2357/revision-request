@@ -1,5 +1,18 @@
 # Review actions
 
+## Create and share a request
+
+Open a trusted local project and save the files. Run **Revision Request: Create Revision Request** in the Command Palette or use **Create Revision Request** in the sidebar. Choose **Select original**, then select the saved **Modified copy**.
+
+| Original | How the comparison works |
+| --- | --- |
+| **Workspace file** | Compares two saved files. The new request opens in the preview. The optional **Generate a review PDF** checkbox is available for supported LaTeX originals (`.tex`, `.ltx`, `.latex`). It starts unchecked. Cancelling the separate build confirmation or failing compilation keeps the new request. |
+| **Git commit** | Reads a committed file without switching branches or changing the working tree. Select from up to 100 recent commits at the current path on the current branch. Renames are not followed. The saved working file is the initial modified copy. The creation message offers **Open RR as JSON** because your working file may already contain the proposed edits. PDF generation during creation is unavailable for this mode. |
+
+Creation writes `original.ext.rr` beside the target and preserves both inputs. Send the request with its entries pending. The reviewer needs the matching original at the request’s workspace-relative path. A Git-based request needs the committed version. This workspace remembers the selected baseline and can block review against a different original.
+
+The [repository CLI](../README.md#using-the-repository-cli) accepts `--output proposals/section.tex.rr` to place the request in another existing folder. Keep the complete original filename plus `.rr`. Saved-file comparison preserves the UTF-8 BOM and line endings. Git comparison tolerates checkout differences between CRLF and LF. A change to the final newline alone cannot be represented.
+
 ## Comparison and navigation
 
 The preview defaults to unified view, with removed text followed by proposed text. Use **Toggle Comparison Layout** in the preview title bar for side-by-side columns. Long lines wrap before the action buttons; side-by-side rows stay aligned. Set the initial layout in [Settings](SETTINGS.md).
@@ -36,6 +49,8 @@ Once the extension has verified a local review, you can edit the original direct
 
 On a pending change with original text, click **Refresh original** beside **PDF** to use the latest saved text as that block’s baseline. The proposal stays pending with the same proposed text, and its `.rr` entry is updated. If the saved text already matches the proposal, the entry is removed. Refresh requires a verified local review and a block whose boundaries can be mapped safely. Later Undo restores the refreshed baseline.
 
+A manual change to the final newline can make the separator for a pending append ambiguous. The extension marks that append as conflicting. If you remove the separator needed to restore a deleted last line, Undo for that deletion can become unavailable. Other independent changes remain reviewable.
+
 The complete original block of a pending entry is protected, including common characters without stronger highlights. Manually typing the proposed result does not mark the entry Accepted. Ignore can discard a conflicting proposal without changing your current source. Accept all is unavailable while any pending conflict remains; Ignore all still discards all pending proposals. Quick Review stops at a conflict instead of silently skipping or deciding it. Conflicts remain pending and do not trigger completion cleanup.
 
 Unsaved original edits pause application until saved or undone. Opening the request can still record the verified saved original, so saving an unrelated edit afterward does not require a new request. If the source changes during a refresh, the extension retries against the latest saved contents; repeated changes pause the operation instead of using stale text. Source changes also invalidate older review actions, and the extension checks the latest source again immediately before writing. A prior local review record is required for automatic tracking. A newly received request still uses exact line and fragment validation, and a mismatch is not automatically relocated.
@@ -59,6 +74,12 @@ Click proposed code to edit it in place, in either layout. Multiline blocks rema
 Accepted or ignored entries must first be returned to pending with **Undo** before editing. Accepting text restored to the original removes that proposal entry without changing the original.
 
 By default, **Accept** or **Ignore** that finishes the last pending change asks **Delete this .rr file?**. This also applies to edited proposals, Quick Review, and **Accept all / Ignore all**. Opening a completed or empty request, Undo, and failed decisions do not trigger this question. See [completion settings](SETTINGS.md) to remember a choice or skip the question.
+
+## Read a change explanation
+
+Open **⋯ → Show change explanation** to read the entry’s `reason` in a **Why** popover. An indicator on **⋯** marks a nonblank explanation. For a pending entry without one, the explanation action is disabled. Accepted and ignored entries with an explanation keep a read-only **⋯** menu while the request remains available. Notebook reviews show explanations for the corresponding cell groups.
+
+An agent can [add or revise a pending explanation](MCP.md#change-only-the-explanation) without touching the proposed text. The `editedInReview` marker tracks a local draft edit and survives an explanation-only update. It conveys neither approval nor authorship. **Keep original as comments** is a separate action that edits the draft itself.
 
 ## Change menu
 

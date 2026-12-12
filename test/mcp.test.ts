@@ -108,6 +108,81 @@ test('discovery refuses ambiguous windows and explicit instance selection is sta
   await assert.rejects(new BridgeClient({ registryDir: directory, workspaceUri: workspace, instanceId: randomUUID() }).call('capabilities'), hasCode('WORKSPACE_UNAVAILABLE'));
 });
 
+test('discovery checks matching windows after 128 unrelated records and ignores stale instances', async t => {
+  const directory = await registry(t);
+  const {manifest} = await bridge(t, directory, async (_method, _args, uri) => ({workspaceUri: uri}));
+  await Promise.all(Array.from({length: 129}, (_, index) => {
+    const instanceId = String(index).padStart(36, '0');
+    const entry = {...manifest, instanceId, workspaces: [{name: 'Unrelated', uri: otherWorkspace}]};
+    return fs.writeFile(path.join(directory, instanceId + '.json'), JSON.stringify(entry));
+  }));
+  // A port reused by a newer window no longer authenticates the old manifest.
+  const stale = {...manifest, instanceId: randomUUID()};
+  await fs.writeFile(path.join(directory, stale.instanceId + '.json'), JSON.stringify(stale));
+  const client = new BridgeClient({registryDir: directory, workspaceUri: workspace});
+  assert.deepEqual(await client.call('capabilities'), {workspaceUri: workspace});
+  await bridge(t, directory, async (_method, _args, uri) => ({workspaceUri: uri}), workspace + '/');
+  await assert.rejects(client.call('create_request'), hasCode('AMBIGUOUS_WORKSPACE'));
+});
+
+test('a matching window that times out blocks writes instead of routing to its faster peer', async t => {
+  const directory = await registry(t);
+  let writes = 0, slowProbes = 0;
+  await bridge(t, directory, async (method, _args, uri) => {
+    if (method !== 'capabilities') writes++;
+    return {workspaceUri: uri};
+  });
+  await bridge(t, directory, async (method, _args, uri, signal) => {
+    if (method !== 'capabilities') writes++;
+    slowProbes++;
+    await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), {once: true}));
+    return {workspaceUri: uri};
+  });
+  const client = new BridgeClient({registryDir: directory, workspaceUri: workspace});
+  await assert.rejects(client.call('create_request', {}, 500), hasCode('BRIDGE_TIMEOUT'));
+  assert.equal(slowProbes, 1);
+  assert.equal(writes, 0);
+});
+
+test('disconnect cancels a queued write in the host', {timeout: 5000}, async t => {
+  const directory = await registry(t);
+  let entered!: () => void, released!: () => void, writes = 0;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const stopped = new Promise<void>(resolve => { released = resolve; });
+  await bridge(t, directory, async (method, _args, uri, signal) => {
+    if (method === 'capabilities') return {workspaceUri: uri};
+    entered();
+    await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), {once: true}));
+    if (!signal!.aborted) writes++;
+    released();
+    return {};
+  });
+  const controller = new AbortController();
+  const client = new BridgeClient({registryDir: directory, workspaceUri: workspace});
+  const pending = assert.rejects(client.call('create_request', {}, 30_000, controller.signal), hasCode('REQUEST_CANCELLED'));
+  await started;
+  controller.abort();
+  await Promise.all([pending, stopped]);
+  assert.equal(writes, 0);
+});
+
+test('the host rejects expired frames and aborts queued work at the client deadline', async t => {
+  const directory = await registry(t);
+  let entered = 0, aborted = 0;
+  const {manifest} = await bridge(t, directory, async (_method, _args, _uri, signal) => {
+    entered++;
+    await new Promise<void>(resolve => signal!.addEventListener('abort', () => {aborted++; resolve();}, {once: true}));
+    return {};
+  });
+  const expired = await raw(manifest, frame(manifest, {deadlineMs: Date.now() - 1}));
+  assert.equal(expired.error?.code, 'BRIDGE_TIMEOUT');
+  assert.equal(entered, 0);
+  const queued = await raw(manifest, frame(manifest, {deadlineMs: Date.now() + 500}));
+  assert.equal(queued.error?.code, 'BRIDGE_TIMEOUT');
+  assert.equal(entered, 1);
+  assert.equal(aborted, 1);
+});
+
 test('workspace publication changes are honored instead of falling back to another folder', async t => {
   const directory = await registry(t); let current = workspace;
   const server = await startMcpBridge({ registryDir: directory,
@@ -411,6 +486,7 @@ test('workspace URI normalization accepts local aliases, rejects malformed selec
   assert.throws(() => uniqueWorkspaceUris([]), hasCode('INVALID_WORKSPACE'));
   assert.throws(() => uniqueWorkspaceUris([...roots, workspace]), hasCode('INVALID_WORKSPACE'));
   for (const uri of ['relative', 'https://example.com/project', 'file://remote/share/project', 'file://localhost/tmp/project',
+    workspace + '?', workspace + '#', workspace + '\\alias', workspace + ' alias',
     'file:///tmp/project?query=1', 'file:///tmp/project#fragment', 'file:///tmp/%00project', 'file:///tmp/%ZZ', 'file:///tmp/' + 'a'.repeat(4096)]) {
     assert.throws(() => workspaceKey(uri), hasCode('INVALID_WORKSPACE'), uri);
   }

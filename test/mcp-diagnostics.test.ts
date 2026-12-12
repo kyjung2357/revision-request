@@ -55,12 +55,42 @@ test('diagnostics authenticate a live bridge but do not claim agent discovery wi
   const report = await collectMcpDiagnostics({...options, bridgeInstanceId: bridge.instanceId});
   assert.equal(check(report, 'Adapter').status, 'ok');
   assert.equal(check(report, 'Bridge').status, 'ok');
+  assert.equal(check(report, 'Workspace routing').status, 'ok');
   assert.equal(check(report, 'Format').status, 'ok');
   assert.equal(check(report, 'Agent client').status, 'unknown');
   assert.equal(check(report, 'Agent tool discovery').status, 'unknown');
-  assert.equal(calls, 1);
+  assert.equal(calls, 2, 'Test the current window and the default copied configuration independently');
   const manifest = JSON.parse(await fs.readFile(path.join(options.registryDir, bridge.instanceId + '.json'), 'utf8'));
   assert.ok(!formatMcpDiagnostics(report).includes(manifest.token));
+});
+
+test('a healthy pinned window does not conceal ambiguous default workspace routing', async t => {
+  const {options} = await fixture(t);
+  const start = () => startMcpBridge({registryDir: options.registryDir,
+    workspaces: () => [options.workspace!], handler: async () => caps(options)});
+  const first = await start();
+  t.after(() => first.dispose());
+  const second = await start();
+  t.after(() => second.dispose());
+  const report = await collectMcpDiagnostics({...options, bridgeInstanceId: first.instanceId});
+  assert.equal(check(report, 'Bridge').status, 'ok');
+  assert.equal(check(report, 'Workspace routing').status, 'blocked');
+  assert.match(check(report, 'Workspace routing').nextStep!, /duplicate workspace window/);
+  assert.equal(check(report, 'Format').status, 'ok', 'Preserve local compatibility evidence');
+});
+
+test('default routing reports slow or incomplete discovery without exposing local errors', async t => {
+  const {options} = await fixture(t);
+  for (const [code, message] of [['BRIDGE_TIMEOUT', /in time/], ['DISCOVERY_INCOMPLETE', /registry/]] as const) {
+    const report = await collectMcpDiagnostics(options, async instanceId => {
+      if (instanceId) return caps(options);
+      throw Object.assign(new Error('local-secret'), {code});
+    });
+    const route = check(report, 'Workspace routing');
+    assert.equal(route.status, 'blocked');
+    assert.match(route.summary, message);
+    assert.ok(!JSON.stringify(report).includes('local-secret'));
+  }
 });
 
 test('last tools/list observation is shown as historical evidence, not current agent visibility', async t => {

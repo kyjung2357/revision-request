@@ -494,6 +494,227 @@ test('deleting a review edited back to the original records only its own zero-de
   assert.equal(await read(item.target), 'old\n');
 });
 
+test('review metadata keeps JSON indices and original coordinates after decisions and a rebase', async () => {
+  const item = await fixture('a\nb\nc\n', [
+    {line: 3, before: 'c', after: null, status: 'pending'},
+    {line: 1, before: null, after: 'insert', status: 'pending'},
+    {line: 2, before: 'b', after: 'B\nB2', status: 'pending'}
+  ]);
+  const {api} = service();
+  const describe = state => state.files[0].hunks.map(h =>
+    [h.entryIndex, h.originalLine, h.operation, h.originalLineCount, h.proposedLineCount]);
+  const state = await ready(api, item);
+  assert.deepEqual(describe(state), [[1, 1, 'insert', 0, 1], [2, 2, 'replace', 1, 2], [0, 3, 'delete', 1, 0]]);
+  await api.decide(item.request, item.relative, undefined, 'accepted', state.revision);
+  await fs.writeFile(item.target.fsPath, 'heading\n' + await read(item.target));
+  const after = await ready(api, item);
+  assert.deepEqual(describe(after), describe(state));
+  assert.equal(after.files[0].hunks[2].oldLines, 0);
+  assert.equal(after.files[0].hunks[2].oldStart, 6);
+});
+
+test('cancelled agent decisions, Undo and amendments never run after leaving the queue', async t => {
+  settings.set('mcp.allowAgentDecisions', true);
+  t.after(() => settings.delete('mcp.allowAgentDecisions'));
+  const {api, state: storage} = service(), item = await fixture();
+  const first = await ready(api, item), [a, b] = first.files[0].hunks;
+  await api.decide(item.request, item.relative, a.id, 'accepted', first.revision);
+  const state = await ready(api, item), raw = await read(item.request), saved = await read(item.target);
+  const writes = sourceWrites.length, gate = pdfProgressGate(), blocked = api.runExclusive(() => gate.promise);
+  const controller = new AbortController(), {signal} = controller;
+  try {
+    const pending = [
+      api.decide(item.request, item.relative, b.id, 'accepted', state.revision, 'agent', signal),
+      api.undo(item.request, item.relative, a.id, state.revision, 'agent', signal),
+      api.amendPending(item.request, item.relative, state.revision, [{entryIndex: 1, line: 3, before: 'three', after: '3'}], signal)
+    ];
+    controller.abort(new Error('Bridge disconnected'));
+    await Promise.all(pending.map(promise => assert.rejects(promise, /Bridge disconnected/)));
+  } finally { gate.resolve(); await blocked; }
+  await api.runExclusive(async () => {});
+  assert.equal(sourceWrites.length, writes); assert.equal(await read(item.target), saved);
+  assert.equal(await read(item.request), raw); assert.deepEqual(journals(storage), []);
+});
+
+test('late cancellation removes an uncommitted journal, but does not abandon a committed source', async t => {
+  settings.set('mcp.allowAgentDecisions', true);
+  t.after(() => settings.delete('mcp.allowAgentDecisions'));
+  for (const decision of ['accepted', 'ignored', 'amend']) {
+    const item = await fixture(), {api, state: storage} = service();
+    const state = await ready(api, item), raw = await read(item.request), writes = sourceWrites.length;
+    const controller = new AbortController(), update = storage.workspaceState.update;
+    storage.workspaceState.update = async (key, value) => {
+      await update(key, value);
+      if (key.endsWith('.transaction') && value) controller.abort(new Error('Bridge disconnected'));
+    };
+    const pending = decision === 'amend'
+      ? api.amendPending(item.request, item.relative, state.revision, [{entryIndex: 0, line: 1, before: 'one', after: '1'}], controller.signal)
+      : api.decide(item.request, item.relative, state.files[0].hunks[0].id, decision, state.revision, 'agent', controller.signal);
+    await assert.rejects(pending, /Bridge disconnected/);
+    assert.equal(sourceWrites.length, writes); assert.equal(await read(item.target), item.before);
+    assert.equal(await read(item.request), raw); assert.deepEqual(journals(storage), []);
+  }
+  const item = await fixture(), {api, state: storage} = service();
+  const state = await ready(api, item), controller = new AbortController(), write = vscode.workspace.fs.writeFile;
+  vscode.workspace.fs.writeFile = async (...args) => { await write(...args); controller.abort(); };
+  try { await api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision, 'agent', controller.signal); }
+  finally { vscode.workspace.fs.writeFile = write; }
+  assert.equal(await read(item.target), 'ONE\ncontext\nthree\n');
+  assert.deepEqual(await statuses(item), ['accepted', 'pending']); assert.deepEqual(journals(storage), []);
+});
+
+test('an agent cancellation during the last JSON check leaves Ignore and Undo untouched', async t => {
+  settings.set('mcp.allowAgentDecisions', true);
+  t.after(() => settings.delete('mcp.allowAgentDecisions'));
+  for (const undo of [false, true]) {
+    const item = await fixture(), {api, state: storage} = service();
+    const first = await ready(api, item), id = first.files[0].hunks[0].id;
+    if (undo) await api.decide(item.request, item.relative, id, 'ignored', first.revision);
+    const state = await ready(api, item), raw = await read(item.request), controller = new AbortController();
+    const check = api.assertRawRequest.bind(api), write = api.writeRawRequest.bind(api);
+    api.writeRawRequest = (...args) => {
+      api.assertRawRequest = async (...args) => {
+        await check(...args);
+        controller.abort(new Error('Connection lost'));
+      };
+      return write(...args);
+    };
+    await assert.rejects(undo ? api.undo(item.request, item.relative, id, state.revision, 'agent', controller.signal)
+      : api.decide(item.request, item.relative, id, 'ignored', state.revision, 'agent', controller.signal), /Connection lost/);
+    assert.equal(await read(item.request), raw); assert.equal(await read(item.target), item.before);
+    assert.deepEqual(journals(storage), []);
+  }
+});
+
+test('reviewer draft provenance survives decisions, rebase, restart and only unchanged MCP entries', async () => {
+  const item = await fixture(), {api, state: storage} = service();
+  const markers = state => state.files[0].hunks.map(hunk => hunk.editedInReview);
+  let state = await ready(api, item);
+  assert.deepEqual(markers(state), [undefined, undefined]);
+  await api.editPending(item.request, item.relative, state.files[0].hunks[0].id, 'edited first', state.revision);
+  state = await ready(api, item);
+  assert.deepEqual(markers(state), [true, undefined]);
+  await api.editAndAccept(item.request, item.relative, state.files[0].hunks[1].id, 'edited third', state.revision);
+  await fs.writeFile(item.target.fsPath, 'heading\none\ncontext\nedited third\n');
+  const restarted = service(storage).api;
+  state = await ready(restarted, item);
+  assert.deepEqual(markers(state), [true, true]);
+  await restarted.undo(item.request, item.relative, state.files[0].hunks[1].id, state.revision);
+  state = await ready(restarted, item);
+  assert.deepEqual(markers(state), [true, true]);
+  await restarted.amendPending(item.request, item.relative, state.revision, [
+    {entryIndex: 0, line: 1, before: 'one', after: 'revised by agent'},
+    {entryIndex: 1, line: 3, before: 'three', after: 'edited third'}
+  ]);
+  state = await ready(restarted, item);
+  assert.deepEqual(markers(state), [undefined, true]);
+  await restarted.amendPending(item.request, item.relative, state.revision, [
+    {entryIndex: 0, line: 1, before: 'one', after: 'revised by agent'},
+    {entryIndex: 1, line: 3, before: 'three', after: 'edited third', reason: 'Explain the existing draft.'}
+  ]);
+  state = await ready(restarted, item);
+  assert.deepEqual(markers(state), [undefined, true], 'An explanation alone preserves the human draft marker.');
+  assert.equal(state.files[0].hunks[1].explanation, 'Explain the existing draft.');
+  await restarted.amendPending(item.request, item.relative, state.revision, [
+    {entryIndex: 0, line: 1, before: 'one', after: 'revised by agent'}
+  ]);
+  state = await ready(restarted, item);
+  assert.deepEqual(markers(state), [undefined]);
+  assert.equal(await read(item.target), 'heading\none\ncontext\nthree\n');
+  assert.ok(JSON.parse(await read(item.request)).request.every(entry => !Object.hasOwn(entry, 'editedInReview')));
+});
+
+test('an unedited Accept keeps the original provenance and removing a draft cannot mark its neighbor', async () => {
+  const item = await fixture(), {api} = service();
+  let state = await ready(api, item);
+  await api.editPending(item.request, item.relative, state.files[0].hunks[0].id, 'one', state.revision);
+  state = await ready(api, item);
+  assert.equal(state.files[0].hunks.length, 1);
+  await api.editAndAccept(item.request, item.relative, state.files[0].hunks[0].id, 'THREE', state.revision);
+  assert.equal((await ready(api, item)).files[0].hunks[0].editedInReview, undefined);
+});
+
+test('agent decisions refuse late changes even outside the selected entry', async t => {
+  settings.set('mcp.allowAgentDecisions', true);
+  t.after(() => settings.delete('mcp.allowAgentDecisions'));
+  const item = await fixture(), {api} = service(), state = await ready(api, item);
+  const manual = 'heading\n' + item.before, raw = await read(item.request), commit = api.commitReview.bind(api);
+  api.commitReview = async (...args) => { await fs.writeFile(item.target.fsPath, manual); return commit(...args); };
+  await assert.rejects(api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision, 'agent'), /original changed/i);
+  assert.equal(await read(item.target), manual); assert.equal(await read(item.request), raw);
+});
+
+test('amending pending proposals retains earlier decisions, manual edits, metadata and Undo across restart', async () => {
+  const item = await fixture('a\nstable\nnote\nb\nc\nd\ne\n', [
+    {line: 5, before: 'c', after: 'C', reason: 'old', status: 'pending', extra: {manual: true}},
+    {line: 1, before: 'a', after: null, status: 'pending', extra: 'reviewed'},
+    {line: 4, before: 'b', after: 'B', status: 'pending'},
+    {line: 6, before: 'd', after: 'D', status: 'pending'}
+  ]);
+  const original = JSON.parse(await read(item.request)); original.extra = {edition: 1};
+  await fs.writeFile(item.request.fsPath, '\uFEFF' + JSON.stringify(original, null, 2).replace(/\n/g, '\r\n') + '\r\n');
+  const {api, state: storage} = service();
+  let state = await ready(api, item);
+  await api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision);
+  state = await ready(api, item);
+  await api.decide(item.request, item.relative, state.files[0].hunks[1].id, 'ignored', state.revision);
+  const saved = 'stable\nupdated note\nnew line\nb\nc\nd\ne\n';
+  await fs.writeFile(item.target.fsPath, saved);
+  state = await ready(api, item);
+  const writes = sourceWrites.length;
+  await api.amendPending(item.request, item.relative, state.revision, [
+    {entryIndex: 0, line: 5, before: 'c', after: 'changed', reason: 'updated'},
+    {line: 7, before: 'e', after: 'new'}
+  ]);
+  const text = await read(item.request), request = JSON.parse(text.slice(1));
+  assert.ok(text.startsWith('\uFEFF')); assert.ok(!/[^\r]\n/.test(text));
+  assert.deepEqual(request.extra, original.extra); assert.equal(request.time, original.time);
+  assert.deepEqual(request.request, [
+    {...original.request[0], after: 'changed', reason: 'updated'}, {...original.request[1], status: 'accepted'},
+    {...original.request[2], status: 'ignored'}, {line: 7, before: 'e', after: 'new', status: 'pending'}
+  ]);
+  assert.equal(await read(item.target), saved); assert.equal(sourceWrites.length, writes);
+  const restarted = service(storage).api, amended = await ready(restarted, item);
+  assert.notEqual(amended.revision, state.revision);
+  assert.equal(amended.files[0].hunks.at(-1).oldStart, 7);
+  await restarted.undo(item.request, item.relative, amended.files[0].hunks[0].id, amended.revision);
+  assert.equal(await read(item.target), 'a\n' + saved);
+});
+
+test('amending protects decided entries and rejects stale, dirty, overlapping, conflicting and empty proposals', async () => {
+  const item = await fixture(), {api} = service();
+  let state = await ready(api, item);
+  await api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'ignored', state.revision);
+  state = await ready(api, item);
+  const raw = await read(item.request), writes = sourceWrites.length;
+  const replacement = {entryIndex: 1, line: 3, before: 'three', after: '3'};
+  const amend = (entries, revision = state.revision) => api.amendPending(item.request, item.relative, revision, entries);
+  await assert.rejects(amend([replacement], 'stale'), /request changed/i);
+  await assert.rejects(amend([]), /pending entry/);
+  await assert.rejects(amend([{...replacement, entryIndex: 0}]), /pending entry/);
+  await assert.rejects(amend([replacement, replacement]), /pending entry/);
+  await assert.rejects(amend([replacement, {line: 1, before: 'one', after: '1'}]), /overlap/);
+  await assert.rejects(amend([{...replacement, after: 'three'}]), /pending change/);
+  const document = await vscode.workspace.openTextDocument(item.target);
+  document.isDirty = true;
+  try { await assert.rejects(amend([replacement]), /unsaved|verified original/); }
+  finally { document.isDirty = false; }
+  const manual = 'one\nchanged context\nthree\n';
+  await fs.writeFile(item.target.fsPath, manual);
+  state = await ready(api, item);
+  await assert.rejects(amend([replacement, {line: 2, before: 'context', after: 'new'}]), /original changed/);
+  assert.equal(await read(item.request), raw); assert.equal(await read(item.target), manual); assert.equal(sourceWrites.length, writes);
+});
+
+test('amending validates the final notebook before journaling or writing', async () => {
+  const before = '{"nbformat":4,"nbformat_minor":5,"metadata":{},"cells":[]}';
+  const item = await fixture(before, [{line: 1, before: '"nbformat_minor":5', after: '"nbformat_minor":4', status: 'pending'}], true, 'ipynb');
+  const {api, state: storage} = service(), state = await ready(api, item), raw = await read(item.request);
+  await assert.rejects(api.amendPending(item.request, item.relative, state.revision,
+    [{entryIndex: 0, line: 1, before: '"nbformat":4', after: '"nbformat":3'}]), /valid Jupyter notebooks/);
+  assert.deepEqual(journals(storage), []); assert.equal(await read(item.request), raw); assert.equal(await read(item.target), before);
+});
+
 test('authorized MCP decisions can use the observed revision of a request without a timestamp', async t => {
   const item = await fixture(undefined, undefined, false);
   const call = listMcpFixture(t, item, service());
@@ -505,6 +726,38 @@ test('authorized MCP decisions can use the observed revision of a request withou
   const undone = await call('undo', {requestId: initial.requestId, hunkId, revision: accepted.revision});
   assert.equal(undone.pending, 2);
   assert.equal(await read(item.target), item.before);
+});
+
+test('the MCP guide examples validate, create, amend and explain exactly the illustrated changes', async () => {
+  const guide = (await fs.readFile(path.join(root,'docs/MCP.md'),'utf8')).replace(/\r\n/g, '\n');
+  const blocks = [...guide.matchAll(/^```json\n([\s\S]*?)\n```/gm)].map(m => JSON.parse(m[1]));
+  const source = guide.match(/^```python\n([\s\S]*?\n)```/m)[1];
+  const validation = blocks.find(b => b.request && !b.clientRequestId);
+  const creation = blocks.find(b => b.request && b.clientRequestId);
+  const {api, state} = service(), host = new McpHost(state, api, async () => {}, () => false);
+  const call = (name, args) => host.handler(name, args, Uri.file(scratch).toString());
+  const save = async (relative, text) => {
+    const target = path.join(scratch, relative);
+    assert.ok(path.resolve(target).startsWith(scratch + path.sep));
+    await fs.mkdir(path.dirname(target), {recursive:true});
+    await fs.writeFile(target, text, {flag:'wx'});
+  };
+  await save('src/math.py', source);
+  assert.equal((await call('validate_request',validation)).valid, true);
+  const made = await call('create_request', creation);
+  const amend = (current, example) => call('update_request',
+    {...example, requestId:current.requestId, revision:current.revision});
+  const amended = await amend(made, blocks.find(b => b.replace));
+  const reasons = blocks.find(b => b.reasons);
+  const explained = await amend(amended, reasons);
+  const live = await call('get_request', {requestId:explained.requestId});
+  assert.deepEqual(live.entries.map(e => [e.line,e.after]), [[2,'x ** 2'],[8,'x * 2']]);
+  assert.equal(live.entries[0].reason, reasons.reasons[0].reason);
+  assert.equal(await fs.readFile(path.join(scratch,'src/math.py'),'utf8'), source);
+  await save('paper/section.tex', 'The function is continuous.\n');
+  await save('paper/section.proposed.tex', 'The function is Lipschitz continuous.\n');
+  const compared = await call('create_request_from_files', blocks.find(b => b.proposedPath));
+  assert.equal(compared.pending, 1);
 });
 
 test('real MCP host persists omitted reasons without changing legacy empty-reason retry hashes', async () => {
@@ -2529,13 +2782,16 @@ test('PDF progress spans confirmation and deferred compiler passes with one stab
     assert.equal(api.getPdfGenerationProgress(Uri.file(item.request.fsPath + '.other')), undefined);
     first.message = 'mutated copy';
     assert.notEqual(api.getPdfGenerationProgress(item.request).message, first.message);
+    assert.equal(api.isPdfGenerationActive(), true);
     consent.resolve('Build PDF'); await compiling.promise;
+    assert.equal(api.isPdfGenerationActive(), true);
     const compilingState = api.getPdfGenerationProgress(item.request), previousRefreshes = refreshes;
     assert.match(compilingState.message, /pass 1/); assert.equal(compilingState.startedAt, first.startedAt);
     compilerReport({stage: 'compiling', message: 'Compiling PDF — pass 2 of 3…'});
     assert.match(api.getPdfGenerationProgress(item.request).message, /pass 2/);
     assert.equal(refreshes, previousRefreshes, 'compiler stages do not trigger full review refreshes');
     finishCompile.resolve(); await pending;
+    assert.equal(api.isPdfGenerationActive(), false);
     assert.equal(api.busy, false); assert.equal(api.getPdfGenerationProgress(item.request), undefined);
     assert.ok(events.filter(event => event.progress).every(event => event.uri.toString() === item.request.toString() && event.progress.startedAt === first.startedAt));
     assert.deepEqual(events.filter(event => event.progress).slice(-2).map(event => event.progress.stage), ['annotating', 'saving']);

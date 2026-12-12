@@ -1653,6 +1653,14 @@ async function runReviewActionTests(width) {
     assert.equal(dots.width,2);assert.equal(dots.height,2);
     assert.ok(Math.abs(dots.centerX-dots.buttonX)<.6&&Math.abs(dots.centerY-dots.buttonY)<.6,'The visible ellipsis is centered in its button');
     assert.match(dots.shadow,/-4px 0px/);assert.match(dots.shadow,/ 4px 0px/);
+    const hints=await cdp.evaluate('[...document.querySelectorAll(".review-menu-toggle")].map(node=>({id:node.dataset.whyId,title:node.title,label:node.getAttribute("aria-label"),marked:getComputedStyle(node,"::after").content!=="none"}))');
+    assert.equal(hints.length,fixture.files[0].hunks.length);
+    for (const hint of hints) {
+      const explained=Boolean(fixture.files[0].hunks.find(h=>h.id===hint.id).explanation?.trim());
+      assert.equal(hint.marked,explained);
+      assert.equal(hint.title.includes('explanation available'),explained);
+      assert.equal(hint.label.includes('explanation available'),explained);
+    }
     const before=await geometry();await clickMore('grow');await assertNoLayoutShift(before);
     const request=await cdp.evaluate("window.__messages.filter(m=>m.type==='reviewActions').at(-1)");
     assert.equal(request.hunkId,'grow');assert.equal(request.draft,fixture.files[0].hunks[0].after.replace(/\n$/,''));
@@ -1672,6 +1680,57 @@ async function runReviewActionTests(width) {
     assert.equal(await cdp.evaluate('Boolean(document.querySelector(".review-action-menu"))'),false);
     assert.equal(await cdp.evaluate('document.activeElement.dataset.whyId'),'grow');
   });
+  await runTest(width+'px: a delayed language action response preserves a click on the explanation',async()=>{
+    await resetFixture(width);
+    await cdp.evaluate('window.__deferReviewActions=true');
+    await clickMore('grow');
+    const point=await cdp.evaluate('(()=>{const r=document.querySelector(".review-action-why").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()');
+    await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+    await cdp.evaluate('(()=>{window.__deferReviewActions=false;const {editId}=window.__messages.find(m=>m.type==="reviewActions");window.dispatchEvent(new MessageEvent("message",{data:{type:"reviewActionsResult",editId,reviewActions:[]}}));})()');
+    await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
+    await settle();
+    assert.equal(await cdp.evaluate('document.querySelector(".explanation-copy")?.textContent'),fixture.files[0].hunks[0].explanation);
+    await cdp.evaluate('document.querySelector(".why-close").click()');
+  });
+  for (const unified of [false,true]) {
+    await runTest(width+'px '+(unified?'unified':'split')+': closed changes retain read-only explanations beside Undo',async()=>{
+      await resetFixture(width);
+      if ((await unifiedSnapshot()).unified!==unified) await toggleLayout();
+      const next=structuredClone(fixture),file=next.files[0],prefix='Original context.\n'.repeat(70);
+      next.closed=true;
+      file.before=prefix+file.before;
+      file.currentText=file.before;
+      if (unified) file.issue='The original changed after review.';
+      file.hunks[1].explanation=' \n ';
+      for (const hunk of file.hunks) {
+        hunk.start+=prefix.length;hunk.end+=prefix.length;hunk.oldStart+=70;hunk.newStart+=70;
+        hunk.decision=hunk.id==='grow'?'accepted':'ignored';
+      }
+      await cdp.evaluate('window.__setReview('+JSON.stringify(next)+');window.__messages=[]');await settle();
+      assert.deepEqual(await cdp.evaluate('[...document.querySelectorAll("[data-why-id]")].map(n=>n.dataset.whyId)'),['grow','insert']);
+      const fits=selector=>cdp.evaluate('(()=>{const r=document.querySelector('+JSON.stringify(selector)+').getBoundingClientRect();return r.x>=0&&r.y>=0&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1;})()');
+      for (const id of ['grow','insert']) {
+        await clickMore(id);
+        const top=await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop');
+        assert.ok(top>0);
+        assert.deepEqual(await cdp.evaluate('[...document.querySelectorAll(".review-action-menu [role=menuitem]")].map(n=>n.textContent)'),['Show change explanation']);
+        assert.ok(await fits('.review-action-menu'));
+        assert.equal(await cdp.evaluate('document.activeElement.classList.contains("review-action-why")'),true);
+        await cdp.evaluate('document.activeElement.click()');await settle();
+        assert.ok(await fits('.why-popover'));
+        assert.equal(await cdp.evaluate('document.querySelector(".explanation-copy").textContent'),file.hunks.find(h=>h.id===id).explanation);
+        assert.equal(await cdp.evaluate('document.querySelectorAll(".why-popover img, .review-action-menu").length+window.__xss'),0);
+        assert.equal(await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop'),top);
+        await cdp.evaluate('window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');await settle();
+        assert.equal(await cdp.evaluate('document.activeElement.dataset.whyId'),id);
+      }
+      await clickMore('grow');
+      await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop=0');await settle();
+      assert.equal(await cdp.evaluate('document.querySelectorAll(".review-action-menu, [data-why-id][aria-expanded=true]").length'),0);
+      assert.deepEqual(await cdp.evaluate('window.__messages.filter(m=>["reviewActions","decide","undo","acceptThrough","transformDraft"].includes(m.type))'),[]);
+      if (unified) await toggleLayout();
+    });
+  }
   await runTest(width+'px: actions transform only the draft, retain Accept, and support local Undo',async()=>{
     await resetFixture(width);await clickMore('grow');
     const before=await cdp.evaluate('JSON.stringify(window.__review)');
@@ -3412,7 +3471,7 @@ async function runLayoutTests() {
     await runTest(width+'px: closed requests show completion status without suppressing action errors or target guards',async()=>{
       await resetFixture(width);
       await cdp.evaluate("(() => {const next=structuredClone(window.__review);next.closed=true;for(const hunk of next.files[0].hunks)hunk.decision='accepted';next.files[0].issue='The original changed after this request was closed.';next.files[0].currentText='CURRENT FILE INTRODUCTION'+String.fromCharCode(10)+next.files[0].before+['Additional current line.','Another current line.',''].join(String.fromCharCode(10));window.__setReview(next);})()");await settle();
-      const closed=await cdp.evaluate("({info:Array.from(document.querySelectorAll('.notice-info p'),node=>node.textContent),errors:Array.from(document.querySelectorAll('.notice-error p'),node=>node.textContent),undo:Array.from(document.querySelectorAll('.inline-actions button'),node=>({text:node.textContent,disabled:node.disabled}))})");
+      const closed=await cdp.evaluate("({info:Array.from(document.querySelectorAll('.notice-info p'),node=>node.textContent),errors:Array.from(document.querySelectorAll('.notice-error p'),node=>node.textContent),undo:Array.from(document.querySelectorAll('.inline-actions button:not(.review-menu-toggle)'),node=>({text:node.textContent,disabled:node.disabled}))})");
       assert.deepEqual(closed.info,['This revision request is closed.']);assert.deepEqual(closed.errors,[]);
       const currentText='CURRENT FILE INTRODUCTION\n'+fixture.files[0].before+'Additional current line.\nAnother current line.\n';
       assert.equal(await originalProjection(),currentText,'Closed original shows the complete current file, including external prefix and appended lines');
@@ -3627,9 +3686,11 @@ async function runLayoutTests() {
       });
       await runTest(width + 'px: resolved ' + action.id + ' has aligned badge/Undo and restores only that block to pending', async () => {
         const resolved = await inspectHunkActions(action.id);
-        assert.equal(resolved.whyCount, 0, 'Resolved block replaces Why with Undo');
+        const explained = Boolean(fixture.files[0].hunks.find(hunk => hunk.id === action.id).explanation?.trim());
+        assert.equal(resolved.whyCount, Number(explained));
         assert.equal(resolved.changedSpans, 0, 'Accepted or ignored content no longer has pending character highlights');
-        assert.deepEqual(resolved.buttons, ['Undo']);
+        assert.deepEqual(resolved.buttons, explained ? ['⋯', 'Undo'] : ['Undo']);
+        if (explained) assert.ok(resolved.badge.right < resolved.why.x && resolved.why.right < resolved.undo.x, 'Explanation fits between the badge and Undo');
         assert.ok(resolved.badgeText.includes(action.decision === 'accept' ? 'Accepted' : 'Ignored'));
         assert.ok(Math.abs(resolved.badge.x - pendingActions.accept.x) < 0.6, 'Resolved badge left edge aligns with pending Accept');
         assert.ok(Math.abs(resolved.undo.right - pendingActions.why.right) < 0.6, 'Undo right edge aligns with pending Why');

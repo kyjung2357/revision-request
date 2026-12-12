@@ -70,6 +70,21 @@ test('MCP forwards each LF block as one entry without inventing a reason and rej
   assert.equal(calls.length, 3, 'Invalid entries never reach the workspace host');
 });
 
+test('authoring tools explain when to set reason and guard changes on older servers', async t => {
+  const {client, calls} = await connected(t);
+  const tools = (await client.listTools()).tools;
+  for (const name of ['rr_validate_request', 'rr_create_request', 'rr_create_request_from_files', 'rr_update_request']) {
+    const {description} = tools.find(tool => tool.name === name);
+    assert.match(description, /When the user requests explanations, include one for every change in scope/);
+    assert.match(description, /never in source comments/);
+  }
+  const response = await client.callTool({name:'rr_update_request', arguments:{
+    requestId:'saved', revision:'a'.repeat(64), reasons:[{entryIndex:0, reason:'Why it matters.'}]
+  }});
+  assert.equal(response.structuredContent.error.code, 'UNSUPPORTED_FEATURE');
+  assert.deepEqual(calls, []);
+});
+
 test('format tool and schema resource publish the same multiline contract', async t => {
   const {client} = await connected(t);
   const result = await client.callTool({name: 'rr_get_format', arguments: {}});

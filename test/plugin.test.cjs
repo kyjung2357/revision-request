@@ -14,7 +14,8 @@ const {startMcpBridge} = require('../src/mcpBridge.ts');
 const {CURRENT_COMPATIBILITY} = require('../src/mcpCompatibility.ts');
 const {syncPlugin} = require('../scripts/sync-plugin.cjs');
 const {readPluginMetadata} = require('../plugin/scripts/launch-mcp.cjs');
-const {configurationPath, parseConfiguration, readConfiguration, saveConfiguration} = require('../plugin/scripts/connection.cjs');
+const {configurationPath, parseConfiguration, readConfiguration, saveConfiguration,
+  configurationSnapshot, updateConfiguration} = require('../plugin/scripts/connection.cjs');
 const root = path.resolve(__dirname, '..');
 const plugin = path.join(root, 'plugin');
 let scratch, adapter, originalWorkspace;
@@ -441,4 +442,158 @@ test('a missing registered directory does not prevent launch or registering anot
   const added = await saveConfiguration(JSON.stringify(addition), filename, false, true);
   assert.deepEqual(added.workspaces, [originalWorkspace, missing, third]);
   assert.deepEqual((await readConfiguration(filename, {allowUnavailableWorkspaces: true})).workspaces, added.workspaces);
+});
+
+test('remove targets only one registered URI and requires explicit disconnect for the final registration', async () => {
+  const filename = location(), command = path.join(plugin, 'scripts/configure.cjs');
+  const second = path.join(scratch, 'removable 한글 % #'); await fs.mkdir(second);
+  const secondUri = pathToFileURL(second).href, firstUri = pathToFileURL(originalWorkspace).href;
+  const input = configuration();
+  const pin = ['--instance-id', '12345678-1234-1234-1234-123456789abc'];
+  input.mcpServers.revision_request.args.push('--workspace', secondUri, ...pin);
+  await saveConfiguration(JSON.stringify(input), filename);
+  await fs.rmdir(second);
+  const before = await fs.readFile(filename);
+  for (const args of [['--remove', firstUri, '--disconnect'], ['--remove', firstUri, '--remove', secondUri],
+    ['--remove', secondUri, '--stdin'], ['--remove', secondUri, '--replace'], ['--remove', secondUri, '--check'],
+    ['--remove', pathToFileURL(scratch).href], ['--remove', 'relative/file'], ['--disconnect']]) {
+    const result = await run(command, ['--config', filename, ...args]);
+    assert.equal(result.code, 1);
+    assert.deepEqual(await fs.readFile(filename), before);
+  }
+  const removed = await run(command, ['--config', filename, '--remove', secondUri + '/']);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.deepEqual((await readConfiguration(filename)).args, [...configuration().mcpServers.revision_request.args, ...pin]);
+  const remaining = await fs.readFile(filename);
+  const last = await run(command, ['--config', filename, '--remove', firstUri]);
+  assert.equal(last.code, 1);
+  assert.match(last.stderr, /--disconnect/);
+  assert.deepEqual(await fs.readFile(filename), remaining);
+  const disconnected = await run(command, ['--config', filename, '--remove', firstUri, '--disconnect']);
+  assert.equal(disconnected.code, 0, disconnected.stderr);
+  assert.deepEqual(await fs.readdir(path.dirname(filename)), []);
+  assert.ok((await fs.stat(originalWorkspace)).isDirectory());
+});
+
+test('refresh-runtime repairs missing runtime and adapter paths, preserving offline roots, order and instance pin', async () => {
+  const filename = location(), command = path.join(plugin, 'scripts/configure.cjs');
+  const old = configuration(), previous = old.mcpServers.revision_request;
+  previous.command = path.join(scratch, 'obsolete runtime');
+  previous.args[0] = path.join(scratch, 'obsolete', 'rr-mcp.cjs');
+  previous.args.push('--workspace', pathToFileURL(path.join(scratch, 'offline')).href, '--instance-id', '12345678-1234-1234-1234-123456789abc');
+  await fs.mkdir(path.dirname(filename)); await fs.writeFile(filename, JSON.stringify(old));
+  const before = await fs.readFile(filename);
+  const changedPin = configuration();
+  changedPin.mcpServers.revision_request.args.push('--instance-id', 'cccccccc-1234-1234-1234-123456789abc');
+  for (const input of [configuration(scratch), changedPin, old]) {
+    const result = await run(command, ['--config', filename, '--refresh-runtime', '--stdin'], JSON.stringify(input));
+    assert.equal(result.code, 1);
+    assert.deepEqual(await fs.readFile(filename), before);
+  }
+  const current = configuration(originalWorkspace, path.join(scratch, 'new registry'));
+  const repaired = await run(command, ['--config', filename, '--refresh-runtime', '--stdin'], JSON.stringify(current));
+  assert.equal(repaired.code, 0, repaired.stderr);
+  const saved = await readConfiguration(filename, {allowUnavailableWorkspaces: true});
+  assert.deepEqual(saved.args, [...current.mcpServers.revision_request.args.slice(0, 3), ...previous.args.slice(3)]);
+  assert.equal(saved.command, process.execPath);
+});
+
+test('management rejects stale selections and avoids deleting unrelated configuration', async () => {
+  const filename = location(), workspaceUri = pathToFileURL(originalWorkspace).href;
+  await saveConfiguration(JSON.stringify(configuration()), filename);
+  const {signature} = await configurationSnapshot(filename);
+  await saveConfiguration(JSON.stringify(configuration(scratch)), filename, false, true);
+  const after = await fs.readFile(filename);
+  await assert.rejects(updateConfiguration(filename, {mode: 'remove', workspaceUri, expectedSignature: signature}), /changed while/);
+  assert.deepEqual(await fs.readFile(filename), after);
+  const shared = configuration(); shared.mcpServers.another = {command: 'not-used'};
+  await fs.writeFile(filename, JSON.stringify(shared));
+  await assert.rejects(updateConfiguration(filename, {mode: 'remove', workspaceUri, disconnect: true}), /additional settings/);
+  assert.deepEqual(JSON.parse(await fs.readFile(filename, 'utf8')), shared);
+});
+
+test('Windows sharing retries recheck the original before replacing the registration file',
+  {skip: process.platform !== 'win32'}, async t => {
+    const filename = location(), input = JSON.stringify(configuration(scratch));
+    await saveConfiguration(JSON.stringify(configuration()), filename);
+    const rename = fs.rename;
+    let busy = true, replaceOutside = false;
+    t.mock.method(fs, 'rename', async (source, destination) => {
+      if (destination !== filename || !busy) return rename(source, destination);
+      busy = false;
+      if (replaceOutside) await fs.writeFile(filename, 'externally edited');
+      throw Object.assign(new Error('busy'), {code: 'EPERM'});
+    });
+    await saveConfiguration(input, filename, false, true);
+    assert.deepEqual((await readConfiguration(filename)).workspaces, [originalWorkspace, scratch]);
+    busy = true; replaceOutside = true;
+    await assert.rejects(saveConfiguration(input, filename, true), /changed during setup/);
+    assert.equal(await fs.readFile(filename, 'utf8'), 'externally edited');
+  });
+
+test('VS Code commands manage only the confirmed root and check compatibility without launching the plugin', async t => {
+  const Module = require('node:module');
+  const filename = location(), commands = new Map(), errors = [], diagnoses = [], confirmations = [], messages = [];
+  const other = path.join(scratch, 'another workspace'); await fs.mkdir(other);
+  const folders = [originalWorkspace, other].map(fsPath => ({uri: {fsPath, scheme: 'file', toString: () => pathToFileURL(fsPath).href}}));
+  let selected = originalWorkspace, confirm = false, closeFolder = false;
+  const vscode = {
+    env: {}, workspace: {isTrusted: true, workspaceFolders: folders},
+    commands: {registerCommand(id, handler) {commands.set(id, handler); return {dispose() {}};},
+      async executeCommand(id, uri) {diagnoses.push([id, uri.fsPath]);}},
+    window: {
+      async showQuickPick(items) {return items.find(item => item.label === selected || item.value === 'refresh-runtime');},
+      async showWarningMessage(message, options, button) {
+        if (options?.modal) confirmations.push(options.detail);
+        if (closeFolder) vscode.workspace.workspaceFolders = [];
+        return confirm ? button : undefined;
+      },
+      showErrorMessage(message) {errors.push(message);}, showInformationMessage(message) {messages.push(message);}
+    }
+  };
+  const load = Module._load;
+  let register;
+  try {
+    Module._load = function(name, parent, main) {return name === 'vscode' ? vscode : load.call(this, name, parent, main);};
+    register = require('../src/mcpManagement.ts').registerMcpManagement;
+  } finally { Module._load = load; }
+  const previous = process.env.REVISION_REQUEST_MCP_CONFIG;
+  process.env.REVISION_REQUEST_MCP_CONFIG = filename;
+  t.after(() => {
+    if (previous === undefined) delete process.env.REVISION_REQUEST_MCP_CONFIG;
+    else process.env.REVISION_REQUEST_MCP_CONFIG = previous;
+  });
+  register({subscriptions: []}, async uri => ({json: configuration(uri.fsPath)}));
+  const invoke = id => commands.get('revisionRequest.' + id)();
+  await invoke('connectToCodex');
+  assert.equal((await configurationSnapshot(filename)).entry, undefined, 'Dismissed confirmation must not connect.');
+  confirm = true;
+  vscode.workspace.isTrusted = false; await invoke('connectToCodex');
+  assert.match(errors.shift(), /trusted/);
+  assert.equal((await configurationSnapshot(filename)).entry, undefined);
+  vscode.workspace.isTrusted = true; closeFolder = true;
+  await invoke('connectToCodex');
+  assert.match(errors.shift(), /no longer open/);
+  assert.equal((await configurationSnapshot(filename)).entry, undefined);
+  closeFolder = false; vscode.workspace.workspaceFolders = folders;
+  await invoke('connectToCodex');
+  assert.deepEqual((await readConfiguration(filename)).workspaces, [originalWorkspace]);
+  selected = other; await invoke('connectToCodex');
+  assert.match(confirmations.at(-1), /multi-workspace support/);
+  assert.deepEqual((await readConfiguration(filename)).workspaces, [originalWorkspace, other]);
+  const before = await fs.readFile(filename);
+  await invoke('checkMcpCompatibility');
+  assert.deepEqual(diagnoses, [['revisionRequest.diagnoseMcp', other]]);
+  assert.deepEqual(await fs.readFile(filename), before);
+  await invoke('manageMcpWorkspaces');
+  assert.deepEqual(await fs.readFile(filename), before);
+  confirm = false; await invoke('removeMcpWorkspace');
+  assert.deepEqual(await fs.readFile(filename), before);
+  confirm = true; selected = originalWorkspace; await invoke('removeMcpWorkspace');
+  assert.deepEqual((await readConfiguration(filename)).workspaces, [other]);
+  selected = other; await invoke('removeMcpWorkspace');
+  assert.equal((await configurationSnapshot(filename)).entry, undefined);
+  assert.match(confirmations.at(-1), /last registration/);
+  assert.ok(confirmations.every(detail => detail.includes(filename)));
+  assert.deepEqual(errors, []);
 });

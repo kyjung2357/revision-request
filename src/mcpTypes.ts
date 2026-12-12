@@ -3,11 +3,12 @@ export const BRIDGE_PROTOCOL = 1;
 export const BRIDGE_MAX_BYTES = 32 * 1024 * 1024;
 export const BRIDGE_METHODS = [
   'capabilities', 'client_status', 'read_target', 'create_request', 'create_request_from_files', 'list_requests',
-  'get_request_status', 'open_preview', 'decide', 'undo'
+  'get_request_status', 'open_preview', 'decide', 'undo',
+  'validate_request', 'get_request', 'update_request', 'search_target'
 ] as const;
 export type BridgeMethod = typeof BRIDGE_METHODS[number];
 export interface McpWorkspace { uri: string; name: string }
-export type McpHandler = (method: BridgeMethod, args: Record<string, unknown>, workspaceUri: string) => Promise<unknown>;
+export type McpHandler = (method: BridgeMethod, args: Record<string, unknown>, workspaceUri: string, signal?: AbortSignal) => Promise<unknown>;
 export interface BridgeManifest {
   version: 1;
   instanceId: string;
@@ -17,6 +18,7 @@ export interface BridgeManifest {
   workspaces: McpWorkspace[];
 }
 export interface BridgeRequest {
+  deadlineMs?: number;
   id: string;
   version: 1;
   instanceId: string;
@@ -46,15 +48,7 @@ export interface McpCapabilities {
   allowAgentDecisions: boolean;
   workspaceUri: string;
 }
-export interface McpCreateArgs {
-  path: string;
-  expectedHash: string;
-  after: string;
-  clientRequestId: string;
-  title?: string;
-  reason?: string;
-  explanations?: { line: number; text: string }[];
-}
+export type PendingEntry = Omit<import('./request').RequestEntry, 'status'> & {entryIndex?: number};
 export interface McpStatus {
   requestId: string;
   requestPath: string;
@@ -70,6 +64,8 @@ export interface McpStatus {
   completedAt?: string;
   targetHash?: string;
   hunks: { id: string; oldStart: number; newStart: number; oldLines: number; newLines: number;
+    entryIndex?: number; originalLine?: number; operation?: 'insert' | 'delete' | 'replace';
+    originalLineCount?: number; proposedLineCount?: number; editedInReview?: true; hasReason?: boolean;
     decision: 'pending' | 'accepted' | 'ignored'; explanation?: string; conflict?: string; undoBlocked?: string }[];
 }
 export class McpBridgeError extends Error {

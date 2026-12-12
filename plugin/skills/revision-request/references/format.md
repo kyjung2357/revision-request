@@ -8,6 +8,22 @@ Keep one `.rr` per original file in a workspace. Before proposing changes, check
 
 If a request already exists, tell the user its path and ask whether to keep it or revise that same request. Wait for their answer before changing anything. If several already exist, list their paths and ask which one to keep. Creating a numbered copy, moving the request aside, overwriting it, or deleting it on your own bypasses this rule.
 
+## Explain a change
+
+Use the optional `reason` on each entry for the explanation shown in **⋯ → Show change explanation**. Write a short, specific reason in the user’s language when the change would otherwise be hard to judge. An assumption, a corrected edge case, or a consequence often helps. **When the user asks for explanations, provide one for each change in scope.** Omit it or use `""` for an obvious edit that needs no explanation.
+
+Keep review explanations out of source comments, including LaTeX `%` comments. Only the proposed file contents belong in `after`. For example, the reason below explains a mathematical error without adding any prose to the Python file.
+
+```json
+{
+  "line": 2,
+  "before": "x + x",
+  "after": "x * x",
+  "reason": "Doubling x gives 6 when x is 3. The square must be 9.",
+  "status": "pending"
+}
+```
+
 ## Structure
 
 ```json
@@ -35,12 +51,14 @@ If a request already exists, tell the user its path and ask whether to keep it o
 
 - `path`: a relative path using `/`, based on the VS Code workspace folder containing the request. The same base applies even when the request is in a subfolder. The target file must already exist inside that workspace; files inside `.git` are not allowed.
 - `time`: creation time in ISO 8601 with a timezone. Request creation tools add it automatically. For a hand-written request without `time`, the extension fills it from the request file's creation time when reviewed. Existing timestamps are preserved.
-- `request`: an array of atomic revision entries, each reviewed with Accept or Ignore. Use the smallest independently reviewable change; consecutive lines alone are not a reason to merge entries. An empty array is valid.
+- `request`: an array of atomic revision entries, each reviewed with Accept or Ignore. Use the smallest independently reviewable change; consecutive lines alone are not a reason to merge entries. The saved format allows an empty array. MCP creation requires a nonempty proposal. MCP amendments require a live request and at least one pending change after the update.
 - `line`: required, **1-based first line in the original file when the request was created**. Accepting other entries does not change this number.
 - `before`: exact text to replace, or `null` to insert. It begins in the specified original line and may span consecutive lines separated by LF (`\n` in JSON). It must match uniquely, including spaces and tabs. The first and last lines may be fragments; intervening lines must be complete. Unmatched text before and after the block is preserved.
 - `after`: replacement text or an LF-separated block, preserving unchanged text within the affected lines of `before`, or `null` to delete the complete original block.
-- `reason`: optional explanation shown by **Show change explanation** in the entry's **⋯** menu. Omit it or use `""` when an explanation is unnecessary; this item is then disabled. The popover heading is **Why**. The menu remains available for other supported actions.
+- `reason` is optional plain text up to 50,000 UTF-8 bytes. An absent, empty or whitespace-only reason leaves the explanation action disabled on a pending entry. The popover heading is **Why**.
 - `status`: required; exactly `pending`, `ignored`, or `accepted`. Creation tools always write `pending`.
+
+When submitting entries through MCP, leave out `time` and `status`. The server supplies both. The zero-based `entryIndex` returned by `rr_get_request` only identifies an entry within that revision. Keep it out of the saved file. For explanation-only changes to pending entries use `rr_update_request` with `reasons: [{entryIndex, reason}]`. Omit `reason` on a text replacement to keep the current explanation, or supply `""` to clear it. Read the new request ID and revision after an update.
 
 LF (`\n`) separates logical lines inside `before` and `after`; CR (`\r`) is rejected, including CRLF. Use LF in the request even when the saved file uses CRLF. The extension preserves saved line endings and the BOM separately. A non-null `before` with N LF separators consumes N + 1 consecutive original lines.
 
@@ -78,9 +96,9 @@ Keep whole structural cell additions and deletions atomic, including the JSON pu
 
 Accepting, ignoring, or undoing an individual source change may split an eligible multiline replacement into separate stored entries when its physical JSON source-string lines are independently applicable. The split and decision are saved together, preserving the raw proposed result and all other statuses. Opening the preview never splits entries.
 
-Independently mapped source-line entries have their own **Accept**, **Ignore**, and **Undo** controls. **Accept all in this cell** and **Ignore all in this cell** decide only that cell's remaining pending changes; accepted and ignored decisions remain unchanged. Inseparable entries spanning multiple changed cells link their decisions. See [notebook review](REVIEW_ACTIONS.md#notebook-review).
+Independently mapped source-line entries have their own **Accept**, **Ignore**, and **Undo** controls. **Accept all in this cell** and **Ignore all in this cell** decide only that cell's remaining pending changes; accepted and ignored decisions remain unchanged. Inseparable entries spanning multiple changed cells link their decisions. See [notebook review](https://github.com/kyjung2357/revision-request/blob/main/docs/REVIEW_ACTIONS.md#notebook-review).
 
-Before writing, the extension checks the latest verified source and the selected entry. In an existing local review, saved manual edits outside pending blocks are preserved, and current positions are tracked separately: the original `line`, `before`, and `after` fields are not rewritten to follow those edits. A conflicting pending entry cannot be accepted; a manually changed resolved entry cannot be undone. These local conflict and position records are not new JSON fields. See [external edits during review](REVIEW_ACTIONS.md#edit-the-original-during-review).
+Before writing, the extension checks the latest verified source and the selected entry. In an existing local review, saved manual edits outside pending blocks are preserved, and current positions are tracked separately: the original `line`, `before`, and `after` fields are not rewritten to follow those edits. A conflicting pending entry cannot be accepted; a manually changed resolved entry cannot be undone. These local conflict and position records are not new JSON fields. See [external edits during review](https://github.com/kyjung2357/revision-request/blob/main/docs/REVIEW_ACTIONS.md#edit-the-original-during-review).
 
 Opening a request never silently repairs the original. Without a prior local review record, the extension retains exact line and fragment validation and does not relocate a mismatched request automatically. This format does not contain a full-source hash, so matching its fragments is not proof that every unrelated line is identical to the creation source. Reopening accepted multiline replacements, replacements with empty `after`, or deletions requires the saved baseline; the extension does not guess their original line endings. Proposals that would merge separate CR and LF separators are rejected. A retained or imported request that cannot be verified cannot authorize source changes or establish completed review.
 

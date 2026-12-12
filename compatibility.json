@@ -3,6 +3,11 @@
     "multiline-blocks",
     "optional-reasons",
     "null-insert-delete",
-    "multi-workspace-routing"
+    "multi-workspace-routing",
+    "target-ranges",
+    "proposal-validation",
+    "pending-amendments",
+    "request-summaries",
+    "reason-updates"
   ]
 }

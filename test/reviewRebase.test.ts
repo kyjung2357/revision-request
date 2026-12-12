@@ -135,6 +135,29 @@ test('accepted nonterminated EOF additions own their separator for Undo and disp
   assert.equal(undo(tracked, ids[0]!).text, 'old');
 });
 
+test('an EOF append cannot reuse its separator after the last newline changes', () => {
+  for (const prefix of ['', '\uFEFF']) {
+    for (const [old, saved] of [['first\n', 'first'], ['first\r\n', 'first'], ['first', 'first\n'],
+      ['first', 'first\r\n'], ['first', '']] as const) {
+      const {tracked, ids} = fixture(prefix + old, [entry(2, null, 'add')]);
+      const result = rebaseTrackedReview(tracked, prefix + saved);
+      assert.ok(result.entries[0]!.conflict);
+      assert.throws(() => accept(result, ids[0]!), /original changed|ambiguous/);
+      assert.equal(transitionTrackedReview(result, {[ids[0]!]: 'ignored'}).text, prefix + saved);
+    }
+  }
+  const {tracked, ids} = fixture('first', [entry(2, null, 'add')]);
+  assert.equal(accept(rebaseTrackedReview(tracked, 'edited'), ids[0]!).text, 'edited\nadd');
+});
+
+test('removing a final separator blocks Undo of the removed row without blocking other decisions', () => {
+  const {tracked, ids} = fixture('head\r\nfirst\r\nremoved', [entry(1, 'head', 'HEAD'), entry(3, 'removed', null, 'accepted')]);
+  const result = rebaseTrackedReview(tracked, 'head\r\nfirst');
+  assert.ok(result.entries[1]!.undoBlocked);
+  assert.throws(() => undo(result, ids[1]!), /Undo/);
+  assert.equal(accept(result, ids[0]!).text, 'HEAD\r\nfirst');
+});
+
 test('empty-source insertion conflicts if the user fills the source first', () => {
   const {tracked, ids} = fixture('', [entry(1, null, '')]);
   const result = rebaseTrackedReview(tracked, 'manual');
