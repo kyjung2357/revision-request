@@ -15,10 +15,32 @@ export function createReviewPdfViewHtml(webview: vscode.Webview, extensionUri: v
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}' ${source} 'wasm-unsafe-eval'; worker-src ${source} blob:; style-src ${source} 'unsafe-inline'; font-src ${source} blob: data:; img-src ${source} blob: data:; connect-src ${source};">
 <link rel="stylesheet" href="${asset('media','pdf-review.css')}"><title>PDF Review</title></head>
 <body data-pdf-module="${asset(pdfRoot,'pdfjs','pdf.mjs')}" data-pdf-worker="${asset(pdfRoot,'pdfjs','pdf.worker.mjs')}" data-pdf-assets="${asset(pdfRoot,'pdfjs')}/">
-<header class="viewer-toolbar"><span id="filename" class="filename">PDF review</span>
-<div class="navigation"><button id="previous-page" type="button" title="Previous page" aria-label="Previous page">‹</button><input id="page-number" type="number" min="1" value="1" aria-label="Page number"><span id="page-count">/ —</span><button id="next-page" type="button" title="Next page" aria-label="Next page">›</button>
-<button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out">−</button><button id="zoom-fit" type="button" title="Fit page width">Fit width</button><button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in">+</button></div>
-<span id="save-status" role="status" aria-live="polite">Loading PDF…</span></header>
+<header class="viewer-toolbar">
+ <span id="filename" class="filename">PDF review</span>
+ <span id="fit-warning" role="alert" hidden>Could not fit every page. Try Fit width.</span>
+ <span id="save-status" role="status" aria-live="polite">Loading PDF…</span>
+ <nav class="navigation" aria-label="PDF controls">
+  <div class="page-nav" role="group" aria-label="Pages">
+   <button id="previous-page" type="button" title="Previous page" aria-label="Previous page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3.5-4.5 4.5 4.5 4.5"/></svg></button>
+   <input id="page-number" type="number" min="1" value="1" aria-label="Page number">
+   <span id="page-count">/ —</span>
+   <button id="next-page" type="button" title="Next page" aria-label="Next page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3.5 4.5 4.5-4.5 4.5"/></svg></button>
+  </div>
+  <div class="zoom-nav" role="group" aria-label="Zoom">
+   <button id="zoom-out" type="button" title="Zoom out" aria-label="Zoom out"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
+   <span id="zoom-value" aria-label="Zoom level">100%</span>
+   <button id="zoom-in" type="button" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M8 3v10"/></svg></button>
+  </div>
+  <div class="fit-nav" role="group" aria-label="Fit options">
+   <button id="zoom-fit" type="button" title="Fit the first page width" aria-label="Fit width" aria-pressed="true">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3v10m13-10v10M4 8h8m-6-2L4 8l2 2m4-4 2 2-2 2"/></svg><span>Fit width</span>
+   </button>
+   <button id="zoom-review" type="button" title="Fit the widest page including review controls" aria-label="Fit review" aria-pressed="false">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M9.5 3v10M4 6h3M4 9h2M12 6h.1M12 9h.1"/></svg><span>Fit review</span>
+   </button>
+  </div>
+ </nav>
+</header>
 <div id="error-bar" class="error-bar" hidden><span id="error-message" role="alert"></span><button id="retry-save" type="button" hidden>Retry save</button><button id="reload-pdf" type="button">Reload saved PDF</button></div>
 <main id="pages" aria-label="PDF review pages" tabindex="-1"></main>
 <div id="review-menu" class="review-menu" role="menu" hidden></div>

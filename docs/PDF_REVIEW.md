@@ -9,7 +9,16 @@ A LaTeX request can be shared as a standalone `.tex.rr.pdf`. The PDF contains re
 3. Replace your companion with the returned file, then click **Import review from PDF**. The extension immediately applies accepted entries to the original and saves accepted/ignored statuses in `.rr`. Undecided entries remain pending; the review does not have to be complete. Import waits for any pending saves in the built-in PDF viewer.
 4. Continue reviewing and import again when needed. The same choices are not applied twice. Changed PDF choices can update an earlier import while the source and request still match that import; unrelated local edits block application. When no pending entries remain, the usual completion cleanup is offered.
 
-In VS Code, use **Open PDF review** for the built-in viewer. Use the mouse wheel to scroll up or down. Hold Ctrl while rolling the wheel to zoom in or out at the pointer. The scrollbar and page controls also navigate the document. Each choice is saved to the PDF automatically, with **Saving…**, **Saved**, or a visible failure and retry control. Wait for **Saved** before sharing the file. Accept/Ignore, explanations, and **Accept all up to here** work without executing PDF JavaScript. Saving PDF choices alone does not modify the TeX source; **Import review from PDF** applies them. Merely opening the request or replacing its PDF never imports decisions.
+In VS Code, use **Open PDF review** for the built-in viewer. Use the page field or arrows to navigate. Scroll with the wheel and hold Ctrl while scrolling to zoom at the pointer. The toolbar shows the current zoom level.
+
+- **Fit width** uses the width of the first page. Wider review pages may require horizontal scrolling.
+- **Fit review** fits the widest page, including the right-hand controls and any additional space for long equations. The viewer reads the page sizes on demand and keeps this setting when you resize the pane. Zooming manually leaves either fit mode.
+
+The viewer draws visible pages at up to twice the physical display resolution on each axis, with a limit of 12 million pixels per page. During rapid wheel zoom it scales the current image, then redraws at the new resolution. These display settings leave the exported PDF unchanged.
+
+Each choice is saved to the PDF automatically. Wait for **Saving…** to disappear before sharing the file. If saving fails, the viewer displays an error and offers **Retry save** when recovery is possible. Accept/Ignore, explanations, and **Accept all up to here** work without executing PDF JavaScript. Saving PDF choices leaves the TeX source unchanged. **Import review from PDF** applies them. Merely opening the request or replacing its PDF never imports decisions.
+
+The request preview shows PDF status below the buttons. If the PDF is out of date or an action fails, the error replaces the availability hint and any previous review counts. Follow the error message before importing again.
 
 During generation, the **Generate PDF from RR** button shows a spinner. The toolbar reports the current stage and elapsed time, then shows whether the PDF was created, cancelled, or failed. It stays visible while LaTeX is compiling; generation does not have a reliable percentage estimate.
 

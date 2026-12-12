@@ -272,6 +272,5 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .pdf-generation-failed { color: var(--vscode-errorForeground, #f48771); }
 @keyframes pdf-generation-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .pdf-generation-spinner { animation: none; } }
-.pdf-review-summary { color: var(--rr-muted); font-size: 11px; }
 .pdf-review-message { flex-basis: 100%; overflow-wrap: anywhere; font-size: 11px; color: var(--rr-muted); }
 .pdf-review-error { color: var(--vscode-errorForeground, #f48771); }

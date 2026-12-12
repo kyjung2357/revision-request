@@ -1,6 +1,6 @@
 # Connect an agent through MCP
 
-Revision Request 0.5.0 runs a local MCP adapter over stdio. The adapter talks to the extension in an open, trusted VS Code window. An agent can read saved text and create or amend a `.rr` proposal. The original stays unchanged until a reviewer applies a change. Agent decision tools are disabled by default.
+Revision Request 1.0.0 runs a local MCP adapter over stdio. The adapter talks to the extension in an open, trusted VS Code window. An agent can read saved text and create or amend a `.rr` proposal. The original stays unchanged until a reviewer applies a change. Agent decision tools are disabled by default.
 
 ## Start here
 
@@ -94,7 +94,7 @@ The VS Code report shows the last client activity it observed. Only a call from 
 A saved registration and a live window record have different lifetimes. Older adapters through 0.4.6 looked at only the first 128 window records. After many restarts, leftover records could hide a running window even when the saved folder and URI were correct.
 
 1. Keep the existing registration. In the intended trusted window run **Revision Request: Diagnose MCP Connection**. A successful local probe alongside a failed client check is a reason to check the adapter version and route.
-2. In 0.5.0 the adapter checks beyond the old cutoff. The extension waits for its window record to be removed during shutdown and clears valid records from exited processes at startup. Updating the extension and reloading the window activates the new host. Reconnect the client to load its refreshed adapter.
+2. Starting with 0.5.0, the adapter checks beyond the old cutoff. The extension waits for its window record to be removed during shutdown and clears valid records from exited processes at startup. Updating the extension and reloading the window activates the new host. Reconnect the client to load its refreshed adapter.
 3. If a running window has lost its registration record, use **Revision Request: Copy MCP Configuration** in that window. This republishes the current workspace list. If the saved paths already match, keep the existing client settings. Run the discovery, diagnosis and request-list checks again.
 
 Do not delete the shared registry, add another copy of the project or change review permissions to resolve discovery failures.
@@ -395,7 +395,7 @@ Each original is an existing regular UTF-8 text file up to 5 MiB. Each fragment 
 
 ## Release checks
 
-Label local development builds with the target version and a `-dev` suffix, for example `0.5.0-dev`. Keep those builds separate from the release artifacts. The release VSIX, plugin ZIP and their manifests all use the plain release version, for example `0.5.0`.
+Label local development builds with the target version and a `-dev` suffix, for example `1.0.0-dev`. Keep those builds separate from the release artifacts. The release VSIX, plugin ZIP and their manifests all use the plain release version, for example `1.0.0`.
 
 The extension and plugin share the format guide, schema, feature names and version. Authors edit `docs/FORMAT.md`, `schemas/revision-request.schema.json`, `compatibility.json` and `package.json`. Run `npm run sync:plugin` to refresh the generated plugin copies and `npm run check:plugin` to verify synchronization.
 

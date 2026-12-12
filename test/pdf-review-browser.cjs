@@ -30,7 +30,13 @@ async function fixture(){
  page.drawText('Revision Request PDF autosave',{x:30,y:465,size:16,font});
  for(let i=0;i<3;i++)page.drawText('Original and revised source line '+(i+1),{x:30,y:400-i*35,size:11,font});
  pdf.addPage([400,500]).drawText('Second page stays readable.',{x:30,y:440,size:12,font});
- for(let number=3;number<12;number++)pdf.addPage([400,500]);
+ for(let number=3;number<12;number++){
+  const sheet=pdf.addPage([number===8?730:400,500]);
+  if(number===8){
+   sheet.drawText('The widest page starts here.',{x:18,y:452,size:14,font});
+   sheet.drawText('End of page 8',{x:626,y:452,size:12,font});
+  }
+ }
  pdf.addPage([300,750]).drawText('Last page uses a different paper size.',{x:10,y:710,size:12,font});
  return createPortableReviewPdf(await pdf.save(),manifest,manifest.entries.map((e,i)=>({entryId:e.id,page:0,x:30,y:400-i*35})));
 }
@@ -121,10 +127,117 @@ async function startBrowser(){
 async function click(selector){const r=await cdp.eval('(() => {const n=document.querySelector('+JSON.stringify(selector)+');n.scrollIntoView({block:"nearest"});const r=n.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()');await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...r});await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...r});}
 const control=(id,value)=>'.pdf-control[data-entry-id="'+id+'"][data-decision="'+value+'"]';
 async function capture(name){const result=await cdp.send('Page.captureScreenshot',{format:'png'});await fs.writeFile(path.join(runDir,name+'.png'),Buffer.from(result.data,'base64'));}
-async function saved(){await poll('document.getElementById("save-status").textContent==="Saved"');return(await store.load(filename)).review.decisions;}
+const idle='document.getElementById("save-status").hidden && document.getElementById("save-status").textContent===""';
+async function saved(){await poll(idle);return(await store.load(filename)).review.decisions;}
+const setScreen=(width,dpr=1)=>cdp.send('Emulation.setDeviceMetricsOverride',{width,height:850,deviceScaleFactor:dpr,mobile:false});
+async function readRaster(){
+ return cdp.eval('('+(()=>{
+  const page=document.querySelector('.pdf-page'),canvas=page.querySelector('canvas'),box=page.getBoundingClientRect();
+  const view=canvas.getBoundingClientRect();
+  const controls=[...page.querySelectorAll('.pdf-control')].map(node=>{
+   const r=node.getBoundingClientRect();
+   return {id:node.dataset.entryId,action:node.dataset.decision||'more',x:(r.x-box.x)/box.width,y:(r.y-box.y)/box.height,
+    width:r.width/box.width,height:r.height/box.height};
+  });
+  return {width:canvas.width,height:canvas.height,cssWidth:view.width,cssHeight:view.height,dpr:devicePixelRatio,
+   aligned:Math.abs(view.width-box.width)<1&&Math.abs(view.height-box.height)<1,
+   count:page.querySelectorAll('canvas').length,zoom:document.getElementById('zoom-value').textContent,controls};
+ }).toString()+')()');
+}
+function checkControlPositions(before,after){
+ assert.ok(after.aligned,'The displayed canvas covers the same area as the overlay');
+ assert.equal(after.controls.length,9);
+ for(const [i,button] of after.controls.entries()){
+  const previous=before.controls[i];
+  assert.equal(button.id,previous.id);
+  assert.equal(button.action,previous.action);
+  for(const key of ['x','y','width','height'])assert.ok(Math.abs(button[key]-previous[key])<.001,'Control '+key+' remains aligned with PDF content');
+ }
+}
+async function waitForNewRaster(change){
+ await cdp.eval('window.__previousCanvas=document.querySelector(".pdf-page canvas");void 0');
+ await change();
+ await poll('!window.__previousCanvas.isConnected && !!document.querySelector(".pdf-page canvas")');
+ await cdp.eval('delete window.__previousCanvas');
+ return readRaster();
+}
+async function checkRasterDensity(){
+ // Use a manual zoom level so moving between monitors cannot also change the fit scale.
+ const initial=await waitForNewRaster(()=>click('#zoom-out'));
+ assert.equal(initial.dpr,1);
+ assert.match(initial.zoom,/^\d+%$/);
+ assert.equal(await cdp.eval('document.querySelectorAll("#zoom-fit[aria-pressed=true],#zoom-review[aria-pressed=true]").length'),0);
+ let current=initial;
+ for(const dpr of [1,1.25,1]){
+  if(current.dpr!==dpr)current=await waitForNewRaster(async()=>{
+   await setScreen(1100,dpr);
+   // CDP changes devicePixelRatio without reliably firing a display-change event.
+   // Keep the same CSS dimensions and notify the viewer as a host resize would.
+   await cdp.eval('window.dispatchEvent(new Event("resize"))');
+  });
+  assert.equal(current.dpr,dpr);
+  assert.equal(current.count,1);
+  assert.equal(current.zoom,initial.zoom);
+  for(const dimension of ['Width','Height']){
+   const css=current['css'+dimension];
+   assert.ok(Math.abs(css-initial['css'+dimension])<1,'Changing monitors preserves CSS page size');
+   assert.ok(Math.abs(current[dimension.toLowerCase()]-css*dpr*2)<=2,'Text is sampled at twice the physical resolution on ordinary screens');
+  }
+  checkControlPositions(initial,current);
+ }
+ await waitForNewRaster(()=>click('#zoom-fit'));
+ results.push('PDF text uses a high-resolution canvas at 1x and 1.25x. A monitor change alone repaints without moving review controls.');
+}
+async function checkFitReview(){
+ const toolbar=await cdp.eval('('+(()=>{
+  const input=document.getElementById('page-number'),style=getComputedStyle(input);
+  return {center:style.textAlign,spinner:input.type==='number'&&!['none','textfield'].includes(style.appearance),
+   zoom:[...document.getElementById('zoom-value').parentElement.children].map(node=>node.id),
+   width:document.getElementById('zoom-fit').textContent.trim(),review:document.getElementById('zoom-review').textContent.trim()};
+ }).toString()+')()');
+ assert.deepEqual(toolbar,{center:'center',spinner:false,zoom:['zoom-out','zoom-value','zoom-in'],width:'Fit width',review:'Fit review'});
+ const pageWidth=number=>'document.querySelector(\'[data-page-number="'+number+'"]\').getBoundingClientRect().width';
+ const available='(document.getElementById("pages").clientWidth-32)';
+ const selected='document.getElementById("zoom-review").getAttribute("aria-pressed")==="true"';
+ const fits=async()=>{
+  await poll(selected+' && !document.getElementById("zoom-review").hasAttribute("aria-busy") && Math.abs('+pageWidth(8)+'-'+available+')<2');
+  assert.equal(await cdp.eval('document.getElementById("zoom-fit").getAttribute("aria-pressed")'),'false');
+  assert.equal(await cdp.eval('document.getElementById("zoom-value").textContent'),Math.round(await cdp.eval(available) / 730 * 100)+'%');
+  assert.ok(await cdp.eval('document.getElementById("pages").scrollWidth<=document.getElementById("pages").clientWidth+1'));
+  assert.ok(await cdp.eval(pageWidth(1)+'<'+pageWidth(8)+'*.8'),'The first review page stays narrower than the widest page');
+ };
+ const jump=async number=>{
+  await cdp.eval('document.getElementById("page-number").value="'+number+'";document.getElementById("page-number").dispatchEvent(new Event("change"))');
+  await poll('document.getElementById("page-number").value==="'+number+'" && !!document.querySelector(\'[data-page-number="'+number+'"] canvas\')');
+ };
+ await click('#zoom-review');
+ await fits();
+ await jump(8);
+ await fits();
+ await setScreen(840);
+ await fits();
+ await poll('Math.abs(document.querySelector(\'[data-page-number="8"] canvas\').width-2*'+available+')<=2');
+ await capture('fit-review');
+ // A narrow split pane may require less than the ordinary 25% zoom floor.
+ await setScreen(210);
+ await fits();
+ const small=await cdp.eval(pageWidth(8));
+ assert.ok(small/730<.25);
+ assert.equal(await cdp.eval('document.getElementById("zoom-out").disabled'),true);
+ await cdp.eval('document.getElementById("pages").dispatchEvent(new WheelEvent("wheel",{ctrlKey:true,deltaY:100,bubbles:true,cancelable:true}))');
+ await pause(150);
+ await fits();
+ assert.equal(await cdp.eval(pageWidth(8)),small,'A zoom-out below 25% must never enlarge the review');
+ await setScreen(1100);
+ await fits();
+ await jump(1);
+ await waitForNewRaster(()=>click('#zoom-fit'));
+ await poll('!('+selected+') && document.getElementById("zoom-fit").getAttribute("aria-pressed")==="true" && Math.abs('+pageWidth(1)+'-'+available+')<2');
+ results.push('Fit review includes a distant wider page, survives resizing and returns to Fit width. Page numbers are centered without native spinners.');
+}
 async function checkWheelZoom(){
  const page='document.querySelector(".pdf-page")';
- const read=()=>cdp.eval('(()=>{const r='+page+'.getBoundingClientRect(),b=document.querySelector(".pdf-control").getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,control:(b.left-r.left)/r.width,label:document.getElementById("zoom-fit").textContent,viewport:visualViewport.scale,top:document.getElementById("pages").scrollTop};})()');
+ const read=()=>cdp.eval('(()=>{const r='+page+'.getBoundingClientRect(),b=document.querySelector(".pdf-control").getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,control:(b.left-r.left)/r.width,label:document.getElementById("zoom-value").textContent,viewport:visualViewport.scale,top:document.getElementById("pages").scrollTop};})()');
  let previous=await read();
  const x=Math.round(previous.x+previous.w/2),y=Math.round(previous.y+200);
  for(const delta of [140,-140]){
@@ -152,9 +265,15 @@ async function checkWheelZoom(){
   assert.equal(now.viewport,previous.viewport,'Ctrl+wheel does not zoom the surrounding webview');
   previous=now;
  }
- const burst=await cdp.eval('(async()=>{const page='+page+',canvas=page.querySelector("canvas"),start=page.clientWidth;for(let i=0;i<24;i++)page.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:-3,deltaMode:1,ctrlKey:true,clientX:'+x+',clientY:'+y+'}));await new Promise(requestAnimationFrame);return {same:canvas===page.querySelector("canvas"),larger:page.clientWidth>start,label:document.getElementById("zoom-fit").textContent};})()');
+ const beforeBurst=await readRaster();
+ const burst=await cdp.eval('(async()=>{const page='+page+',canvas=page.querySelector("canvas"),start=page.clientWidth;for(let i=0;i<24;i++)page.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:-3,deltaMode:1,ctrlKey:true,clientX:'+x+',clientY:'+y+'}));await new Promise(requestAnimationFrame);return {same:canvas===page.querySelector("canvas"),larger:page.clientWidth>start,label:document.getElementById("zoom-value").textContent};})()');
  assert.deepEqual(burst,{same:true,larger:true,label:'400%'});
- await poll(page+'.querySelector("canvas").width>='+page+'.clientWidth');
+ await poll(page+'.querySelector("canvas").width*'+page+'.querySelector("canvas").height>11900000');
+ const large=await readRaster();
+ assert.equal(large.count,1);
+ assert.ok(large.width*large.height<=12000000,'400% zoom respects the 12 MP limit per page');
+ assert.ok(Math.abs(large.width/large.cssWidth-large.height/large.cssHeight)<.002,'The pixel cap preserves aspect ratio');
+ checkControlPositions(beforeBurst,large);
  await cdp.eval('document.getElementById("pages").scrollLeft=220');
  const wide=await read(),offCenterX=260;
  await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',x:offCenterX,y,deltaX:0,deltaY:90,modifiers:2});
@@ -162,16 +281,20 @@ async function checkWheelZoom(){
  const narrower=await read();
  assert.ok(Math.abs(narrower.x+(offCenterX-wide.x)*narrower.w/wide.w-offCenterX)<2,'Zoom keeps the horizontal anchor on an overflowing page');
  await cdp.eval('for(let i=0;i<40;i++)'+page+'.dispatchEvent(new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:1,deltaMode:2,ctrlKey:true,clientX:'+x+',clientY:'+y+'}))');
- await poll('document.getElementById("zoom-fit").textContent==="25%"');
- await click('#zoom-fit');await poll('document.getElementById("zoom-fit").textContent==="Fit width"');
+ await poll('document.getElementById("zoom-value").textContent==="25%"');
+ await click('#zoom-fit');await poll('document.getElementById("zoom-fit").getAttribute("aria-pressed")==="true"');
  results.push('Ctrl+wheel zooms the PDF under the pointer, preserves review controls and coalesces wheel bursts within 25–400%; Shift/Alt combinations pass through.');
 }
 async function main(){
  await fs.mkdir(runDir,{recursive:true});await fs.writeFile(filename,await fixture());await startServer();await setupEditor();await startBrowser();
  assert.equal(await cdp.eval('typeof window.RRReviewMenu'),'undefined');assert.equal(await cdp.eval('window.__xss'),0);
  await capture('initial');results.push('Production PDF.js renders PDF pages and bounded RR controls without executing embedded scripts.');
+ await poll(idle);
+ await checkRasterDensity();
  await checkWheelZoom();
+ await checkFitReview();
  await click(control('entry0','accepted'));assert.equal(await cdp.eval('document.getElementById("save-status").textContent'),'Saving…');
+ assert.equal(await cdp.eval('document.getElementById("save-status").hidden'),false);
  assert.equal((await saved()).entry0,'accepted');results.push('Actual Accept pointer click automatically saves canonical PDF fields on disk.');
  const dispatched=await cdp.eval('(() => {const start=window.__messages.length;document.querySelector('+JSON.stringify(control('entry0','ignored'))+').click();document.querySelector('+JSON.stringify(control('entry1','accepted'))+').click();document.querySelector('+JSON.stringify(control('entry2','ignored'))+').click();window.dispatchEvent(new MessageEvent("message",{data:{type:"flush",requestId:"import-waits"}}));return window.__messages.slice(start).filter(m=>m.type==="saveDecision");})()');
  assert.equal(dispatched.length,3,'Every choice leaves the webview before any save can be acknowledged or the tab can close');
@@ -186,6 +309,7 @@ async function main(){
  await click(control('entry0','ignored'));assert.equal((await saved()).entry0,'pending');
  await click('.more-control[data-entry-id="entry1"]');await click('.review-menu button:last-child');assert.deepEqual(await saved(),{entry0:'accepted',entry1:'accepted',entry2:'ignored'});results.push('Selected choice can reset to pending; Why and Accept up to here work without PDF JavaScript.');
  failSave=true;await click(control('entry0','ignored'));await poll('document.getElementById("save-status").textContent==="Not saved"');
+ assert.equal(await cdp.eval('document.getElementById("save-status").hidden'),false);
  assert.equal((await store.load(filename)).review.decisions.entry0,'accepted');assert.equal(await cdp.eval('document.querySelector("#error-bar img")'),null);
  await cdp.eval('window.dispatchEvent(new MessageEvent("message",{data:{type:"flush",requestId:"failed-import"}}))');
  await poll('window.__messages.some(m=>m.type==="flushed"&&m.requestId==="failed-import"&&!m.ok)');await capture('failed');

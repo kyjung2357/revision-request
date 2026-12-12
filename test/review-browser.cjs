@@ -3915,7 +3915,14 @@ async function runPdfReviewTests(width) {
         await event({type:'pdfGenerationResult',outcome,error:outcome==='failed'?'Compiler failed.':undefined});
         await set({...pdf,available:true,...(outcome==='failed'?{error:'Compiler failed. <img src=x onerror=window.__xss=99>'}:{})});
         assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-spinner").hidden'),true);
-        assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status").textContent'),'PDF generation '+outcome+'.');
+        if (outcome === 'failed') {
+          assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status").hidden'),true);
+          assert.match(await cdp.evaluate('document.querySelector(".pdf-review-error").textContent'),/Compiler failed/);
+          assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-summary")'),null);
+        } else {
+          assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status").textContent'),'PDF generation cancelled.');
+          assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-summary").hidden'),true);
+        }
         assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-generate").disabled'),false);
         assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-import").disabled'),false);
         assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-error img")'),null);
@@ -4004,6 +4011,36 @@ async function runPdfReviewTests(width) {
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-summary").textContent'),'PDF available. Import its review when ready.');
       await cdp.evaluate('window.__messages=[]');await click('.pdf-review-import');
       assert.deepEqual(await sent(),[{type:'importPdfReview',revision:fixture.revision}]);
+    });
+    await runTest(width+'px '+mode+': one notice below the PDF buttons gives current errors priority over availability and old results',async()=>{
+      const stale='The original or local review decisions changed since the PDF review was applied. Keep those edits and generate a new review PDF.';
+      const belowButtons=()=>cdp.evaluate(`(() => {
+        const bar=document.querySelector('.pdf-review-bar'),controls=bar.querySelector('.pdf-review-controls').getBoundingClientRect();
+        const notices=[...bar.querySelectorAll('.pdf-review-message,.pdf-generation-status')].filter(n=>n.getClientRects().length);
+        return notices.map(n=>({role:n.getAttribute('role'),text:n.textContent,below:n.getBoundingClientRect().top>=controls.bottom}));
+      })()`);
+      const ready=[{role:'status',text:'PDF available. Import its review when ready.',below:true}];
+      await set({...pdf,available:true});
+      assert.deepEqual(await belowButtons(),ready);
+      await screenshot('pdf-available-'+mode+'-'+width);
+      await event({type:'pdfGenerationResult',outcome:'created',warnings:['Old warning','Old details']});
+      await set({...pdf,available:true,error:stale});
+      assert.deepEqual(await belowButtons(),[{role:'alert',text:stale,below:true}]);
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-bar").textContent.includes("PDF available")'),false);
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-warnings").hidden'),true);
+      await screenshot('pdf-stale-'+mode+'-'+width);
+      await set({...pdf,available:true,imported:true,applied:true,pending:0,error:stale});
+      assert.deepEqual(await belowButtons(),[{role:'alert',text:stale,below:true}]);
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-summary")'),null);
+      await set({...pdf,available:true});
+      assert.deepEqual(await belowButtons(),ready);
+      await click('.pdf-review-generate');
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-summary").hidden'),true);
+      await event({type:'pdfGenerationResult',outcome:'created'});
+      await set({...pdf,available:true});
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-summary").hidden'),true);
+      await set(pdf);
+      assert.deepEqual(await belowButtons(),[]);
     });
     await runTest(width+'px '+mode+': Generate uses the current RR even with an existing stale PDF and errors leave source review usable',async()=>{
       await set({...pdf,available:true,error:'The returned PDF does not match this export. <img src=x onerror=window.__xss=1>'});

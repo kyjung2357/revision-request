@@ -32,7 +32,9 @@ Try the [examples](examples/README.md). For Jupyter notebooks, you can [review c
 
 ## Share a LaTeX review as a PDF
 
-Choose **Generate PDF from RR** to create a review PDF. Send it to the reviewer, then use **Import review from PDF** to apply their saved choices. The PDF includes the request and its explanations.
+Choose **Generate PDF from RR** and send the `.tex.rr.pdf` to your reviewer. In the original workspace, replace the PDF with the returned copy and choose **Import review from PDF**. The PDF includes the request and its explanations.
+
+![Generate a PDF, review it on another computer, and import the saved decisions](media/pdf-review.gif)
 
 You’ll need local LaTeX and `latexdiff`. See [PDF review](docs/PDF_REVIEW.md) for supported viewers and how to return a completed review.
 

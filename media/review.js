@@ -2070,13 +2070,18 @@
     control.querySelector('.pdf-generation-label').textContent = active ? 'Generating PDF…' : 'Generate PDF from RR';
     control.title = active ? pdfGeneration.message : control.dataset.idleTitle;
     if (active) control.disabled = true;
+    // Progress temporarily replaces the previous notice. A current PDF error
+    // supersedes any result left over from an earlier build.
+    const notice = bar.querySelector('.pdf-review-message');
+    const result = state?.pdfReview?.error ? null : pdfGenerationResult;
+    if (notice) notice.hidden = active || Boolean(result);
     const status = bar.querySelector('.pdf-generation-status');
-    status.hidden = !active && !pdfGenerationResult;
-    status.classList.toggle('pdf-generation-failed', pdfGenerationResult?.outcome === 'failed');
-    const text = active ? pdfGeneration.message : pdfGenerationResult?.outcome === 'created' ? 'PDF created.'
-      : pdfGenerationResult?.outcome === 'cancelled' ? 'PDF generation cancelled.'
-      : pdfGenerationResult?.outcome === 'failed' ? 'PDF generation failed.' : '';
-    const warnings = !active && pdfGenerationResult?.warnings;
+    status.hidden = !active && !result;
+    status.classList.toggle('pdf-generation-failed', result?.outcome === 'failed');
+    const text = active ? pdfGeneration.message : result?.outcome === 'created' ? 'PDF created.'
+      : result?.outcome === 'cancelled' ? 'PDF generation cancelled.'
+      : result?.outcome === 'failed' ? 'PDF generation failed.' : '';
+    const warnings = !active && result?.warnings;
     const message = status.querySelector('[role="status"]');
     const summary = warnings?.length ? text + ' ' + warnings[0] : text;
     if (message.textContent !== summary) message.textContent = summary;
@@ -2099,7 +2104,7 @@
   }
   function renderPdfReview(file, busy) {
     const pdf = state.pdfReview;
-    if (!pdf || (!pdf.supported && !pdf.available)) return null;
+    if (!pdf || (!pdf.supported && !pdf.available && !pdf.error)) return null;
     const bar = element('section', 'pdf-review-bar');
     bar.setAttribute('aria-label', 'PDF review');
     const controls = element('div', 'pdf-review-controls');
@@ -2129,24 +2134,22 @@
     const elapsed = element('span', 'pdf-generation-elapsed');
     elapsed.setAttribute('aria-hidden', 'true');
     progress.append(phase, elapsed);
-    if (pdf.imported === true && typeof pdf.pending === 'number') {
-      const summary = element('p', 'pdf-review-summary', pdf.applied && pdf.pending === 0 ? 'PDF review applied.' :
-        'PDF review: ' + (pdf.accepted || 0) + ' accepted · ' + (pdf.ignored || 0) + ' ignored · ' + pdf.pending + ' pending');
-      summary.setAttribute('role', 'status');
-      bar.append(summary);
-    } else if (pdf.available) {
-      const summary = element('p', 'pdf-review-summary', 'PDF available. Import its review when ready.');
-      summary.setAttribute('role', 'status');
-      bar.append(summary);
+    let notice = pdf.error;
+    if (!notice && pdf.imported === true && typeof pdf.pending === 'number') {
+      notice = pdf.applied && pdf.pending === 0 ? 'PDF review applied.' :
+        'PDF review: ' + (pdf.accepted || 0) + ' accepted · ' + (pdf.ignored || 0) + ' ignored · ' + pdf.pending + ' pending';
+    } else if (!notice && pdf.available) {
+      notice = 'PDF available. Import its review when ready.';
+    }
+    if (notice) {
+      const message = element('p', 'pdf-review-message ' + (pdf.error ? 'pdf-review-error' : 'pdf-review-summary'), notice);
+      message.setAttribute('role', pdf.error ? 'alert' : 'status');
+      bar.append(message);
     }
     bar.append(progress);
     const warningDetails = element('details', 'pdf-generation-warnings');
     warningDetails.append(element('summary', '', 'Additional compiler warnings'), element('ul'));
     bar.append(warningDetails);
-    if (pdf.error) {
-      const message = element('p', 'pdf-review-message pdf-review-error', pdf.error);
-      message.setAttribute('role', 'alert'); bar.append(message);
-    }
     updatePdfGenerationPresentation(bar);
     return bar;
   }
@@ -2535,6 +2538,7 @@
       }
     }
     state = message;
+    if (state.pdfReview?.error || (!state.pdfReview?.available && pdfGenerationResult?.outcome === 'created')) pdfGenerationResult = null;
     awaitingDecision = false;
     render();
     if (pendingQuickMode!==null) {const enabled=pendingQuickMode;pendingQuickMode=null;setQuickReview(enabled);}

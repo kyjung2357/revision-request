@@ -181,7 +181,7 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
     if (session && !session.disposed && session.ready) {
       const requestId = randomUUID();
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {session.flushes.delete(requestId); reject(new Error('PDF choices are still saving. Wait for Saved, then import again.'));}, 30000);
+        const timer = setTimeout(() => {session.flushes.delete(requestId); reject(new Error('PDF choices are still saving. Wait until saving finishes, then import again.'));}, 30000);
         session.flushes.set(requestId, {resolve, reject, timer});
         void session.panel.webview.postMessage({type:'flush', requestId}).then(sent => {
           if (!sent) {clearTimeout(timer); session.flushes.delete(requestId); reject(new Error('The PDF view is unavailable. Reopen it before importing.'));}

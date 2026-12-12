@@ -2288,7 +2288,7 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
             await panel.webview.postMessage({type: 'pdfGenerationProgress', progress: null});
             await panel.webview.postMessage({type: 'pdfGenerationResult', outcome: 'failed', error: failure(error)});
           }
-          if (['generateReviewPdf', 'regenerateReviewPdf', 'importPdfReview', 'applyPdfReview'].includes(message.type)) pdfActionError = failure(error);
+          if (['generateReviewPdf', 'regenerateReviewPdf', 'openPdfReview', 'importPdfReview', 'applyPdfReview'].includes(message.type)) pdfActionError = failure(error);
           else actionError = failure(error);
         }
         if ((message.type === 'decide' || message.type === 'undo') && typeof message.quickDecisionId === 'string' && !disposed) {

@@ -1108,6 +1108,19 @@ test('malformed PDF actions cannot choose another request or apply unbound resul
 });
 
 
+test('opening an unavailable PDF reports the failure in the PDF toolbar only', async t => {
+  const {editor, uri, service} = setup(t); await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  service.getState = async () => ({type: 'state', files: [], revision: 'test',
+    pdfReview: {supported: true, available: true, filename: 'example.tex.rr.pdf'}});
+  service.openPdfReview = async () => {throw Error('Companion could not be opened');};
+  await receive({type: 'openPdfReview'});
+  const state = panel.webview.messages.at(-1);
+  assert.equal(state.error, undefined);
+  assert.equal(state.pdfReview.available, true);
+  assert.match(state.pdfReview.error, /Companion could not be opened/);
+});
+
 test('an updated companion clears an old PDF action error without blocking regular review', async t => {
   const {editor, uri, service, changed} = setup(t); await editor.openPreview(uri); await tick();
   const panel = current.created[0], receive = [...panel.received.listeners][0];
