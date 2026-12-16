@@ -20,6 +20,7 @@ export interface PdfReviewManifest {
 }
 export interface PdfReviewAnchor {
   entryId: string;
+  structureOnly?: boolean;
   page: number; // zero-based
   x: number;
   y: number; // PDF coordinates, from bottom of page
@@ -59,10 +60,17 @@ export interface CompiledReviewPdf {
   rightPadding?: Record<number, number>;
   warnings: string[];
 }
+/** Transient viewer geometry derived from the saved PDF, never part of its manifest. */
+export interface PdfReviewOverview {
+  pages: {width: number; height: number}[];
+  /** Zero-based page and fractions of its visible height, measured from the top. */
+  markers: {entryId: string; page: number; top: number; height: number}[];
+}
 export interface ImportedPdfReview {
   manifest: PdfReviewManifest;
   decisions: Record<string, Decision>;
   pdfHash: string;
+  overview?: PdfReviewOverview;
 }
 export interface ReviewPdfSnapshot {
   bytes: Uint8Array;

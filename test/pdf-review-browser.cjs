@@ -25,6 +25,7 @@ class Devtools{
 }
 async function fixture(){
  const request={path:'sample.tex',request:[{line:1,before:'old',after:'new',reason:'Use α ≤ β. <img src=x onerror=window.__xss=1>',status:'pending'},{line:2,before:'x',after:'y',status:'pending'},{line:3,before:null,after:'New paragraph.',reason:'Add the conclusion.',status:'pending'}]};
+ request.request.push({line:4,before:'Deleted text.',after:null,status:'pending'});
  const manifest={format:'revision-request-pdf',formatVersion:1,exportId:'viewer-test',createdAt:'2026-11-15T12:00:00Z',path:request.path,proposalIdentity:proposalIdentity(request),sourceHash:createHash('sha256').update('source').digest('hex'),request,entries:request.request.map((r,index)=>({id:'entry'+index,index,originalDecision:'pending',reason:r.reason}))};
  const pdf=await PDFDocument.create(),page=pdf.addPage([400,500]),font=await pdf.embedFont(StandardFonts.Helvetica);
  page.drawText('Revision Request PDF autosave',{x:30,y:465,size:16,font});
@@ -38,7 +39,7 @@ async function fixture(){
   }
  }
  pdf.addPage([300,750]).drawText('Last page uses a different paper size.',{x:10,y:710,size:12,font});
- return createPortableReviewPdf(await pdf.save(),manifest,manifest.entries.map((e,i)=>({entryId:e.id,page:0,x:30,y:400-i*35})));
+ return createPortableReviewPdf(await pdf.save(),manifest,manifest.entries.map((e,i)=>({entryId:e.id,page:i===3?8:0,x:30,y:400-i*35})));
 }
 async function snapshot(){const s=await store.load(filename);return{type:'pdfState',base64:Buffer.from(s.bytes).toString('base64'),...s.review,readOnly};}
 async function setupEditor(){
@@ -188,6 +189,33 @@ async function checkRasterDensity(){
  await waitForNewRaster(()=>click('#zoom-fit'));
  results.push('PDF text uses a high-resolution canvas at 1x and 1.25x. A monitor change alone repaints without moving review controls.');
 }
+const marker=id=>'.change-scrollbar-marker[data-overview-target="'+id+'"]';
+async function checkMarker(id,classes){
+ await poll('!!document.querySelector('+JSON.stringify(marker(id))+')');
+ const actual=await cdp.eval('document.querySelector('+JSON.stringify(marker(id))+').className');
+ assert.equal(actual,'change-scrollbar-marker '+classes);
+}
+async function checkOverview(){
+ await checkMarker('entry0','removed added');
+ await checkMarker('entry2','added');
+ await checkMarker('entry3','removed');
+ assert.equal(await cdp.eval('!!document.querySelector(\'[data-page-number="9"] canvas\')'),false);
+ await click(marker('entry3'));
+ const button='document.querySelector('+JSON.stringify(control('entry3','accepted'))+')';
+ await poll('!!'+button);
+ await poll('Math.abs('+button+'.getBoundingClientRect().top-document.getElementById("pages").getBoundingClientRect().top-40)<3');
+ await capture('overview-jump');
+ const point=await cdp.eval('(()=>{const r=document.querySelector(".change-scrollbar-thumb").getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()');
+ const start=await cdp.eval('document.getElementById("pages").scrollTop');
+ await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+ await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,x:point.x,y:point.y-80});
+ await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,x:point.x,y:point.y-80});
+ assert.ok(await cdp.eval('document.getElementById("pages").scrollTop')<start-200,'The scrollbar thumb tracks a pointer drag');
+ await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Home',code:'Home'});
+ await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Home',code:'Home'});
+ await poll('document.getElementById("pages").scrollTop===0 && !!document.querySelector(\'[data-page-number="1"] canvas\')');
+ results.push('Pending insertions, deletions and replacements have source-preview markers. Clicking reaches an unpainted page and Home returns.');
+}
 async function checkFitReview(){
  const toolbar=await cdp.eval('('+(()=>{
   const input=document.getElementById('page-number'),style=getComputedStyle(input);
@@ -216,6 +244,13 @@ async function checkFitReview(){
  await fits();
  await setScreen(840);
  await fits();
+ await poll('('+(()=>{
+  const track=document.querySelector('.change-scrollbar'),mark=document.querySelector('[data-overview-target="entry3"]');
+  const scroll=document.getElementById('pages'),button=document.querySelector('[data-entry-id="entry3"].accepted');
+  if(!button)return false;
+  const y=button.getBoundingClientRect().top-scroll.getBoundingClientRect().top+scroll.scrollTop;
+  return Math.abs(mark.offsetTop-track.clientHeight*y/scroll.scrollHeight)<2;
+ }).toString()+')()');
  await poll('Math.abs(document.querySelector(\'[data-page-number="8"] canvas\').width-2*'+available+')<=2');
  await capture('fit-review');
  // A narrow split pane may require less than the ordinary 25% zoom floor.
@@ -290,24 +325,34 @@ async function main(){
  assert.equal(await cdp.eval('typeof window.RRReviewMenu'),'undefined');assert.equal(await cdp.eval('window.__xss'),0);
  await capture('initial');results.push('Production PDF.js renders PDF pages and bounded RR controls without executing embedded scripts.');
  await poll(idle);
+ await checkOverview();
  await checkRasterDensity();
  await checkWheelZoom();
  await checkFitReview();
  await click(control('entry0','accepted'));assert.equal(await cdp.eval('document.getElementById("save-status").textContent'),'Saving…');
  assert.equal(await cdp.eval('document.getElementById("save-status").hidden'),false);
  assert.equal((await saved()).entry0,'accepted');results.push('Actual Accept pointer click automatically saves canonical PDF fields on disk.');
+ await checkMarker('entry0','added resolved');
  const dispatched=await cdp.eval('(() => {const start=window.__messages.length;document.querySelector('+JSON.stringify(control('entry0','ignored'))+').click();document.querySelector('+JSON.stringify(control('entry1','accepted'))+').click();document.querySelector('+JSON.stringify(control('entry2','ignored'))+').click();window.dispatchEvent(new MessageEvent("message",{data:{type:"flush",requestId:"import-waits"}}));return window.__messages.slice(start).filter(m=>m.type==="saveDecision");})()');
  assert.equal(dispatched.length,3,'Every choice leaves the webview before any save can be acknowledged or the tab can close');
  assert.equal(dispatched[1].afterSequence,dispatched[0].sequence);assert.equal(dispatched[2].afterSequence,dispatched[1].sequence);
  await saved();await poll('window.__messages.some(m=>m.type==="flushed"&&m.requestId==="import-waits"&&m.ok)');
- assert.deepEqual((await store.load(filename)).review.decisions,{entry0:'ignored',entry1:'accepted',entry2:'ignored'});
+ assert.deepEqual((await store.load(filename)).review.decisions,{entry0:'ignored',entry1:'accepted',entry2:'ignored',entry3:'pending'});
  assert.equal(new Set(saveMessages.map(m=>m.expectedPdfHash)).size,saveMessages.length);results.push('Rapid choices serialize with fresh acknowledged hashes; Import flush waits for every disk write.');
  await capture('saved');await cdp.send('Page.reload',{ignoreCache:true});await poll('document.querySelectorAll(".pdf-control[data-decision]").length===6');
  assert.equal(await cdp.eval('document.querySelector('+JSON.stringify(control('entry0','ignored'))+').getAttribute("aria-pressed")'),'true');results.push('Reopened PDF restores the persisted review decisions.');
+ await checkMarker('entry0','removed resolved');
  await click('.more-control[data-entry-id="entry0"]');await click('.review-menu button:first-child');assert.match(await cdp.eval('document.getElementById("explanation-text").textContent'),/α ≤ β/);assert.equal(await cdp.eval('document.querySelector("#explanation img")'),null);await capture('why');
  await cdp.eval('document.getElementById("close-explanation").click()');
+ await click('.more-control[data-entry-id="entry1"]');
+ await click('.review-menu button:nth-child(2)');
+ assert.deepEqual(await cdp.eval('[...document.querySelectorAll("#explanation-text pre")].map(element=>element.textContent)'),['x','y']);
+ assert.equal(await cdp.eval('document.getElementById("explanation-title").textContent'),'Change 2 · line 2');
+ await click('#close-explanation');
+ results.push('TeX fragments are visible for changes without explanations.');
  await click(control('entry0','ignored'));assert.equal((await saved()).entry0,'pending');
- await click('.more-control[data-entry-id="entry1"]');await click('.review-menu button:last-child');assert.deepEqual(await saved(),{entry0:'accepted',entry1:'accepted',entry2:'ignored'});results.push('Selected choice can reset to pending; Why and Accept up to here work without PDF JavaScript.');
+ await checkMarker('entry0','removed added');
+ await click('.more-control[data-entry-id="entry1"]');await click('.review-menu button:last-child');assert.deepEqual(await saved(),{entry0:'accepted',entry1:'accepted',entry2:'ignored',entry3:'pending'});results.push('Selected choice can reset to pending; Why and Accept up to here work without PDF JavaScript.');
  failSave=true;await click(control('entry0','ignored'));await poll('document.getElementById("save-status").textContent==="Not saved"');
  assert.equal(await cdp.eval('document.getElementById("save-status").hidden'),false);
  assert.equal((await store.load(filename)).review.decisions.entry0,'accepted');assert.equal(await cdp.eval('document.querySelector("#error-bar img")'),null);

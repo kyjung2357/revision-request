@@ -52,6 +52,10 @@ test('standard PDF retains the manuscript and adds non-overlapping right-margin 
   assert.equal(pdf.getForm().getFields().length,6);
   const rects=fixtureManifest().entries.map(entry=>pdf.getForm().getRadioGroup(field(entry.id)).acroField.getWidgets()[0]!.getRectangle());
   assert.ok(rects.every(rect=>rect.x>=400 && rect.width===30 && rect.height===12));
+  assert.deepEqual(result.overview,{
+    pages:[{width:526,height:500}],
+    markers:result.manifest.entries.map(({id},i)=>({entryId:id,page:0,top:(500-rects[i]!.y-rects[i]!.height)/500,height:rects[i]!.height/500})),
+  });
   for(const entry of fixtureManifest().entries) {
     const more=pdf.getForm().getButton('RRMore_export-test-1_'+entry.id).acroField.getWidgets()[0]!.getRectangle();
     assert.equal(more.width,16); assert.equal(more.height,12);
@@ -82,7 +86,35 @@ test('overfull TeX pages reserve right padding before the control panel without 
     ].map(widget=>widget.getRectangle().x);
     assert.deepEqual(positions(pdf),positions(base).map(x=>x+[0,117.5,720][page]!));
   }
-  assert.deepEqual((await readPortableReviewPdf(bytes)).decisions,{first:'pending',second:'pending',third:'pending'});
+  const review=await readPortableReviewPdf(bytes);
+  assert.deepEqual(review.decisions,{first:'pending',second:'pending',third:'pending'});
+  assert.deepEqual(review.overview?.pages.map(page=>page.width),[526,643.5,1246,400]);
+  assert.deepEqual(review.overview?.markers.map(({entryId,page})=>({entryId,page})),anchors.map(({entryId,page})=>({entryId,page})));
+});
+test('overview follows the visible accept button after crop, rotation and scaling',async()=>{
+  const bytes=await modified(pdf=>{
+    const page=pdf.getPage(0);
+    page.setCropBox(16,10,520,480); // Right edge extends beyond the media box.
+    page.node.set(name('Rotate'),PDFNumber.of(90));
+    page.node.set(name('UserUnit'),PDFNumber.of(2));
+    pdf.getForm().getRadioGroup(field('first')).acroField.getWidgets()[0]!.setRectangle({x:422,y:300,width:30,height:12});
+  });
+  const review=await readPortableReviewPdf(bytes);
+  assert.deepEqual(review.overview?.pages,[{width:960,height:1020}]);
+  assert.deepEqual(review.overview?.markers[0],{entryId:'first',page:0,top:(422-16)/510,height:30/510});
+});
+test('unusable overview geometry does not prevent reading saved decisions',async()=>{
+  const missing=await modified(pdf=>{
+    pdf.getForm().getRadioGroup(field('first')).acroField.getWidgets()[0]!.dict.delete(name('Rect'));
+  });
+  assert.deepEqual((await readPortableReviewPdf(missing)).overview?.markers.map(marker=>marker.entryId),['second','third']);
+  const oversized=await modified(pdf=>{
+    pdf.getPage(0).node.set(name('UserUnit'),PDFNumber.of(1000));
+    pdf.getForm().getRadioGroup(field('first')).select('ignored');
+  });
+  const review=await readPortableReviewPdf(oversized);
+  assert.equal(review.overview,undefined);
+  assert.equal(review.decisions.first,'ignored');
 });
 test('right padding must have a valid page and a finite size between zero and 720 points',async()=>{
   const source=await sourceFixture(),manifest=fixtureManifest();
@@ -240,11 +272,52 @@ test('a widget cannot override the canonical decision value',async()=>{
   const conflicting=await modified(pdf=>{pdf.getForm().getRadioGroup(field('first')).acroField.getWidgets()[0]!.dict.set(name('V'),name('accepted'));});
   await assert.rejects(readPortableReviewPdf(conflicting),/canonical decision/i);
 });
-test('ordinary PDF saving preserves static button labels without any annotation layer',async()=>{
-  const bytes=await modified(pdf=>{for(const page of pdf.getPages())page.node.delete(name('Annots'));});
-  const pdf=await PDFDocument.load(bytes);let content='';
+function pageContent(pdf:PDFDocument) {
+  let content='';
   const contents=pdf.getPage(0).node.Contents();const streams=contents instanceof PDFArray?Array.from({length:contents.size()},(_,i)=>pdf.context.lookup(contents.get(i))):[contents];
   for(const stream of streams)if(stream instanceof PDFRawStream)content+=Buffer.from(decodePDFRawStream(stream).decode()).toString('latin1');
+  return content;
+}
+test('same-line change cues follow horizontal position and preserve independent IDs, numbers and TeX changes',async()=>{
+  const manifest=fixtureManifest();
+  const structural=manifest.request.request[0]!;
+  structural.before='\\end{proof}';
+  structural.after='\\end{proof}}\n\n{\\color{blue}';
+  manifest.proposalIdentity=proposalIdentity(manifest.request);
+  const anchors=fixtureAnchors.map((anchor,i)=>({...anchor,x:[120,240,50][i]!,y:330}));
+  const bytes=await createPortableReviewPdf(await sourceFixture(),manifest,anchors);
+  const pdf=await PDFDocument.load(bytes),review=await readPortableReviewPdf(bytes);
+  assert.deepEqual(review.manifest,manifest);
+  assert.deepEqual(review.decisions,{first:'pending',second:'pending',third:'pending'});
+  const positions=['third','first','second'].map(id=>pdf.getForm().getRadioGroup(field(id)).acroField.getWidgets()[0]!.getRectangle());
+  assert.ok(positions.every(({x},i)=>x>418 && (!i || positions[i-1]!.y>=positions[i]!.y+14)));
+  const labels=[...pageContent(pdf).matchAll(/1 0 0 1 ([\d.]+) ([-\d.]+) Tm\n<([\dA-F]+)> Tj/g)]
+    .map(m=>({x:Number(m[1]),text:Buffer.from(m[3]!,'hex').toString()}));
+  assert.ok(labels.some(label=>label.text==='Same line, from left to right'));
+  assert.ok(labels.some(label=>label.text==='TeX = structure only'));
+  const margin=labels.filter(label=>label.x>=408 && label.x<positions[0]!.x && /^[\d]|^TeX \d/.test(label.text));
+  assert.deepEqual(margin.map(label=>label.text),['4','1/3','3','2/3','1','TeX 3/3']);
+  const font=await pdf.embedFont(StandardFonts.Helvetica);
+  assert.ok(margin.every(({x,text})=>x+font.widthOfTextAtSize(text,6)<positions[0]!.x));
+});
+test('a compact label-key edit gets a TeX cue without changing the embedded request or other controls',async()=>{
+  const manifest=fixtureManifest();
+  const anchors=fixtureAnchors.map(a=>({...a,structureOnly:a.entryId==='second'}));
+  const bytes=await createPortableReviewPdf(await sourceFixture(),manifest,anchors);
+  const pdf=await PDFDocument.load(bytes),review=await readPortableReviewPdf(bytes);
+  const labels=[...pageContent(pdf).matchAll(/1 0 0 1 ([\d.]+) ([-\d.]+) Tm\n<([\dA-F]+)> Tj/g)]
+    .map(m=>({y:Number(m[2]),text:Buffer.from(m[3]!,'hex').toString()}));
+  const cues=labels.filter(l=>l.text==='TeX');
+  assert.equal(cues.length,1);
+  const button=pdf.getForm().getRadioGroup(field('second')).acroField.getWidgets()[0]!.getRectangle();
+  assert.ok(cues[0].y>=button.y && cues[0].y<button.y+button.height);
+  assert.deepEqual(review.manifest,manifest);
+  assert.deepEqual(review.decisions,{first:'pending',second:'pending',third:'pending'});
+});
+
+test('ordinary PDF saving preserves static button labels without any annotation layer',async()=>{
+  const bytes=await modified(pdf=>{for(const page of pdf.getPages())page.node.delete(name('Annots'));});
+  const pdf=await PDFDocument.load(bytes),content=pageContent(pdf);
   assert.ok(content.includes(Buffer.from('Accept').toString('hex').toUpperCase()));
   assert.ok(content.includes(Buffer.from('Ignore').toString('hex').toUpperCase()));
   assert.ok(content.includes(Buffer.from('REVISION REQUEST').toString('hex').toUpperCase()));

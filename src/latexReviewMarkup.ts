@@ -2,12 +2,12 @@
  * This is a bounded lexical pass, not a general TeX parser. Macro arguments are
  * opaque: commands inside them are never promoted to top-level structures.
  */
+const displayEnvironments = new Set(['displaymath', 'equation', 'equation*', 'align', 'align*', 'multline', 'multline*']);
 const blockEnvironments = new Set([
-  'displaymath', 'equation', 'equation*', 'align', 'align*',
+  ...displayEnvironments,
   'theorem', 'proposition', 'corollary', 'lemma', 'example', 'remark',
   'definition', 'proof', 'enumerate', 'itemize', 'description',
 ]);
-const displayEnvironments = new Set(['displaymath', 'equation', 'equation*', 'align', 'align*']);
 const verbatimEnvironments = new Set(['verbatim', 'verbatim*', 'Verbatim', 'lstlisting', 'minted']);
 interface Command {name: string; end: number}
 interface Group {start: number; end: number; contentStart: number; contentEnd: number}
@@ -72,12 +72,23 @@ function paragraphAt(source: string, i: number, end: number): boolean {
   while (i < end && (source[i] === ' ' || source[i] === '\t')) i++;
   return i < end && (source[i] === '\n' || source[i] === '\r');
 }
-function inspectDeleted(source: string, group: Group): {block: boolean; unsafe: boolean} {
+// A well-formed TeX document can still print a different product if latexdiff
+// turns its grouping delimiters into comments. Retry rather than render it.
+function lostMathGrouping(source: string, at: number): boolean {
+  return source.startsWith('%DIFDELCMD', at) &&
+    /^%DIFDELCMD\s*<[^\r\n]*\\(?:(?:left|right|middle|[bB]igg?[lrm]?)(?![A-Za-z])|(?:begin|end)\s*\{cases\})/.test(
+      source.slice(at, commentEnd(source, at)));
+}
+
+function inspectDeleted(source: string, group: Group, singleEnvironment = false): {block: boolean; unsafe: boolean} {
   const stack: string[] = [];
   let block = false, unknown = false, inline = '', displays = 0, i = group.contentStart;
   while (i < group.contentEnd) {
     const char = source[i]!;
-    if (char === '%') { i = commentEnd(source, i); continue; }
+    if (char === '%') {
+      if (lostMathGrouping(source, i)) return {block: false, unsafe: true};
+      i = commentEnd(source, i); continue;
+    }
     // A nested group may be an argument to an arbitrary macro. Do not interpret
     // its contents as a display, list, or paragraph belonging to this fragment.
     if (char === '{') {
@@ -128,12 +139,14 @@ function inspectDeleted(source: string, group: Group): {block: boolean; unsafe: 
       const environment = source.slice(name.contentStart, name.contentEnd).trim();
       i = name.end;
       if (command.name === 'begin') {
-        if (blockEnvironments.has(environment) && !inline) block = true;
+        if (!inline && (blockEnvironments.has(environment) ||
+            (singleEnvironment && !stack.length && environment === 'cases'))) block = true;
         else if (!displays) unknown = true;
         stack.push(environment);
         if (displayEnvironments.has(environment)) displays++;
       } else {
         if (stack.pop() !== environment) return {block: false, unsafe: true};
+        if (singleEnvironment && !stack.length && i !== group.contentEnd) return {block: false, unsafe: true};
         if (displayEnvironments.has(environment)) displays--;
       }
       continue;
@@ -143,14 +156,153 @@ function inspectDeleted(source: string, group: Group): {block: boolean; unsafe: 
   return {block: block && !unknown, unsafe: stack.length > 0 || inline !== ''};
 }
 
-export function adaptLatexReviewMarkup(source: string): LatexReviewMarkup {
+function isCompleteEnvironment(body: string): boolean {
+  if (/\\(?:verb|lstinline|RRpdf\w*)\b/.test(body)) return false;
+  const source = '{' + body + '}', group = groupAt(source, 0);
+  if (!group || group.end !== source.length) return false;
+  const result = inspectDeleted(source, group, true);
+  return result.block && !result.unsafe;
+}
+
+/** Only a complete, independently typeset statement can bypass word matching. */
+export function isReviewStatement(text: string): boolean {
+  const body = text.trim();
+  return /^\\begin\{(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)\}/.test(body) &&
+    isCompleteEnvironment(body);
+}
+
+export function reviewDisplayKind(text: string): string | undefined {
+  const body = text.trim();
+  const name = /^\\begin\s*\{([a-z]+\*?)\}/.exec(body)?.[1];
+  if (name && (displayEnvironments.has(name) || name === 'cases') && isCompleteEnvironment(body)) return name;
+}
+
+// A deleted cases environment loses its alignment if latexdiff comments out
+// the separators. Keep it in math mode, paired only with a complete math atom.
+function isReviewMathAtom(text: string): boolean {
+  const body = text.trim();
+  if (!body || /[&$%]|\\(?:\\|begin\b|end\b|label\b|verb\b|lstinline\b|RRpdf|[\[\]()])/.test(body)) return false;
+  return groupAt('{' + body + '}', 0)?.end === body.length + 2;
+}
+
+// Only known one-argument commands can stand alone at a physical line
+// boundary. For example, a balanced fraction numerator still needs its denominator.
+export function isReviewInlineCommand(text: string): boolean {
+  const body = text.trim();
+  if (!/^\\(?:text(?:up|normal|it|bf|rm|sf|tt)?|(?:ref|eqref|pageref|autoref)\*?)\s*\{/.test(body) ||
+      !isReviewMathAtom(body)) return false;
+  return groupAt(body, body.indexOf('{'))?.end === body.length;
+}
+
+export function separateReviewDisplays(old: string, next: string): boolean {
+  const from = reviewDisplayKind(old), to = reviewDisplayKind(next);
+  if (from === 'cases' || to === 'cases') return isReviewMathAtom(from === 'cases' ? next : old);
+  return !!from && !!to && from !== to;
+}
+
+// Leave the row separator and its optional gap outside the strike box.
+// Never cut a cell through a macro argument or a nested array.
+function deletedCases(text: string): string | undefined {
+  const match = /^(\s*\\begin\s*\{cases\})([\s\S]*)(\\end\s*\{cases\}\s*)$/.exec(text);
+  if (!match || /%|\\(?:begin|end|label|tag|noalign|intertext)\b/.test(match[2]!)) return;
+  const cells = match[2]!.split(/(&|\\\\\*?(?:[ \t]*\[[ \t]*[+-]?[\d.]+[a-z]+[ \t]*\])?)/);
+  for (let i = 0; i < cells.length; i += 2) {
+    const cell = cells[i]!;
+    if (!cell.trim()) continue;
+    if (!isReviewMathAtom(cell) || cell.endsWith('\\') ||
+        (cells[i - 1]?.startsWith('\\\\') && /^\s*\[/.test(cell))) return;
+    cells[i] = '\\DIFdel{' + cell + '}';
+  }
+  return '{\\color{red}' + match[1] + cells.join('') + match[3] + '}';
+}
+
+export function markReviewDeletion(text: string): string {
+  return deletedCases(text) ?? '\\DIFdel{' + text + '}';
+}
+
+// Keep the math verbatim, removing only active numbering commands in the
+// disposable deletion. A space prevents joining a preceding control word
+// with the next variable. Skip escaped control sequences and comments.
+function withoutDisplayNumbering(body: string): string | undefined {
+  let i = 0, copied = 0;
+  const parts: string[] = [];
+  while (i < body.length) {
+    if (body[i] === '%') { i = commentEnd(body, i); continue; }
+    if (body[i] !== '\\') { i++; continue; }
+    const start = i, command = commandAt(body, i);
+    i = command.end;
+    if (command.name !== 'tag' && command.name !== 'label') continue;
+    i = skipSpace(body, i);
+    if (command.name === 'tag' && body[i] === '*') i++;
+    if (command.name === 'label' && body[i] === '[') {
+      const end = body.indexOf(']', i + 1);
+      if (end === -1 || !/^[\w.:-]+$/.test(body.slice(i + 1, end))) return;
+      i = end + 1;
+    }
+    const arg = groupAt(body, i);
+    if (!arg) return;
+    parts.push(body.slice(copied, start), ' ');
+    copied = i = arg.end;
+  }
+  return parts.join('') + body.slice(copied);
+}
+
+/** Preserve a deleted formula before latexdiff can comment out its delimiters.
+ * The deleted copy must neither advance counters nor redefine live labels. */
+export function deletedReviewDisplay(text: string): string | undefined {
+  const kind = reviewDisplayKind(text);
+  if (!kind) return;
+  const outer = /^(\s*)\\begin\s*\{[a-z]+\*?\}([\s\S]*)\\end\s*\{[a-z]+\*?\}(\s*)$/.exec(text);
+  if (!outer) return;
+  const body = withoutDisplayNumbering(outer[2]!);
+  if (!body?.trim()) return;
+  // displaymath also works when the manuscript does not use amsmath.
+  const env = kind === 'equation' ? 'displaymath' : kind === 'align' || kind === 'multline' ? kind + '*' : kind;
+  const open = outer[1] + '\\begin{' + env + '}', close = '\\end{' + env + '}' + outer[3];
+  if (env === 'displaymath' || env === 'equation*') {
+    const start = body.search(/\\begin\s*\{cases\}/);
+    if (start >= 0) {
+      const lhs = body.slice(0, start), cases = deletedCases(body.slice(start));
+      // A delimiter or macro that encloses the array must not be split.
+      if (cases && (!lhs.trim() || (isReviewMathAtom(lhs) && /[=<>]\s*$/.test(lhs) &&
+          !/\\(?:left|right)\b/.test(lhs)))) {
+        return open + (lhs.trim() ? '\\DIFdel{' + lhs + '}' : lhs) + cases + close;
+      }
+    }
+  }
+  return markReviewDeletion(open + body + close);
+}
+
+// A math accent takes the next token as its argument. In "\dot \DIFadd{u+v}"
+// the accent would consume the change command, not the letter u.
+const mathAccents = /^(?:dot|ddot|dddot|ddddot|hat|widehat|check|breve|acute|grave|tilde|widetilde|bar|vec|mathring|overline|underline|overrightarrow|overleftarrow)$/;
+const diffCommand = /\\DIF(?:add|del)(?:begin|end)?(?![A-Za-z@])/y;
+
+// Apply the same label mapping to deleted statements and separate deleted
+// prose referring to them. Unchanged and added references keep the live key.
+function renameDeletedReferences(text: string, labels: ReadonlyMap<string, string>): string {
+  const token = /\\(?:label|[cC]ref|ref|eqref|pageref|[aA]utoref|[vV]ref|labelcref|labelcpageref)\*?\s*\{([\w.,: \t-]+)\}|\\[\s\S]|%[^\r\n]*/g;
+  return text.replace(token, (match, keys?: string) => {
+    if (!keys) return match;
+    return match.slice(0, match.indexOf('{') + 1) + keys.replace(/[\w.:-]+/g, key => labels.get(key) ?? key) + '}';
+  });
+}
+
+export function adaptLatexReviewMarkup(source: string, labels?: ReadonlyMap<string, string>): LatexReviewMarkup {
   const parts: string[] = [];
   let i = 0, copied = 0;
   while (i < source.length) {
-    if (source[i] === '%') { i = commentEnd(source, i); continue; }
+    if (source[i] === '%') {
+      if (lostMathGrouping(source, i)) return {text: source, unsafeAt: i};
+      i = commentEnd(source, i); continue;
+    }
     if (source[i] !== '\\') { i++; continue; }
     const start = i, command = commandAt(source, i);
     i = inlineVerbatimEnd(source, command) ?? command.end;
+    if (mathAccents.test(command.name)) {
+      diffCommand.lastIndex = skipSpace(source, i);
+      if (diffCommand.test(source)) return {text: source, unsafeAt: start};
+    }
     if (command.name === 'begin') {
       const environment = groupAt(source, i);
       if (environment) {
@@ -176,6 +328,11 @@ export function adaptLatexReviewMarkup(source: string): LatexReviewMarkup {
     if (structure.block) {
       parts.push(source.slice(copied, start), '\\RRdelblock');
       copied = command.end;
+    }
+    if (labels?.size) {
+      const content = source.slice(group.contentStart, group.contentEnd);
+      parts.push(source.slice(copied, group.contentStart), renameDeletedReferences(content, labels));
+      copied = group.contentEnd;
     }
     i = group.end;
   }

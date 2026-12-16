@@ -4,7 +4,9 @@ import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {readPortableReviewAnchors} from './portableReviewPdf';
-import {adaptLatexReviewMarkup} from './latexReviewMarkup';
+import {adaptLatexReviewMarkup, deletedReviewDisplay, isReviewInlineCommand, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
+import {displayMathDelta, fractionArgumentDelta, inlineMathDelta} from './latexMathDelta';
+import {neutralizeReviewInk, sourceOnlyChange} from './latexReviewRules';
 import type {CompiledReviewPdf, LatexReviewPdfInput, PdfReviewAnchor, PdfReviewSourceEntry, PdfCompilationProgressReporter} from './pdfReviewTypes';
 
 const MAX_TEXT = 5 * 1024 * 1024;
@@ -103,6 +105,29 @@ function toolEnvironment():NodeJS.ProcessEnv {
   return env;
 }
 
+function* literalLabels(text: string) {
+  const token = /\\label(\[[\w.:-]+\])?\s*\{([\w.:-]+)\}|\\[\s\S]/g;
+  for (const match of maskNonCode(text).matchAll(token)) {
+    if (match[2] && text.startsWith(match[0], match.index)) {
+      yield {at: match.index, command: match[0], type: match[1], key: match[2]};
+    }
+  }
+}
+
+// Keep \item, display openings and adjacent text outside the guards so
+// latexdiff still sees the complete environment.
+function labelRename(before: string, after: string) {
+  function parts(text: string) {
+    const [label, extra] = literalLabels(text);
+    if (!label || extra) return;
+    return {...label, prefix: text.slice(0, label.at), suffix: text.slice(label.at + label.command.length)};
+  }
+  const old = parts(before), next = parts(after);
+  if (!old || !next || old.key === next.key || old.type !== next.type) return;
+  const same = (a: string, b: string) => a === b || (!a.trim() && !b.trim());
+  if (same(old.prefix, next.prefix) && same(old.suffix, next.suffix)) return {old, next};
+}
+
 /** Both snapshots contain the same stable boundaries, so a PDF control always refers to one .rr entry. */
 export function prepareReviewSources(source: string, entries: PdfReviewSourceEntry[]): {before: string; after: string} {
   if (Buffer.byteLength(source,'utf8')>MAX_TEXT || source.includes('\0')) throw new Error('The LaTeX source exceeds the review size limit or contains NUL.');
@@ -128,10 +153,13 @@ export function prepareReviewSources(source: string, entries: PdfReviewSourceEnt
     checkProposalCode(fullAfter);
     const visible=withoutComments(fullBefore+'\n'+fullAfter);
     if(/\\(?:newcommand|renewcommand|providecommand|DeclareRobustCommand|def|gdef|newenvironment|renewenvironment)\b/.test(visible))throw new Error('Macro definition changes must be reviewed in the source preview.');
-    if(/\\label\b/.test(visible)&&!visible.replace(/\\label\s*\{[^}]*\}/g,'').trim())throw new Error('Label-only changes must be reviewed in the source preview.');
+    const sourceOnly = sourceOnlyChange(fullBefore, fullAfter);
+    const rename = sourceOnly === 'Label' ? labelRename(fullBefore, fullAfter) : undefined;
+    if (sourceOnly && !rename) throw new Error(sourceOnly + '-only changes must be reviewed in the source preview (change ' + (entry.index + 1) + ').');
     const head='\\RRpdfanchor{'+entry.id+'}',tail='\\RRpdfend{'+entry.id+'}';
-    before+=source.slice(position,lineStart)+head+fullBefore+tail;
-    after+=source.slice(position,lineStart)+head+fullAfter+tail;
+    const prefix = source.slice(position,lineStart);
+    before += prefix + (rename ? rename.old.prefix + head + rename.old.command + tail + rename.old.suffix : head + fullBefore + tail);
+    after += prefix + (rename ? rename.next.prefix + head + rename.next.command + tail + rename.next.suffix : head + fullAfter + tail);
     position=lineEnd;
   }
   return {before:before+source.slice(position),after:after+source.slice(position)};
@@ -278,7 +306,83 @@ function misplacedReviewBoundary(body: string, entries: PdfReviewSourceEntry[]):
   return markers.next().done ? undefined : entries[entries.length - 1];
 }
 
-interface ComparisonToken {at: number; original: string; marked: string; entry: number}
+interface FractionArgument {start: number; end: number; side: 'numerator' | 'denominator'}
+
+// An end marker between the arguments of \frac would become its denominator.
+// Match both braced arguments in one pass, even for fractions inside fractions.
+function splitFractionArguments(code: string) {
+  const ranges = new Map<string, FractionArgument>();
+  const token = /(\\[td]?frac\s*\{)|\\[\s\S]|[{}]/g;
+  const gap = /[ \t]*(?:\r?\n[ \t]*)?(?=\\RRpdf)(?:\\RRpdfend\{([\w-]+)\})?(?:\\RRpdfanchor\{([\w-]+)\})?[ \t]*\{/y;
+  type Denominator = {start: number; numerator: number; close: number; first?: string; second?: string};
+  const stack: (number | Denominator | undefined)[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = token.exec(code))) {
+    if (match[1]) stack.push(token.lastIndex);
+    else if (match[0] === '{') stack.push(undefined);
+    else if (match[0] === '}') {
+      const group = stack.pop();
+      if (group === undefined) continue;
+      if (typeof group === 'number') {
+        gap.lastIndex = token.lastIndex;
+        const between = gap.exec(code);
+        if (!between || !(between[1] || between[2])) continue;
+        token.lastIndex = gap.lastIndex;
+        stack.push({start: token.lastIndex, numerator: group, close: match.index, first: between[1], second: between[2]});
+      } else {
+        // A line can finish an inner denominator and an outer numerator.
+        // Prefer the innermost argument that contains the edit.
+        if (group.first && !ranges.has(group.first)) ranges.set(group.first, {start: group.numerator, end: group.close, side: 'numerator'});
+        if (group.second) ranges.set(group.second, {start: group.start, end: match.index, side: 'denominator'});
+      }
+    }
+  }
+  return ranges;
+}
+
+// Keep the request and its spans intact. Only move a pair of comparison
+// markers inward if both sides have exactly the same surrounding material.
+function positionFractionMarkers(before: string, after: string, entries: PdfReviewSourceEntry[]) {
+  const changes = new Map<string, string>();
+  if (!/\\[td]?frac\b/.test(before) || !/\\[td]?frac\b/.test(after)) return {before, after, changes};
+  function side(source: string) {
+    const code = maskNonCode(source), args = splitFractionArguments(code);
+    const pieces: string[] = [];
+    let copied = 0, searched = 0;
+    return {
+      find(id: string, head: string, tail: string) {
+        const arg = args.get(id);
+        if (!arg) return;
+        const start = code.indexOf(head, searched), end = code.indexOf(tail, start + head.length);
+        if (start < 0 || end < 0) return;
+        searched = end + tail.length;
+        if (start + head.length > arg.start || end < arg.end) return;
+        const prefix = source.slice(start + head.length, arg.start), suffix = source.slice(arg.end, end);
+        const body = source.slice(arg.start, arg.end);
+        if (/\\RRpdf/.test(prefix + body + suffix)) return;
+        return {prefix, suffix, body, side: arg.side, move() {
+          pieces.push(source.slice(copied, start), prefix, head, body, tail, suffix);
+          copied = end + tail.length;
+        }};
+      },
+      result: () => pieces.join('') + source.slice(copied),
+    };
+  }
+  const left = side(before), right = side(after);
+  for (const {id} of entries) {
+    const head = '\\RRpdfanchor{' + id + '}', tail = '\\RRpdfend{' + id + '}';
+    const a = left.find(id, head, tail), b = right.find(id, head, tail);
+    if (!a || !b || a.side !== b.side || a.prefix !== b.prefix || a.suffix !== b.suffix) continue;
+    const delta = fractionArgumentDelta(a.body, b.body);
+    if (delta === undefined) continue;
+    a.move();
+    b.move();
+    changes.set(head, delta);
+  }
+  return {before: left.result(), after: right.result(), changes};
+}
+
+interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; inline?: 'open' | 'close'}
 
 // latexdiff may align a repeated phrase across a neighboring equation, treating
 // destinations as changed text. Give each boundary two extra, unique matching
@@ -302,13 +406,128 @@ function comparisonTokens(source: string, entryCount: number): ComparisonToken[]
       // diff it like a display, restoring its original delimiters before TeX.
       if (tokens.length > inline.first) {
         const entry = tokens[inline.first]!.entry;
-        tokens.push({at: inline.at, original: inline.delimiter, marked: '\\begin{equation*}\\RRpdfguard{open' + count + '}', entry},
-          {at, original, marked: '\\RRpdfguard{close' + count + '}\\end{equation*}', entry});
+        tokens.push({at: inline.at, original: inline.delimiter, marked: '\\begin{equation*}\\RRpdfguard{open' + count + '}', entry, inline: 'open'},
+          {at, original, marked: '\\RRpdfguard{close' + count + '}\\end{equation*}', entry, inline: 'close'});
       }
       inline = undefined;
     }
   }
   return tokens.sort((a, b) => a.at - b.at);
+}
+
+function labelCounts(source: string) {
+  const result = new Map<string, number>();
+  for (const {key} of literalLabels(source)) result.set(key, (result.get(key) ?? 0) + 1);
+  return result;
+}
+
+// A label moved from a deleted statement to a new one must still resolve in
+// both versions. Leave ambiguous or genuinely duplicated labels to validation.
+function movedLabels(before: string, after: string, deleted: string) {
+  const old = labelCounts(before), current = labelCounts(after), names = new Map<string, string>();
+  for (const name of labelCounts(deleted).keys()) {
+    const replacement = 'rrdeleted:' + name;
+    if (old.get(name) === 1 && current.get(name) === 1 && !old.has(replacement) && !current.has(replacement)) {
+      names.set(name, replacement);
+    }
+  }
+  return names;
+}
+
+interface LabelRename {oldKey: string; newKey: string}
+
+// A deleted reference can still use a retired key. An old key reused in
+// the proposal must retain its own number, including chains and swaps.
+function reviewLabelAliases(before: string, after: string, changes: Map<number, LabelRename>) {
+  const aliases = new Map<string, string>(), stale = new Set<string>();
+  if (changes.size) {
+    const old = labelCounts(before), current = labelCounts(after);
+    for (const {oldKey, newKey} of changes.values()) {
+      if (old.get(oldKey) === 1 && !current.has(oldKey) && current.get(newKey) === 1) aliases.set(oldKey, newKey);
+    }
+    // Warn about surviving references in the proposal, independently of
+    // the review-only aliases used to print them in the comparison.
+    const references = /\\(?:[cC]ref|ref|eqref|pageref|[aA]utoref|[vV]ref|labelcref|labelcpageref)\*?\s*\{([\w.,: \t-]+)\}|\\[\s\S]/g;
+    for (const match of maskNonCode(after).matchAll(references)) {
+      for (const key of match[1]?.split(',') ?? []) if (aliases.has(key.trim())) stale.add(key.trim());
+    }
+  }
+  return {
+    preamble: [...aliases].map(([oldKey, newKey]) => '\\RRpdfalias{' + oldKey + '}{' + newKey + '}\n').join(''),
+    stale: [...stale],
+  };
+}
+
+// Matching shared phrases across a new theorem and a separately deleted one
+// can swallow the boundary between them. Likewise an equation and an alignment
+// have incompatible cells. Compare guarded destinations as one token in both cases.
+// Both must survive verbatim before the original block can be restored.
+function isolateBlocks(before: string, after: string, left: ComparisonToken[], right: ComparisonToken[],
+  fractions: ReadonlyMap<string, string>, labelEntries: Map<number, LabelRename>) {
+  const first: ComparisonToken[] = [], second: ComparisonToken[] = [];
+  const deletions: string[] = [];
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i]!, b = right[i]!, end = left[i + 1], otherEnd = right[i + 1];
+    const block = a.original.startsWith('\\RRpdfanchor{') && end?.original.startsWith('\\RRpdfend{');
+    // Coarse mode replaces a changed equation wholesale, duplicating any
+    // destination inside it. If a boundary cuts off just one changed command,
+    // guard that command with its two neighbors and keep the shared math once.
+    const edge = (a.original.startsWith('\\RRpdfanchor{') && end?.inline === 'close') ||
+      (a.inline === 'open' && end?.original.startsWith('\\RRpdfend{'));
+    if ((block || edge) && end && otherEnd) {
+      const old = before.slice(a.at + a.original.length, end.at);
+      const next = after.slice(b.at + b.original.length, otherEnd.at);
+      const safe = ![old, next].some(part => restrictedProposalCommand.test(part) || part.includes('^^'));
+      const statement = block && (!old || !next) && isReviewStatement(old || next);
+      // Compare isolated math before passing the surrounding prose to latexdiff.
+      // A removed numbered display needs its delimiters, but not its live label.
+      let content = safe && block ? fractions.get(a.original) : undefined;
+      const rename = safe && block && old.startsWith('\\label') ? labelRename(old, next) : undefined;
+      if (rename && rename.old.command === old && rename.next.command === next) {
+        content = next;
+        labelEntries.set(a.entry, {oldKey: rename.old.key, newKey: rename.next.key});
+      }
+      if (safe && block && old && content === undefined) {
+        content = !next.trim() ? deletedReviewDisplay(old)
+          : displayMathDelta(old, next) ?? inlineMathDelta(old, next);
+      }
+      if (safe && content === undefined && (statement ||
+          (edge && old.trim() !== next.trim() && isReviewInlineCommand(old) && isReviewInlineCommand(next)) ||
+          (block && old && next && separateReviewDisplays(old, next)))) {
+        content = (old ? markReviewDeletion(old) : '') + (next ? '\\RRadd{' + next + '}' : '');
+        if (old) deletions.push(old);
+      }
+      if (content !== undefined) {
+        // A theorem can break to the next page after a vertical destination.
+        // Queue the anchor on its first paragraph, including its heading.
+        const anchor = statement ? '\\par\\RRpdfwithtext{' + a.original + '}' : a.original;
+        const rendered = anchor + content + end.original;
+        const marked = a.marked + end.marked;
+        first.push({...a, original: a.original + old + end.original, marked, rendered});
+        second.push({...b, original: b.original + next + otherEnd.original, marked});
+        i++;
+        continue;
+      }
+    }
+    first.push(a);
+    second.push(b);
+  }
+  const labels = deletions.length ? movedLabels(before, after, deletions.join('\n')) : undefined;
+  // Otherwise latexdiff can consume a following TeX group as another argument
+  // of the last guard, even when the group spans many other review entries.
+  // The separator is part of the exact token checked by restoreComparison.
+  const group = /\s*[\[{]/y;
+  function followedByGroup(source: string, token: ComparisonToken) {
+    group.lastIndex = token.at + token.original.length;
+    return group.test(source);
+  }
+  for (let i = 0; i < first.length; i++) {
+    const a = first[i]!, b = second[i]!;
+    if (a.marked.endsWith('\\end{equation*}') || !(followedByGroup(before, a) || followedByGroup(after, b))) continue;
+    a.marked += '.';
+    b.marked += '.';
+  }
+  return [first, second, labels] as const;
 }
 
 function markComparison(source: string, tokens: ComparisonToken[]): string {
@@ -330,7 +549,7 @@ function restoreComparison(body: string, tokens: ComparisonToken[]): {text: stri
   for (const token of tokens) {
     const at = body.indexOf('\\RRpdfguard', start) - token.marked.indexOf('\\RRpdfguard');
     if (at < start || !active.startsWith(token.marked, at)) return {text: body, invalid: token.entry};
-    parts.push(body.slice(start, at), token.original);
+    parts.push(body.slice(start, at), token.rendered ?? token.original);
     start = at + token.marked.length;
   }
   if (body.includes('\\RRpdfguard', start)) return {text: body, invalid: tokens.at(-1)!.entry};
@@ -340,45 +559,67 @@ function restoreComparison(body: string, tokens: ComparisonToken[]): {text: stri
 /** Prepare only the disposable comparison copies. Validate the generated text
  * before adapting the markup or passing it to any TeX engine. */
 export function prepareLatexdiffComparison(marked: {before: string; after: string}, entries: PdfReviewSourceEntry[]) {
-  const before = normalizeMathForDiff(marked.before), after = normalizeMathForDiff(marked.after);
+  const prepare = (source: string) => normalizeMathForDiff(neutralizeReviewInk(source, maskNonCode(source)));
+  const {before, after, changes} = positionFractionMarkers(prepare(marked.before), prepare(marked.after), entries);
   // Compact request fragments may omit delimiters on the same physical line.
   const hasMath = /\$|\\[()\[\]]|\\begin\s*\{(?:equation|align|gather|multline|displaymath|math|eqnarray|flalign)/;
-  const protect = entries.length > 1 && (hasMath.test(before) || hasMath.test(after));
+  const protect = hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
+    entries.some(entry => [entry.before, entry.after].some(side => /^\s*(?:\\begin\s*\{|[\[{])/.test(side)));
   const left = protect ? comparisonTokens(before, entries.length) : [];
   const right = protect ? comparisonTokens(after, entries.length) : [];
   // Only reinterpret delimiters around the same boundaries on both sides.
   const matched = left.length === right.length && left.every((token, i) =>
     token.original === right[i]!.original && token.marked === right[i]!.marked);
+  const labelEntries = new Map<number, LabelRename>();
+  const [from, to, labels] = matched ? isolateBlocks(before, after, left, right, changes, labelEntries) : [[], [], undefined];
   return {
-    before: matched ? markComparison(before, left) : before,
-    after: matched ? markComparison(after, right) : after,
+    labelEntries,
+    aliases: reviewLabelAliases(before, after, labelEntries),
+    before: markComparison(before, from),
+    after: markComparison(after, to),
     restore(body: string) {
-      const {text, invalid} = restoreComparison(body, matched ? left : []);
+      const {text, invalid} = restoreComparison(body, from);
       const code = maskNonCode(text);
       const misplaced = misplacedReviewBoundary(code, entries) ??
         (invalid === undefined ? undefined : entries[invalid] ?? entries[0]);
-      return {text, code, misplaced};
+      return {text, code, misplaced, labels};
     },
   };
 }
 type RestoreComparison = ReturnType<typeof prepareLatexdiffComparison>['restore'];
 
-function attachProseAnchors(tex: string, code: string): string {
-  // Only defer a destination when literal prose immediately follows. A display,
-  // heading or other TeX command must keep its own original position.
-  const prose = /\\RRpdfanchor\{[A-Za-z0-9_-]+\}(?=[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\(?:DIF(?:add|del)|RRdelblock)\{)?\p{L}{2})/gu;
+function attachReviewAnchors(tex: string, code: string): string {
+  // Destinations and label writes alone do not cause TeX to ship a page.
+  // Give a document containing only labels a page for its review controls.
+  if (code.includes('\\label') && !code.replace(/\\(?:begin|end)\s*\{document\}|\\RRpdf(?:anchor|end)\{[\w-]+\}|\\label(?:\[[\w.:-]+\])?\s*\{[\w.:-]+\}/g, '').trim()) {
+    return tex.replace(/\\begin\s*\{document\}/, '$&\\null');
+  }
+  // A destination just before a display lands on the preceding line of prose.
+  // Keep the validated boundary in place, but emit its destination at the
+  // beginning of the first math row, including inside a deleted display.
+  const anchor = /\\RRpdfanchor\{[A-Za-z0-9_-]+\}/g;
+  const display = /\s*(?:\\DIF(?:add|del)begin\s*)?(?:\\(?:RRadd|RRdelblock|DIFadd)\{\s*)?\\begin\s*\{(?:equation\*?|align\*?|multline\*?|gather\*?|displaymath)\}/y;
+  const prose = /[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\(?:DIF(?:add|del)|RRdelblock)\{)?\p{L}{2}/uy;
   const pieces: string[] = [];
   let start = 0;
-  for (const match of code.matchAll(prose)) {
-    pieces.push(tex.slice(start, match.index), '\\RRpdfwithtext{' + match[0] + '}');
-    start = match.index + match[0].length;
+  for (const match of code.matchAll(anchor)) {
+    const end = match.index + match[0].length;
+    display.lastIndex = prose.lastIndex = end;
+    if (display.test(code)) {
+      pieces.push(tex.slice(start, match.index), '\\RRpdfwithdisplay{' + match[0] + '}',
+        tex.slice(end, display.lastIndex), '\\RRpdfplacedestination ');
+      start = display.lastIndex;
+    } else if (prose.test(code)) {
+      pieces.push(tex.slice(start, match.index), '\\RRpdfwithtext{' + match[0] + '}');
+      start = end;
+    }
   }
   return pieces.join('') + tex.slice(start);
 }
 
 // Fine markup can close \DIFadd or \DIFdel after a numerator and leave the
 // denominator outside. Inspect the generated groups before choosing that markup.
-function hasSplitFraction(body: string): boolean {
+function splitFractionAt(body: string): number | undefined {
   const groups: ('other' | 'markup' | 'numerator')[] = [];
   const tokens = /\\(DIFadd|DIFdel|[dt]?frac)(?![A-Za-z@])\s*\{|\\(?:[A-Za-z@]+|[\s\S])|[{}]/g;
   const closesGroup = /\s*\}/y;
@@ -387,10 +628,9 @@ function hasSplitFraction(body: string): boolean {
     else if (token[0] === '{') groups.push('other');
     else if (token[0] === '}' && groups.pop() === 'numerator' && groups.at(-1) === 'markup') {
       closesGroup.lastIndex = token.index! + 1;
-      if (closesGroup.test(body)) return true;
+      if (closesGroup.test(body)) return token.index;
     }
   }
-  return false;
 }
 
 // latexdiff-fast delegates its long sequences to the native diff tool. Use the
@@ -436,21 +676,24 @@ async function reviewComparison(before: string, after: string, output: string, p
       '--graphics-markup=both', '--exclude-safecmd=RRpdfanchor,RRpdfend', '--append-context2cmd=RRpdfanchor,RRpdfend',
       // latexdiff's generic citation pattern omits stars, as do its standard
       // reference patterns. The isolated renderer protects these complete calls.
-      '--append-safecmd=(?:cite|citep|citet|citealt|citealp|citenum|citeauthor|citefullauthor|citeyear|citeyearpar|citetalias|citepalias|Citep|Citet|Citealt|Citealp|Citeauthor)\\*?,(?:ref|pageref|autoref)\\*',
+      // Retain complete accent calls in deletions. Otherwise latexdiff can
+      // comment out the accented variable and leave only its argument list.
+      '--append-safecmd=(?:cite|citep|citet|citealt|citealp|citenum|citeauthor|citefullauthor|citeyear|citeyearpar|citetalias|citepalias|Citep|Citet|Citealt|Citealp|Citeauthor)\\*?,(?:ref|pageref|autoref)\\*' +
+        ',widehat,widetilde,hat,vec,tilde,bar,dot,ddot,dddot,ddddot',
       '--config=MINWORDSBLOCK=0', before, after], output, 120000, env);
     const code = maskNonCode(stdout);
     const bodyStart = code.search(/\\begin\s*\{document\}/);
     if (bodyStart < 0) throw new Error('latexdiff did not produce a complete LaTeX document.');
-    const {text, code: body, misplaced} = restore(stdout.slice(bodyStart));
-    const adapted = adaptLatexReviewMarkup(text);
-    if (mode === 'fine' && !misplaced && (hasSplitFraction(body) || adapted.unsafeAt !== undefined)) continue;
-    if (!misplaced && adapted.unsafeAt === undefined) {
-      const marked = attachProseAnchors(adapted.text, maskNonCode(adapted.text));
+    const {text, code: body, misplaced, labels} = restore(stdout.slice(bodyStart));
+    const adapted = adaptLatexReviewMarkup(text, labels);
+    const unsafeAt = adapted.unsafeAt ?? splitFractionAt(body);
+    if (!misplaced && unsafeAt === undefined) {
+      const marked = attachReviewAnchors(adapted.text, maskNonCode(adapted.text));
       return stdout.slice(0, bodyStart) + preamble + '\n' + marked;
     }
     if (mode === 'coarse') {
-      if (!misplaced && adapted.unsafeAt !== undefined) {
-        const markers = body.slice(0, adapted.unsafeAt).matchAll(/\\RRpdfanchor\{([A-Za-z0-9_-]+)\}/g);
+      if (!misplaced && unsafeAt !== undefined) {
+        const markers = body.slice(0, unsafeAt).matchAll(/\\RRpdfanchor\{([A-Za-z0-9_-]+)\}/g);
         let id: string | undefined;
         for (const marker of markers) id = marker[1];
         const entry = input.entries.find(entry => entry.id === id) ?? input.entries[0]!;
@@ -593,7 +836,7 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const after=await makeSnapshot(root,normalized,comparison.after,path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,new Set([target,...frozenInputs.keys()]));
   const preamble=(await Promise.all(['review-preamble.tex', 'review-markup.tex'].map(file=>
     fs.readFile(path.join(__dirname,'..','media',file),'utf8')))).join('\n');
-  const reviewTex = await writeReviewComparison(before, after, output, preamble, input, comparison.restore, onProgress);
+  const reviewTex = await writeReviewComparison(before, after, output, preamble + '\n' + comparison.aliases.preamble, input, comparison.restore, onProgress);
   const program=/^\s*%\s*!TEX\s+(?:program|TS-program)\s*=\s*([\w-]+)/im.exec(rootText)?.[1]?.toLowerCase()??'pdflatex';
   const engine=program==='xelatex'||program==='lualatex'?program:program==='pdflatex'||program==='latexmk'?'pdflatex':undefined;
   if(!engine)throw new Error('PDF review supports pdflatex, xelatex, or lualatex root directives.');
@@ -635,6 +878,7 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const pdf=new Uint8Array(await readBounded(path.join(output,'review.pdf'),MAX_PDF,'Generated PDF'));
   onProgress?.({stage: 'annotating', message: 'Locating changes in the compiled PDF…'});
   const anchors=await readReviewAnchors(pdf,input.entries.map(entry=>entry.id));
+  for (const index of comparison.labelEntries.keys()) anchors[index].structureOnly = true;
   const warnings=[...new Set(log.split(/\r?\n/).filter(line=>/(?:LaTeX|Package).*Warning:|Overfull \\hbox/.test(line)
     && !(duplicates.length && /LaTeX Warning: (?:Label \x60|There were multiply-defined labels)/.test(line))))].slice(0,30);
   if(useExistingBibliography) warnings.unshift('Used the existing bibliography because no local bibliography database was found.');
@@ -644,6 +888,10 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   if (duplicates.length) {
     warnings.unshift('The original has ' + duplicates.length + ' duplicate ' + (duplicates.length === 1 ? 'label' : 'labels') +
       '. References may point to the wrong location.', 'Duplicate labels in the original: ' + duplicates.slice(0,30).join(', ') + (duplicates.length > 30 ? ', …' : ''));
+  }
+  if (comparison.aliases.stale.length) {
+    warnings.unshift('The proposal still uses old label names. Check the references before applying these changes. The review PDF resolves ' +
+      comparison.aliases.stale.slice(0, 10).join(', ') + (comparison.aliases.stale.length > 10 ? ', …' : ''));
   }
   return {pdf,anchors,warnings,rightPadding: displayRightPadding(reviewTex, log, anchors)};
 }

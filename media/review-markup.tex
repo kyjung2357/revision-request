@@ -12,7 +12,7 @@
 \newcommand{\RRadd}[1]{{\color{blue}#1}}
 
 % Deletions may mix text, paragraphs, displaymath, \[...\],
-% equation/equation*, and align/align* (with their numbering and labels).
+% equation, align, multline and their starred variants.
 % Theorem-like environments and proofs retain their own headings and counters.
 % Lists retain their labels, options and indentation inside deleted passages.
 % Use the math variant automatically inside math mode.
@@ -114,6 +114,12 @@
   }
 \cs_new_protected:Npn \__rrreview_block_token:N #1
   {
+    \str_if_eq:nnTF {#1} {\todo}
+      { \__rrreview_block_todo: }
+      { \__rrreview_block_command:N #1 }
+  }
+\cs_new_protected:Npn \__rrreview_block_command:N #1
+  {
     \token_case_meaning:NnF #1
       {
         \begin { \__rrreview_block_begin:n }
@@ -127,6 +133,12 @@
   }
 \cs_new_protected:Npn \__rrreview_block_label:n #1
   { \__rrreview_flush: \label{#1} \__rrreview_block_scan: }
+\NewDocumentCommand \__rrreview_block_todo: { o m }
+  {
+    \__rrreview_flush:
+    \IfNoValueTF{#1}{\todo{#2}}{\todo[#1]{#2}}
+    \__rrreview_block_scan:
+  }
 \NewDocumentCommand \__rrreview_list_begin: { m o }
   {
     \__rrreview_flush:
@@ -145,7 +157,7 @@
 \NewDocumentCommand \__rrreview_statement_begin: { m o }
   {
     \__rrreview_flush:
-    \str_if_eq:nnTF {#1} {proof}
+    \bool_lazy_and:nnTF { \str_if_eq_p:nn {#1} {proof} } { \cs_if_exist_p:N \proofname }
       {
         \IfNoValueTF{#2}
           { \begin{proof}[\RRoriginalsout{\mbox{\proofname}}] }
@@ -163,7 +175,7 @@
   }
 \cs_new_protected:Npn \__rrreview_block_begin:n #1
   {
-    \clist_if_in:nnTF {displaymath,equation,equation*,align,align*} {#1}
+    \clist_if_in:nnTF {displaymath,equation,equation*,align,align*,multline,multline*} {#1}
       {
         \__rrreview_flush:
         \tl_set:Nn \l__rrreview_environment_tl {#1}
@@ -205,6 +217,8 @@
       {
         {align}  { \RRdelalign{align}{#2} }
         {align*} { \RRdelalign{align*}{#2} }
+        {multline}  { \RRdelmultline{multline}{#2} }
+        {multline*} { \RRdelmultline{multline*}{#2} }
       }
       { \RRdelequation{#1}{#2} }
   }
@@ -235,22 +249,43 @@
     \let\RR@originalhead\deferred@thm@head
     \def\deferred@thm@head##1{\RR@originalhead{%
       \RRoriginalsout{\mbox{##1\unskip}}\hskip\thm@headsep}}}%
-  \@ifundefined{qedsymbol}{}{%
+  % ntheorem's qedsymbol is a token register, not amsthm's printable macro.
+  \@ifpackageloaded{amsthm}{%
     \let\RR@originalqed\qedsymbol
-    \def\qedsymbol{\mbox{\RRoriginalsout{\mbox{\RR@originalqed}}}}}}
+    \def\qedsymbol{\mbox{\RRoriginalsout{\mbox{\RR@originalqed}}}}}{}}
 \newsavebox{\RR@mathbox}
 \newcommand{\RR@delmath}[2]{\begingroup
   \color{red}%
   \sbox{\RR@mathbox}{$\m@th#1#2$}%
+  \RR@strikemathbox
+\endgroup}
+\newcommand{\RR@strikemathbox}{%
   \hbox{%
     \rlap{%
       \raise\dimexpr(\ht\RR@mathbox-\dp\RR@mathbox-\ULthickness)/2\relax
       \hbox{\vrule width\wd\RR@mathbox height\ULthickness depth0pt}%
     }%
     \usebox{\RR@mathbox}%
-  }%
-\endgroup}
+  }}
 \newcommand{\RRdelmath}[1]{\mathpalette\RR@delmath{#1}}
+
+% multline measures the original rows before placing them. Strike the final
+% boxes separately so the line breaks and tags remain outside the boxes.
+\newcommand{\RR@mlopen}{%
+  \ifmeasuring@\else
+    \setbox\RR@mathbox=\hbox\bgroup
+      $\m@th\displaystyle{}\let\\\RR@mlcr
+  \fi}
+\newcommand{\RR@mlclose}{%
+  \ifmeasuring@\else
+    $\egroup\RR@strikemathbox
+  \fi}
+\NewDocumentCommand{\RR@mlcr}{s O{0pt}}{%
+  \RR@mlclose
+  \IfBooleanTF{#1}{\math@cr*[#2]}{\math@cr[#2]}%
+  \RR@mlopen}
+\newcommand{\RRdelmultline}[2]{%
+  \begin{#1}\RR@mlopen #2\RR@mlclose\end{#1}}
 
 % Display bodies run once, so labels, tags, and counter changes run once too.
 \newcommand{\RRdelequation}[2]{\begingroup

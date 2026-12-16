@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {spawn, execFile} from 'node:child_process';
 import {generateLatexReviewPdf} from '../src/latexReviewPdf';
+import {adaptLatexReviewMarkup, deletedReviewDisplay} from '../src/latexReviewMarkup';
 import type {PdfReviewSourceEntry} from '../src/pdfReviewTypes';
 
 const enabled = process.env.RR_TEST_LATEX === '1';
@@ -79,6 +80,22 @@ function oneLabel(aux: string, label: string): string {
   assert.equal(lines.length, 1, 'Write exactly one label for ' + label);
   return lines[0]!;
 }
+
+test('deleted displays strike separate cases cells and never consume a live equation number', {skip: !enabled}, async () => {
+  const old = '\\begin{equation}\\label{eq:live}\\left(x+y\\right)\\bigl(u-v\\bigr)=b\\end{equation}';
+  const cases = '\\begin{equation*}f=\\begin{cases}\\frac{1}{x}&x>0\\\\[4pt]0&x\\le0\\end{cases}\\end{equation*}';
+  const render = (s: string) => adaptLatexReviewMarkup(deletedReviewDisplay(s)!).text;
+  const {log, aux} = await compileMarkup('deleted-displays', '', [
+    render(old), '\\newcount\\cellcount\\let\\originaldelmath\\RRdelmath',
+    '\\renewcommand{\\RRdelmath}[1]{\\global\\advance\\cellcount by 1\\relax\\originaldelmath{#1}}',
+    render(cases), '\\typeout{RR-CELLS=\\the\\cellcount}',
+    '\\begin{equation}\\label{eq:live}a=b\\end{equation}',
+    '\\typeout{RR-NUMBER=\\arabic{equation}}',
+  ].join('\n'));
+  assert.match(log, /RR-CELLS=5\b/);
+  assert.match(log, /RR-NUMBER=1\b/);
+  oneLabel(aux, 'eq:live');
+});
 
 test('review text protects complete starred and optional citations and clever references', {skip: !enabled}, async t => {
   const fixture = await compileMarkup('citations', String.raw`\usepackage[authoryear]{natbib}
@@ -164,6 +181,33 @@ Hence the claim follows.
   assert.match(oneLabel(fixture.aux, 'eq:new'), /\{\{2\}/);
   oneLabel(fixture.aux, 'item:old');
   t.diagnostic('Markup PDF fixture: ' + path.join(fixture.directory, 'paper.pdf'));
+});
+
+test('deleted notes are typeset outside the strikeout box and keep their options', {skip: !enabled}, async () => {
+  const fixture = await compileMarkup('notes', String.raw`\newcommand{\todo}[2][]{%
+\ifinner\errmessage{Note trapped in a strikeout box}\fi
+\typeout{RR-NOTE=#1/#2}}`, String.raw`\RRdelblock{
+\begin{proof}First.\todo{one} Second.\todo[noline]{two} Last.\end{proof}}`);
+  assert.match(fixture.log, /RR-NOTE=\/one/);
+  assert.match(fixture.log, /RR-NOTE=noline\/two/);
+});
+
+test('deleted multline keeps line breaks, numbering and references', {skip: !enabled}, async () => {
+  const fixture = await compileMarkup('multline', '', String.raw`\RRdelblock{
+\begin{multline}\label{eq:old}
+a+b+c\\[2pt]
+=d+e\\*
+=f
+\end{multline}
+\begin{multline*}
+x+y\\
+=z
+\end{multline*}
+}
+See \eqref{eq:old}.
+\begin{equation}\label{eq:next}x=1\end{equation}`);
+  assert.match(oneLabel(fixture.aux, 'eq:old'), /\{\{1\}/);
+  assert.match(oneLabel(fixture.aux, 'eq:next'), /\{\{2\}/);
 });
 
 test('deleted align keeps each label equation number and intertext exactly once', {skip: !enabled}, async t => {

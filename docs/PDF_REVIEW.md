@@ -12,7 +12,9 @@ A LaTeX request can be shared as a standalone `.tex.rr.pdf`. The PDF contains re
 In VS Code, use **Open PDF review** for the built-in viewer. Use the page field or arrows to navigate. Scroll with the wheel and hold Ctrl while scrolling to zoom at the pointer. The toolbar shows the current zoom level.
 
 - **Fit width** uses the width of the first page. Wider review pages may require horizontal scrolling.
-- **Fit review** fits the widest page, including the right-hand controls and any additional space for long equations. The viewer reads the page sizes on demand and keeps this setting when you resize the pane. Zooming manually leaves either fit mode.
+- **Fit review** fits the widest page, including the right-hand controls and any additional space for long equations. The viewer keeps this setting when you resize the pane. Zooming manually leaves either fit mode.
+
+The built-in viewer marks changes on the right scrollbar. A pending deletion appears in red on the left, an insertion in green on the right, and a replacement in both colors. Accepted changes fill the bar in green and ignored changes fill it in red. Click a marker to jump to its review controls. Click again to cycle through overlapping markers. These markers are part of the viewer and do not change the exported PDF.
 
 The viewer draws visible pages at up to twice the physical display resolution on each axis, with a limit of 12 million pixels per page. During rapid wheel zoom it scales the current image, then redraws at the new resolution. These display settings leave the exported PDF unchanged.
 
@@ -25,6 +27,8 @@ During generation, the **Generate PDF from RR** button shows a spinner. The tool
 You can also check **Generate a review PDF** in **Create Revision Request**. The option starts unchecked and disabled; selecting a saved workspace original with a `.tex`, `.ltx`, or `.latex` extension enables it. Git-commit originals remain disabled. Creation saves the `.rr` first, then runs the same PDF build and trust confirmation. A cancelled or failed PDF build leaves the request available in its preview.
 
 Only entries that were pending at export receive PDF controls. The PDF is compiled from the current saved original: already accepted edits appear as ordinary text, and ignored edits retain the original wording. Only pending proposals receive red/blue comparison markup. Previously accepted or ignored entries keep their existing decisions; the printed change numbers retain their positions in the original request array. The **⋯** menu contains **Why** and **Accept all up to here**; the latter accepts still-pending entries through that change and preserves existing choices. In external PDF apps this menu requires PDF JavaScript support. The built-in viewer supplies its own menu. The explanation is also supplied as a PDF note/tooltip for other viewers.
+
+If several changes land at the same height on a page, the margin shows their distinct positions from left to right as `1/3`, `2/3`, `3/3`, for example. Identical positions share the same fraction. Each entry keeps its own number and decision. The `TeX` cue identifies a recognized structural or layout change that may have no visible redline. Use **⋯ → Show TeX change** in the built-in viewer to inspect both source fragments, even when the author supplied no explanation.
 
 ### What the recipient can read
 
@@ -57,11 +61,31 @@ The generator copies needed project files into temporary storage, runs [latexdif
 
 Review markup protects complete citations and references, including starred forms and optional arguments. Deleted fractions keep their math size and baseline. When the comparison contains a complete supported display, theorem, proof, or list block, the renderer preserves that structure instead of passing it through a single text-strikethrough command. It preserves labels and numbering present in the comparison; latexdiff may omit deleted headings, labels, and numbers. These rules are bundled with the extension; no shared `review-macro.tex` is required or modified, and existing manuscript review commands remain intact. If latexdiff splits an environment or math delimiter, generation retries with whole-equation markup and reports the affected change and source line if that is still unsafe.
 
-Preamble, macro-definition, comment-only, whitespace-only, and label-only changes need source review. Separate entries that share a physical source line must be merged before PDF generation. Every exported entry must have a verifiable position in the compiled PDF.
+Preamble, macro-definition, comment-only and whitespace-only changes need source review. Separate entries that share a physical source line must be merged before PDF generation. Every exported entry must have a verifiable position in the compiled PDF.
+
+### Renaming labels
+
+An entry that renames a single literal `\label{old}` to `\label{new}` can be reviewed in the PDF, even on a line by itself. The label may follow unchanged text, `\item` or the start of an equation. Its margin row has a **TeX** cue and its own Accept and Ignore controls. Use **⋯ → Show TeX change** in the built-in viewer to see the original and proposed keys. A document containing only labels gets one page for these controls.
+
+The disposable comparison declares the proposed key once. If a unique old name disappears, the review preamble lets references to that name use the new label's number and link, including its `cleveref` record. A name that is still defined keeps its own number. The generator warns when it detects literal references to a retired name in the proposal. Check the corresponding reference edits before import. Accepting the rename does not implicitly accept any reference edits or add aliases to the manuscript.
+
+This rule covers literal keys made from ASCII letters, digits, underscores, periods, colons and hyphens. A fixed optional label type can be preserved. Use source review for label-only additions, removals, computed keys or several simultaneous key changes within one entry. New duplicate labels still block generation.
 
 ### Change boundaries and compiler warnings
 
-For multiple changes in a document containing math, the generator can add temporary markers to the comparison copies. It can also compare inline math that spans changes as a display, then restore the original delimiters. Both copies must agree on the markers and delimiters. The generator checks the returned markers and the ordered start and end of every change before compiling. If a whole-equation retry still leaves ambiguous boundaries, the error identifies the change number and source line. Review that entry in the source preview.
+When a change starts with a recognized display, its PDF destination is placed in the first row of the formula. This keeps a separate change to the preceding sentence from sharing the formula's margin cue.
+
+For `\frac`, `\dfrac` or `\tfrac` with braced arguments on separate lines, a change can cover just the numerator or just the denominator. When both versions contain the complete argument within the entry, the surrounding material matches and the math comparison supports the argument, the generator places that entry's markers inside the argument in the temporary copies. Adjacent numerator and denominator edits keep separate controls, including in nested fractions. The saved request retains its original line ranges and IDs. A split fraction that remains unsafe after a whole-equation retry stops PDF generation.
+
+The generator can add temporary markers to the comparison copies, even for a single change. A separator keeps a following TeX group from becoming an argument of a marker. For inline math split across lines, the generator can temporarily compare the formula as a display and then restore its original delimiters. A change to a single supported text or reference command at that boundary can be marked separately so a whole-equation retry keeps just one review destination.
+
+For a complete deleted display in a supported environment, the renderer preserves the math and removes active `\label` and `\tag` commands from the deleted copy. It uses an unnumbered environment to keep subsequent equation numbers stable. In supported `cases` blocks it strikes each expression and condition separately, keeping alignment tabs and row breaks outside the strikes.
+
+For simple inline formulas with identical surrounding text and for supported displays with matching rows, the renderer compares complete math tokens and arguments. A changed exponent or coefficient can receive its own strike and addition while a common left-hand side appears once. An equivalent change of layout, such as moving an equality to `align*`, can use the proposed layout alone. Unknown commands, complex alignment changes and large formulas fall back to the ordinary comparison. If latexdiff comments out a recognized grouping delimiter or splits a math accent from its argument, the generator retries with whole equations and stops if the result is still unsafe.
+
+In the disposable comparison copies only, a paragraph starting with `{\color{red}` or `{\color{blue}` and a standalone line containing either color declaration are treated as earlier correction marks. This convention can also suppress deliberate paragraph coloring in the review PDF. Inline `\textcolor`, literal text, and colors inside recognized math, figure and table environments are preserved. When the manuscript loads `hyperref`, the review preamble requests borderless links so link frames do not cover small edits.
+
+The temporary markers and inline delimiters must match in both comparison copies. The generator checks the returned markers and the ordered start and end of every change before compiling. If a whole-equation retry still leaves ambiguous boundaries, the error identifies the change number and source line. Review that entry in the source preview.
 
 When TeX reports an overwide display on a line tagged with a verified change, the PDF places the controls farther right on that page. The extra space is capped at ten inches. Check long equations visually, especially if TeX could not associate the overflow with a tagged line.
 

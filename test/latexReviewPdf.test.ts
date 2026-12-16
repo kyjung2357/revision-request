@@ -3,7 +3,10 @@ import test from 'node:test';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {PDFDocument,PDFName,PDFString} from 'pdf-lib';
+import {createHash} from 'node:crypto';
+import {createPortableReviewPdf, readPortableReviewPdf, updatePortableReviewPdfDecision} from '../src/portableReviewPdf';
 import {displayRightPadding,findFastLatexdiff,generateLatexReviewPdf,prepareLatexdiffComparison,prepareReviewSources,readReviewAnchors} from '../src/latexReviewPdf';
+import {isStructureOnlyChange} from '../src/latexReviewRules';
 import type {PdfReviewSourceEntry} from '../src/pdfReviewTypes';
 import {parseRequestDocument,resolveRequest} from '../src/request';
 import {createTrackedReview} from '../src/reviewRebase';
@@ -90,6 +93,45 @@ test('comparison tokens round-trip multiline inline math without touching other 
   }
 });
 
+function proofHeading(open = '$', close = '$') {
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+    '\\begin{enumerate}', '\\item\\label{EV1} First.', '\\item\\label{EV2} Second.',
+    '\\item\\label{EV4} Revised.', '\\end{enumerate}',
+    '  \\textit{Proof of ' + open + '\\textup{\\ref{EV1}} \\Longrightarrow',
+    '  \\textup{\\ref{EV2}}' + close + '.}', 'Next paragraph.', '\\end{document}', ''].join('\r\n');
+  return {source, entries: [entry(source, '\\ref{EV2}', '\\ref{EV4}', 'heading')]};
+}
+
+test('one changed reference crossing an inline math boundary stays unique even for whole-equation comparisons', () => {
+  for (const [open, close] of [['$', '$'], ['\\(', '\\)']] as const) {
+    const {source, entries} = proofHeading(open, close);
+    const comparison = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+    // Coarse mode would duplicate every destination in a changed display.
+    assert.equal(comparison.before, comparison.after);
+    const {text, misplaced} = comparison.restore(comparison.before);
+    assert.equal(misplaced, undefined);
+    assert.ok(text.includes('\\textit{Proof of ' + open + '\\textup{\\ref{EV1}} \\Longrightarrow'));
+    assert.ok(text.includes(close + '.}\r\n\\RRpdfend{heading}'));
+    assert.match(text, /\\RRpdfanchor\{heading\}\\DIFdel\{\s*\\textup\{\\ref\{EV2\}\}\}\\RRadd\{\s*\\textup\{\\ref\{EV4\}\}\}/);
+    assert.ok(comparison.restore(comparison.before.replace(/\\RRpdfguard\{close\d+\}/, '')).misplaced);
+  }
+});
+
+test('a leading group cannot become an argument of a review guard on either side', () => {
+  for (const [old, next] of [['{Old}', 'New'], ['Old', '  {New}'], ['[Old]', 'New']] as const) {
+    const source = ['\\begin{document}', old, 'Rest.', '\\end{document}'].join('\n');
+    const entries = [entry(source, old, next, 'group')];
+    const marked = prepareReviewSources(source, entries);
+    const comparison = prepareLatexdiffComparison(marked, entries);
+    for (const side of ['before','after'] as const) {
+      const text = comparison[side];
+      assert.match(text, /\\RRpdfguard\{anchor1group\}\./);
+      assert.equal(comparison.restore(text).text, marked[side]);
+      assert.ok(comparison.restore(text.replace('anchor1group}.', 'anchor1group}')).misplaced);
+    }
+  }
+});
+
 test('comparison rejects changed IDs, missing guards, commented markers and duplicate boundaries', () => {
   const source = article.replace('Old paragraph has an old phrase.', 'Old phrase $x$.');
   const entries = [entry(source,'Old phrase','New phrase','intro'), {...entry(source,'b+c','b+d','math'),index:1}];
@@ -112,6 +154,63 @@ test('review snapshot rejects stale spans, duplicate IDs, overlaps, preamble and
   const valid=entry(article,'Old paragraph','New paragraph');
   for(const entries of [[{...valid,before:'different'}],[valid,valid],[{...valid,start:-1}],[entry(article,'\\documentclass{article}','\\documentclass{book}')]])assert.throws(()=>prepareReviewSources(article,entries));
   const comments=article.replace('Old paragraph has an old phrase.','% old comment');assert.throws(()=>prepareReviewSources(comments,[entry(comments,'% old comment','% new comment')]));
+});
+
+test('unchanged prose cannot hide indentation, comment or unsupported label edits', () => {
+  for (const [old, next] of [['Old sentence. % note', 'Old sentence. % edit'],
+    ['  Old sentence.', 'Old sentence.'], ['Old sentence.\\label{a}', 'Old sentence.'],
+    ['\\label{old}', '\\label{\\dynamic}'], ['\\verb|\\label{a}|', '\\verb|\\label{b}|']] as const) {
+    const source = '\\begin{document}\n' + old + '\n\\end{document}';
+    assert.throws(() => prepareReviewSources(source, [entry(source, old, next)]), /source preview/);
+  }
+  const escaped = 'Price \\% five.';
+  assert.doesNotThrow(() => prepareReviewSources(escaped, [entry(escaped, escaped, 'Price \\% six.')]));
+  assert.ok(isStructureOnlyChange('\\end{proof}', '\\end{proof}}\n\n{\\color{blue}'));
+  assert.ok(!isStructureOnlyChange('$C^2$', '$C^3$'));
+  assert.ok(!isStructureOnlyChange('$x^{23}$', '$x^23$'));
+  assert.ok(!isStructureOnlyChange('A B', 'AB'));
+  assert.ok(isStructureOnlyChange('\\begin{equation*}a=b\\end{equation*}', '\\begin{align*}a &= b\\end{align*}'));
+});
+
+test('literal label renames keep one guarded review entry and preserve the surrounding TeX', () => {
+  for (const line of ['  \\label{ex:old}', '\\item \\label{ex:old}', 'Text.\\label{ex:old} % keep',
+    '\\begin{equation} \\label{ex:old}', '\\label[example]{ex:old}']) {
+    const source = ['\\begin{document}', line, 'Text.', '\\end{document}'].join('\r\n');
+    const edits = [entry(source, 'ex:old', 'ex:new', 'label')];
+    const marked = prepareReviewSources(source, edits);
+    const strip = (s:string) => s.replace(/\\RRpdf(?:anchor|end)\{label\}/g, '');
+    assert.equal(strip(marked.before), source);
+    assert.equal(strip(marked.after), source.replace('ex:old', 'ex:new'));
+    const comparison = prepareLatexdiffComparison(marked, edits);
+    assert.equal(comparison.before, comparison.after);
+    assert.equal(comparison.restore(comparison.before).text, marked.after);
+    assert.equal(comparison.restore(comparison.before.replace('\\RRpdfguard{end0label}', '')).misplaced?.id, 'label');
+  }
+});
+
+test('a reused key keeps its own reference number after consecutive label renames', () => {
+  const source = '\\begin{document}\n\\label{a}\n\\label{b}\n\\end{document}';
+  const edits = [entry(source, '\\label{a}', '\\label{b}', 'x'),
+    {...entry(source, '\\label{b}', '\\label{c}', 'y'), index: 1}];
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(source, edits), edits);
+  assert.equal(comparison.aliases.preamble, '\\RRpdfalias{a}{b}\n');
+  assert.equal(comparison.labelEntries.size, 2);
+});
+
+test('the comparison neutralizes manuscript correction groups without changing math, figures or literal text', () => {
+  const source = ['\\documentclass{article}', '\\newcommand{\\custom}{\\color{red}}', '\\begin{document}',
+    '{\\color{blue} Keep this.}', '{\\color{red}', 'Original text.', '}', '\\begin{figure}',
+    '{\\color{red} red legend}', '\\end{figure}', '\\begin{equation*}', '{\\color{blue} x}',
+    '\\end{equation*}', '\\verb|{\\color{red} text}|', '% {\\color{blue}', '\\end{document}'].join('\n');
+  const entries = [entry(source, 'Original text.', 'Revised text.')];
+  const marked = prepareReviewSources(source, entries);
+  const comparison = prepareLatexdiffComparison(marked, entries);
+  assert.ok(marked.before.includes('{\\color{red}\n'));
+  for (const side of ['before','after'] as const) {
+    const text = comparison.restore(comparison[side]).text;
+    assert.equal(text, marked[side].replace('{\\color{blue} Keep', '{\\relax{} Keep')
+      .replace('{\\color{red}\n', '{\\relax{}\n'));
+  }
 });
 
 test('PDF anchors use named destinations and reject missing change positions',async()=>{
@@ -235,6 +334,256 @@ test('real PDF keeps distinct review destinations when an expression moves betwe
   await checkCompiledFixture(source, entries);
 });
 
+const oldDisplay = '\\begin{equation*}\n c(t)=-\\frac12 (s(t)^{-2})\'\'=z|c(t)|.\n\\end{equation*}\n';
+const newDisplay = [
+  '\\begin{align*}',
+  ' u(t+h)&=u(t)+h\\dot u(t)+\\frac{h^2}{2}\\ddot u(t)+\\frac{h^3}{6}\\dddot u(t),\\\\',
+  ' \\dot u(t+h)&=\\dot u(t)+h\\ddot u(t)+\\frac{h^2}{2}\\dddot u(t),\\\\',
+  ' s(t+h)&=s(t)+h\\dot s(t)+\\frac{h^2}{2}\\ddot s(t).',
+  '\\end{align*}', '',
+].join('\n');
+const oldCases = '\\begin{cases}\n a & x>0, \\\\\n b & x=0, \\\\\n c & x<0.\n\\end{cases}\n';
+const newAtom = '\\mathbf{0}_{V}\n';
+const displayPaper = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+  'Before.', '\\begin{equation*}', 'F(x)=', oldCases.trimEnd(), '\\end{equation*}',
+  'Next.', oldDisplay.trimEnd(), 'After.', '\\end{document}', ''].join('\n');
+
+test('deleting a whole display keeps its cases, alignment tabs and row breaks inside one verified change', () => {
+  const display = '\\begin{equation*}\nF(x)=\n' + oldCases + '\\end{equation*}\n';
+  const entries = [entry(displayPaper, display, '', 'removed')];
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(displayPaper, entries), entries);
+  assert.equal(comparison.before, comparison.after);
+  const {text, misplaced} = comparison.restore(comparison.before);
+  assert.equal(misplaced, undefined);
+  assert.equal(text.match(/\\DIFdel\{/g)?.length, 7);
+  assert.ok(text.replace(/\\DIFdel\{([^{}]*)\}/g, '$1').includes(oldCases));
+  assert.ok(text.includes('\\RRpdfanchor{removed}\\begin{equation*}'));
+  assert.ok(comparison.restore(comparison.before.replace('\\RRpdfend{removed}', '')).misplaced);
+  const numbered = display.replace('equation*}', 'equation}\\label{eq:removed}').replace('equation*}', 'equation}');
+  const source = displayPaper.replace(display, numbered);
+  const changes = [entry(source, numbered, '', 'removed')];
+  const normal = prepareLatexdiffComparison(prepareReviewSources(source, changes), changes);
+  assert.equal(normal.before, normal.after);
+  const restored = normal.restore(normal.before);
+  assert.equal(restored.misplaced, undefined);
+  assert.doesNotMatch(restored.text, /\\label\{eq:removed\}/);
+  assert.match(restored.text, /\\begin\{displaymath\}/);
+  assert.equal(restored.text.match(/\\DIFdel\{/g)?.length, 7);
+});
+
+test('real PDF retains deleted math grouping and marks only a changed exponent in unchanged surrounding prose',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const product = '\\bigl(a+b\\bigr)\\left(c-d\\right) = (e+f)\\bigl(g+h\\bigr)';
+  const display = '\\begin{equation}\\label{eq:old}\n' + product + '\n\\end{equation}\n';
+  const before = 'For $x>0$, take $s_{a,b} \\in C^2([0,1])$.';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+    '\\begin{equation}\\label{eq:old}x=1\\end{equation}', 'First.', display.trimEnd(), before,
+    'Last.', '\\end{document}', ''].join('\n');
+  const entries = [entry(source, display, '', 'product'),
+    {...entry(source, before, before.replace('C^2', 'C^3'), 'exponent'), index: 1}];
+  const output = await checkCompiledFixture(source, entries);
+  const tex = (await fs.readFile(path.join(output, 'review.tex'), 'utf8')).split('\\begin{document}').at(-1)!;
+  assert.equal(tex.split('\\label{eq:old}').length, 2);
+  assert.ok(tex.includes(product));
+  assert.ok(tex.includes(before.replace('C^2', 'C^{\\RRdelmath{2}\\,\\RRadd{3}}')));
+});
+
+test('an equation replaced by an alignment is restored as two complete displays under one ID', () => {
+  const entries = [entry(displayPaper, oldDisplay, newDisplay, 'taylor')];
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(displayPaper, entries), entries);
+  assert.equal(comparison.before, comparison.after);
+  const {text, misplaced} = comparison.restore(comparison.before);
+  assert.equal(misplaced, undefined);
+  assert.ok(text.includes('\\RRpdfanchor{taylor}\\DIFdel{' + oldDisplay + '}\\RRadd{' + newDisplay + '}\\RRpdfend{taylor}'));
+  assert.ok(comparison.restore(comparison.before.replace('\\RRpdfend{taylor}', '')).misplaced);
+  for (const next of [oldDisplay.replace('c(t)', 'd(t)'), newDisplay + 'extra\n', newDisplay.replace('\\end{align*}', '')]) {
+    const edits = [entry(displayPaper, oldDisplay, next)];
+    const normal = prepareLatexdiffComparison(prepareReviewSources(displayPaper, edits), edits);
+    assert.notEqual(normal.before, normal.after, 'retain normal comparison for same-kind or incomplete environments');
+  }
+});
+
+test('a document with only a label ships one page for its decision',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const source = '\\documentclass{article}\n\\begin{document}\n  \\label{item:old}\n\\end{document}\n';
+    const out = await checkCompiledFixture(source, [entry(source, '  \\label{item:old}', '\\label{item:new}')]);
+    assert.equal((await PDFDocument.load(await fs.readFile(path.join(out, 'review.pdf')))).getPageCount(), 1);
+    assert.match(await fs.readFile(path.join(out,'review.aux'),'utf8'), /\\newlabel\{item:new\}/);
+});
+
+test('a standalone label rename builds a PDF and resolves a surviving reference with a warning',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const source = ['\\documentclass{article}', '\\usepackage{cleveref}', '\\begin{document}',
+      '\\section{Example}', '  \\label{sec:old}', 'See \\cref{sec:old}.', '\\end{document}', ''].join('\n');
+    const edits = [entry(source, '\\label{sec:old}', '\\label{sec:new}', 'rename')];
+    assert.deepEqual(prepareLatexdiffComparison(prepareReviewSources(source, edits), edits).aliases.stale, ['sec:old']);
+    const output = await checkCompiledFixture(source, edits);
+    const aux = await fs.readFile(path.join(output, 'review.aux'),'utf8');
+    assert.match(aux,/\\newlabel\{sec:new\}/);
+    assert.match(aux,/\\newlabel\{sec:new@cref\}/);
+    assert.doesNotMatch(aux,/\\newlabel\{sec:old/);
+    assert.doesNotMatch(await fs.readFile(path.join(output,'review.log'),'utf8'), /undefined references|Reference .* undefined|multiply-defined labels/);
+    const tex = await fs.readFile(path.join(output,'review.tex'),'utf8');
+    assert.equal(tex.split('\\label{sec:new}').length, 2);
+    assert.ok(tex.includes('\\RRpdfanchor{rename}\\label{sec:new}\\RRpdfend{rename}'));
+});
+
+test('label, reference and prose changes retain independent PDF decisions after earlier decisions',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const baseline = ['\\documentclass{article}', '\\usepackage{amsmath,hyperref,cleveref}', '\\begin{document}',
+      'Old introduction.', 'Kept text.', '\\begin{equation}', '  \\label{eq:old}', 'x=2', '\\end{equation}',
+      'See \\cref{eq:old}.', 'Old conclusion.', '\\end{document}', ''].join('\n');
+    const source = baseline.replace('Old introduction.', 'Current introduction.');
+    const request = parseRequestDocument(JSON.stringify({path:'paper.tex', request:[
+      {line:4,before:'Old introduction.',after:'Current introduction.',status:'accepted'},
+      {line:5,before:'Kept text.',after:'Ignored text.',status:'ignored'},
+      {line:7,before:'eq:old',after:'eq:new',status:'pending',reason:'Rename the equation.'},
+      {line:8,before:'x=2',after:'x=3',status:'pending'},
+      {line:10,before:'\\cref{eq:old}',after:'\\cref{eq:new}',status:'pending'},
+      {line:11,before:'Old conclusion.',after:'New conclusion.',status:'pending'},
+    ]}));
+    const resolved = resolveRequest(request,source,baseline);
+    const pending = createTrackedReview(resolved.file,resolved.decisions).entries.filter(x=>x.decision==='pending');
+    const entries = pending.map(({hunk,start,end})=>({id:hunk.id,index:resolved.entryIndexByHunkId[hunk.id]!,
+      start,end,before:source.slice(start,end),after:hunk.after}));
+    const workspaceRoot = await fs.mkdtemp(path.resolve('.codex-labels-'));
+    const targetPath = path.join(workspaceRoot,'paper.tex'), outputDirectory = path.join(workspaceRoot,'out');
+    await fs.writeFile(targetPath,source);
+    const result = await generateLatexReviewPdf({workspaceRoot,targetPath,outputDirectory,source,entries});
+    assert.deepEqual(result.anchors.map(a=>a.entryId),entries.map(e=>e.id));
+    assert.deepEqual(result.anchors.map(a=>!!a.structureOnly),[true,false,false,false]);
+    assert.ok(!result.warnings.some(w=>/undefined|unresolved|multiply|still refers/i.test(w)),JSON.stringify(result.warnings));
+    const aux = await fs.readFile(path.join(outputDirectory,'review.aux'),'utf8');
+    assert.match(aux,/\\newlabel\{eq:new\}/);
+    assert.doesNotMatch(aux,/\\newlabel\{eq:old/);
+    const manifest = {format:'revision-request-pdf' as const,formatVersion:1 as const,exportId:'label-test',
+      createdAt:new Date().toISOString(),path:request.path,proposalIdentity:resolved.identity,
+      sourceHash:createHash('sha256').update(source).digest('hex'),request,
+      entries:entries.map(({id,index})=>({id,index,originalDecision:'pending' as const,
+        ...(request.request[index].reason ? {reason:request.request[index].reason} : {})}))};
+    const bytes = await createPortableReviewPdf(result.pdf,manifest,result.anchors);
+    const saved = await updatePortableReviewPdfDecision(bytes,entries[0].id,'accepted');
+    const reopened = await readPortableReviewPdf(saved.bytes);
+    assert.deepEqual(reopened.manifest,manifest);
+    assert.deepEqual(reopened.decisions, Object.fromEntries(entries.map(({id},i)=>[id,i?'pending':'accepted'])));
+    assert.equal(await fs.readFile(targetPath,'utf8'),source);
+});
+
+test('real PDF preserves deleted cases rows and unbraced accents in a replacement alignment',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const entries = [entry(displayPaper, oldCases, newAtom, 'cases'),
+    {...entry(displayPaper, oldDisplay, newDisplay, 'taylor'), index: 1}];
+  const output = await checkCompiledFixture(displayPaper, entries);
+  const tex = (await fs.readFile(path.join(output, 'review.tex'), 'utf8')).replace(/\r\n/g, '\n');
+  const region = tex.split('\\RRpdfanchor{cases}')[1]!.split('\\RRpdfend{cases}')[0]!;
+  assert.equal(region.match(/\\DIFdel\{/g)?.length, 6);
+  assert.ok(region.replace(/\\DIFdel\{([^{}]*)\}/g, '$1').includes(oldCases));
+  assert.ok(region.includes('\\RRadd{' + newAtom + '}'));
+  const placed = oldDisplay.replace(/\\begin\{[^}]+\}/, '$&\\RRpdfplacedestination ');
+  assert.ok(tex.includes('\\RRpdfwithdisplay{\\RRpdfanchor{taylor}}\\RRdelblock{' + placed + '}\\RRadd{' + newDisplay + '}\\RRpdfend{taylor}'));
+  assert.doesNotMatch(tex, /\\d{1,3}ot\s*\\DIF/);
+});
+
+test('real PDF retains complete deleted accents in otherwise unchanged math environments',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const old = '\\widehat{g}(m+h)+\\widehat{g}(m-h)+\\dot{u}(t)\n';
+  const source = displayPaper.replace(oldDisplay, '\\begin{equation*}\n' + old + '\\end{equation*}\n');
+  const output = await checkCompiledFixture(source, [entry(source, old, 'D(t)=x+y\n')]);
+  const tex = (await fs.readFile(path.join(output, 'review.tex'), 'utf8')).replace(/(?<!\\)%[^\r\n]*/g, '');
+  assert.equal(tex.match(/\\widehat\{g\}/g)?.length, 2);
+  assert.ok(tex.includes('\\dot{u}'));
+});
+
+function fractionFixture(nl = '\n') {
+  const num = '    \\frac{\\tau_{\\sigma, z}(t) + \\tau_{\\sigma, z}(s)}';
+  const den = '    {\\hat{s}(t)^{-1} + \\hat{s}(s)^{-1}}.';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+    '\\begin{equation*}', '    \\frac{\\widehat{\\gamma}(t) - \\widehat{\\gamma}(s)}{t-s}', '    =',
+    num, den, '\\end{equation*}', '\\end{document}', ''].join(nl);
+  return {source, num, den,
+    top: entry(source, num + nl, num.replaceAll('\\tau_{\\sigma, z}', '\\widehat{\\tau}') + nl, 'top'),
+    bottom: entry(source, den + nl, den.replace('{s}', '{u}') + nl, 'bottom')};
+}
+
+test('split fraction argument guards preserve the original spans, exact ID order and shared terms', () => {
+  for (const nl of ['\n', '\r\n']) {
+    const {source, top, bottom, num, den} = fractionFixture(nl);
+    for (const entries of [[top], [bottom], [top, {...bottom, index: 1}]]) {
+      const marked = prepareReviewSources(source, entries);
+      const comparison = prepareLatexdiffComparison(marked, entries);
+      assert.equal(comparison.before, comparison.after);
+      const {text, misplaced} = comparison.restore(comparison.before);
+      assert.equal(misplaced, undefined);
+      assert.ok(text.includes('\\frac{\\widehat{\\gamma}(t) - \\widehat{\\gamma}(s)}{t-s}'));
+      const change = '\\RRdelmath{\\tau_{\\sigma, z}}\\,\\RRadd{\\widehat{\\tau}}';
+      const numerator = entries.includes(top)
+        ? '    \\frac{\\RRpdfanchor{top}' + change + '(t) + ' + change + '(s)\\RRpdfend{top}}' : num;
+      const denominator = entries.some(e => e.id === 'bottom')
+        ? '    {\\RRpdfanchor{bottom}\\hat{\\RRdelmath{s}\\,\\RRadd{u}}(t)^{-1} + \\hat{s}(s)^{-1}\\RRpdfend{bottom}}.' : den;
+      assert.ok(text.includes(numerator + nl + denominator), text);
+      assert.equal(top.before, num + nl);
+      assert.equal(top.end, bottom.start);
+      assert.equal(marked.before.replace(/\\RRpdf(?:anchor|end)\{\w+\}/g, ''), source);
+      for (const e of entries) {
+        const guard = '\\RRpdfguard{end1' + e.id + '}';
+        assert.equal(comparison.restore(comparison.before.replace(guard, '')).misplaced?.id, e.id);
+        assert.ok(comparison.restore(comparison.before.replace(guard, guard + guard)).misplaced);
+      }
+    }
+  }
+});
+
+test('two adjacent edits in a nested fraction stay within the innermost arguments', () => {
+  const source = ['\\begin{document}', '\\begin{equation*}', '\\frac{\\frac{m}', '{n}}',
+    '{k}', '\\end{equation*}', '\\end{document}'].join('\n');
+  const entries = [entry(source, '{m}', '{a}', 'm'), {...entry(source, '{n}', '{b}', 'n'), index: 1}];
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+  assert.equal(comparison.before, comparison.after);
+  const {text, misplaced} = comparison.restore(comparison.before);
+  assert.equal(misplaced, undefined);
+  assert.ok(text.includes('\\frac{\\frac{\\RRpdfanchor{m}\\RRdelmath{m}\\,\\RRadd{a}\\RRpdfend{m}}\n'
+    + '{\\RRpdfanchor{n}\\RRdelmath{n}\\,\\RRadd{b}\\RRpdfend{n}}}\n{k}'));
+});
+
+test('fraction handling never discards changed surroundings or treats an ordinary group as a denominator', () => {
+  for (const [old, next, rest] of [
+    ['X=\\frac{a}', 'Y=\\frac{b}', '{c}'], ['\\frac{a}', '\\dfrac{b}', '{c}'],
+    ['\\frac{a}', '\\frac{b}', '+{c}'], ['\\hat{a}', '\\hat{b}', '{c}'],
+    ['\\frac{a}', '\\frac{b}', '{c'], ['\\frac{a}', '\\frac{b}', '% comment only'],
+  ]) {
+    const source = ['\\begin{document}', '\\begin{equation*}', old, rest, '\\end{equation*}', '\\end{document}'].join('\n');
+    const entries = [entry(source, old, next)];
+    const comparison = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+    assert.notEqual(comparison.before, comparison.after);
+    assert.ok(comparison.before.includes(old) && comparison.after.includes(next));
+  }
+});
+
+test('real PDF keeps a split fraction intact with independent numerator, denominator and nested changes',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const {source: first, top, den} = fractionFixture('\r\n');
+    const source = first.replace('\\end{document}', [
+      '\\begin{equation*}', 'Q=\\dfrac{p}', '  {q+1}.', '\\end{equation*}',
+      '\\begin{equation*}', 'R=\\frac{\\tfrac{x}{y}+u}', '  {v+2}', '\\end{equation*}',
+      'Inline $\\frac{1+\\frac{m}', ' {n}}{d}$ finishes here.', '\\end{document}',
+    ].join('\r\n'));
+    const entries = [top, entry(source, 'q+1', 'q+3', 'den'),
+      entry(source, '{x}{y}', '{z}{y}', 'nested'), entry(source, 'v+2', 'v+4', 'next'),
+      entry(source, '{m}', '{k}', 'inner')].map((e,index) => ({...e,index}));
+    const out = await checkCompiledFixture(source, entries);
+    const body = (await fs.readFile(path.join(out,'review.tex'),'utf8')).split('\\begin{document}').at(-1)!;
+    assert.equal(body.split(den.trim()).length, 2);
+    assert.match(body, /\\frac\{\\RRpdfanchor\{top\}.*\\RRpdfend\{top\}\}\s*\{\\hat/);
+    assert.match(body, /\\dfrac\{p\}\s*\{\\RRpdfanchor\{den\}q\+\\RRdelmath\{1\}/);
+    assert.match(body, /\\frac\{\\RRpdfanchor\{nested\}\\tfrac\{\\RRdelmath\{x\}.*\}\{y\}\+u\\RRpdfend\{nested\}\}\s*\{\\RRpdfanchor\{next\}/);
+    assert.match(body, /\$\\frac\{1\+\\frac\{\\RRpdfanchor\{inner\}.*\\RRpdfend\{inner\}\}\s*\{n\}\}\{d\}\$/);
+    assert.doesNotMatch(body,/\\RRpdfguard/);
+    assert.deepEqual([...body.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m => m[1]+m[2]),
+      entries.flatMap(e=>['anchor'+e.id,'end'+e.id]));
+    const anchors = await readReviewAnchors(await fs.readFile(path.join(out, 'review.pdf')), entries.map(e=>e.id));
+    assert.ok(anchors[2].y > anchors[3].y, 'numerator and denominator must have independent destinations');
+});
+
 test('real PDF keeps a new fraction intact when its denominator starts on a separate line',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
   const untouched = '\\(\\frac{x}\n   {y}\\)';
@@ -280,6 +629,30 @@ test('real PDF separates repeated wording across changed and inserted displays',
   assert.match(text, /\\RRpdfanchor\{formula\}[\s\S]*?\\DIFadd[\s\S]*?\\RRpdfend\{formula\}/);
 });
 
+test('real PDF preserves a two-line proof heading and changes after a grouped proof opening',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const {source, entries} = proofHeading();
+  const grouped = source.replace('\\begin{document}', '\\usepackage{amsthm,xcolor}\r\n\\begin{document}')
+    .replace('Next paragraph.', '{\\color{blue}\r\n\\begin{proof}\r\nOld claim.\r\n\\end{proof}}');
+  const changes = [
+    entry(grouped, '\\ref{EV2}', '\\ref{EV4}', 'heading'),
+    {...entry(grouped, '{\\color{blue}\r\n\\begin{proof}', '\\begin{proof}', 'opening'), index: 1},
+    {...entry(grouped, 'Old claim.', 'Revised claim.', 'claim'), index: 2},
+    {...entry(grouped, '\\end{proof}}', '\\end{proof}', 'closing'), index: 3},
+  ];
+  for (const [tex, edits] of [[source, entries], [grouped, changes]] as const) {
+    const output = await checkCompiledFixture(tex, edits);
+    const text = await fs.readFile(path.join(output, 'review.tex'), 'utf8');
+    const body = text.slice(text.indexOf('\\begin{document}'));
+    assert.doesNotMatch(body, /\\RRpdfguard|\\begin\{equation/);
+    assert.equal(body.match(/\\ref\{EV1\}/g)?.length, 1);
+    assert.match(body, /\\RRpdfanchor\{heading\}[^$]*\\ref\{EV2\}[^$]*\\ref\{EV4\}[^$]*\$\.\}\s*\\RRpdfend\{heading\}/);
+    for (const {id} of edits) for (const kind of ['anchor','end']) {
+      assert.equal(body.split('\\RRpdf' + kind + '{' + id + '}').length - 1, 1);
+    }
+  }
+});
+
 test('real PDF restores inline math delimiters around multiple changes without duplicating destinations',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
   const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
@@ -322,6 +695,7 @@ test('real PDF rejects new duplicate labels and duplicates that cannot be verifi
   const workspace = await fs.mkdtemp(path.resolve('.codex-review-duplicate-'));
   const targetPath = path.join(workspace,'paper.tex');
   for (const [name, second, old, replacement] of [
+    ['rename', '\\section{Two}\\label{two}', '\\label{two}', '\\label{one}'],
     ['new', '\\section{Two}', 'Old prose.', 'New prose.\\label{one}'],
     ['modified', '\\section{Two}\\label{one}', 'Two', 'Updated'],
     ['dynamic', '\\section{Two}\\secondlabel', 'Old prose.', 'New prose.'],
@@ -333,6 +707,90 @@ test('real PDF rejects new duplicate labels and duplicates that cannot be verifi
       entries:[entry(source,old,replacement)], outputDirectory:path.join(workspace,'.codex-'+name)}), /duplicate labels/, name);
     assert.equal(await fs.readFile(targetPath,'utf8'),source);
   }
+});
+
+function statementChanges() {
+  const common = 'The uniform approximation controls every coefficient because each term can be estimated separately.';
+  const theorem = String.raw`\begin{theorem}[Old statement]\label{thm:bound}
+OLD assertion. ${common}
+\begin{equation}\label{eq:bound}a=b+c\end{equation}
+\end{theorem}
+`;
+  const proof = String.raw`\begin{proof}
+By \ref{thm:bound}, \eqref{eq:bound} and \ref{sec:keep}, the bound follows.
+\begin{multline*}
+a+b+c\\
+=d+e
+\end{multline*}
+\end{proof}
+`;
+  const source = String.raw`\documentclass{article}
+\usepackage{amsmath}
+\usepackage[amsmath,thmmarks]{ntheorem}
+\newtheorem{theorem}{Theorem}
+\theoremstyle{nonumberplain}
+\newtheorem{proof}{Proof}
+\AddToHook{env/theorem/before}{\newpage}
+\begin{document}
+\section{Estimates}\label{sec:keep}
+Original introduction.
+
+${theorem}
+${proof}
+Conclusion.
+\end{document}
+`;
+  function insert(at: number, after: string, id: string) {
+    return {id, start: at, end: at, before: '', after};
+  }
+  const at = source.indexOf('Conclusion.');
+  const entries = [
+    entry(source, 'Original introduction.', 'Revised introduction.', 'intro'),
+    insert(source.indexOf(theorem) - 1, theorem.replace('Old statement', 'New statement').replace('OLD', 'NEW'), 'newthm'),
+    entry(source, theorem, '', 'oldthm'),
+    insert(source.indexOf(proof) - 1, proof.replace('the bound follows', 'this proves the estimate'), 'newproof'),
+    entry(source, proof, '', 'oldproof'),
+    insert(at, 'Consequently, we obtain\n', 'lead'),
+    insert(at, '\\begin{equation*}d=e\\end{equation*}\n', 'display'),
+    insert(at, 'as claimed.\n', 'tail'),
+  ].map((change, index) => ({...change, index}));
+  return {source, entries};
+}
+
+test('complete one-sided statements require both adjacent guards and restore only their own content', () => {
+  const {source, entries} = statementChanges();
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+  for (const side of [comparison.before, comparison.after]) {
+    assert.doesNotMatch(side, /OLD assertion|NEW assertion/);
+    assert.equal(comparison.restore(side).misplaced, undefined);
+    for (const broken of [
+      side.replace('\\RRpdfend{newthm}', ''),
+      side.replace('\\RRpdfanchor{oldthm}', '%\\RRpdfanchor{oldthm}'),
+      side.replace('\\RRpdfend{oldproof}', 'stray material\\RRpdfend{oldproof}'),
+    ]) assert.ok(comparison.restore(broken).misplaced);
+  }
+});
+
+test('real PDF keeps adjacent inserted and deleted theorems and proofs separate, including shared labels',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const {source, entries} = statementChanges();
+  const directory = await checkCompiledFixture(source, entries);
+  const anchors = await readReviewAnchors(await fs.readFile(path.join(directory, 'review.pdf')), ['intro','newthm','oldthm']);
+  assert.deepEqual(anchors.map(a => a.page), [0, 1, 2], 'Each destination follows its theorem onto the new page.');
+  const text = await fs.readFile(path.join(directory, 'review.tex'), 'utf8');
+  const body = text.slice(text.indexOf('\\begin{document}'));
+  assert.doesNotMatch(body, /\\RRpdfguard/);
+  assert.deepEqual([...body.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m => m[1] + ':' + m[2]),
+    entries.flatMap(e => ['anchor:' + e.id, 'end:' + e.id]));
+  const region = (id: string) => body.split('\\RRpdfanchor{' + id + '}')[1]!.split('\\RRpdfend{' + id + '}')[0]!;
+  assert.match(region('newthm'), /\\RRadd\{\\begin\{theorem\}.*\\label\{thm:bound\}[\s\S]*NEW assertion/);
+  assert.match(region('oldthm'), /\\RRdelblock\{\\begin\{theorem\}.*\\label\{rrdeleted:thm:bound\}[\s\S]*OLD assertion/);
+  assert.ok(region('newproof').includes('\\eqref{eq:bound}'));
+  assert.ok(region('oldproof').includes('\\eqref{rrdeleted:eq:bound} and \\ref{sec:keep}'));
+  assert.match(region('lead'), /Consequently/);
+  assert.match(region('display'), /d=e/);
+  assert.match(region('tail'), /as claimed/);
+  assert.doesNotMatch(await fs.readFile(path.join(directory,'review.log'),'utf8'), /undefined references|multiply defined/);
 });
 
 test('ambiguous cross-entry prose moves identify the source line and produce no review PDF',
@@ -371,7 +829,8 @@ for (const useHyperref of [true, false]) {
       '\\newcommand{\\breakbeforeline}{\\vadjust pre{\\penalty -10000}}', '\\begin{document}',
       'First page.', display, '\\par', 'Following\\breakbeforeline\\wordtarget{} the old bound.',
       '\\end{document}', ''].join('\n');
-    const entries = [entry(source, display, '', 'display'), {...entry(source, 'old', 'new', 'prose'), index: 1}];
+    const entries = [entry(source, 'First page.', 'Opening page.', 'intro'),
+      {...entry(source, display, '', 'display'), index: 1}, {...entry(source, 'old', 'new', 'prose'), index: 2}];
     const base = path.resolve('.codex-test-latex-review');
     await fs.mkdir(base, {recursive: true});
     const workspace = await fs.mkdtemp(path.join(base, 'prose-page-'));
@@ -379,7 +838,9 @@ for (const useHyperref of [true, false]) {
     await fs.writeFile(target, source);
     const result = await generateLatexReviewPdf({workspaceRoot: workspace, targetPath: target, source, entries,
       outputDirectory: path.join(workspace, '.codex-review-output')});
-    const [formula, prose, word] = await readReviewAnchors(result.pdf, ['display', 'prose', 'word']);
+    const [intro, formula, prose, word] = await readReviewAnchors(result.pdf, ['intro', 'display', 'prose', 'word']);
+    assert.equal(intro!.page, formula!.page);
+    assert.ok(intro!.y > formula!.y + 6, 'the display must not share its destination with the preceding prose');
     assert.ok(formula!.page < word!.page);
     assert.equal(prose!.page, word!.page);
     assert.equal(await fs.readFile(target, 'utf8'), source);

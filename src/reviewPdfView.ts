@@ -42,8 +42,16 @@ export function createReviewPdfViewHtml(webview: vscode.Webview, extensionUri: v
  </nav>
 </header>
 <div id="error-bar" class="error-bar" hidden><span id="error-message" role="alert"></span><button id="retry-save" type="button" hidden>Retry save</button><button id="reload-pdf" type="button">Reload saved PDF</button></div>
-<main id="pages" aria-label="PDF review pages" tabindex="-1"></main>
+<div class="pdf-workspace">
+ <main id="pages" aria-label="PDF review pages" tabindex="-1"></main>
+ <div class="change-scrollbar" role="scrollbar" tabindex="0" aria-controls="pages" aria-orientation="vertical"
+  aria-label="Scroll PDF and jump to review changes" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"
+  title="Click a marker to jump to a change. Accepted changes are green and ignored changes are red.">
+  <div class="change-scrollbar-thumb"></div>
+  <div class="change-markers" aria-hidden="true"></div>
+ </div>
+</div>
 <div id="review-menu" class="review-menu" role="menu" hidden></div>
-<section id="explanation" class="explanation" role="dialog" aria-label="Change explanation" hidden><div class="explanation-heading"><strong>Why</strong><button id="close-explanation" type="button" aria-label="Close explanation">×</button></div><p id="explanation-text"></p></section>
+<section id="explanation" class="explanation" role="dialog" aria-labelledby="explanation-title" hidden><div class="explanation-heading"><strong id="explanation-title">Why</strong><button id="close-explanation" type="button" aria-label="Close details">×</button></div><div id="explanation-text"></div></section>
 <script nonce="${nonce}" type="module" src="${asset('media','pdf-review.js')}"></script></body></html>`;
 }

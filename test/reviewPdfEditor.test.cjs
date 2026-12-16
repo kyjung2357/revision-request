@@ -52,6 +52,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(predicate) {const deadline = Date.now() + 3000; while (!predicate()) {if (Date.now() > deadline) assert.fail('Timed out waiting for host event'); await sleep(5);}}
 function snapshot(hash = A, decisions = {'change-0': 'pending', 'change-1': 'ignored'}) {
   return {bytes: Buffer.from('%PDF-provider-test-' + hash[0]), review: {pdfHash: hash,
+    overview: {pages: [{width: 526, height: 500}], markers: [{entryId: 'change-0', page: 0, top: 0.3, height: 0.02}]},
     manifest: {format: 'revision-request-pdf', exportId: 'provider-test', path: 'sample.tex', entries: [{id: 'change-0', index: 0}, {id: 'change-1', index: 1}]}, decisions}};
 }
 async function setup(t, options = {}) {
@@ -95,6 +96,7 @@ test('ready loads the document bytes, verified manifest and existing choices int
   const state = messages('pdfState')[0];
   assert.deepEqual(Buffer.from(state.base64, 'base64'), store.state.bytes);
   assert.deepEqual(state.manifest, store.state.review.manifest);
+  assert.deepEqual(state.overview, store.state.review.overview);
   assert.deepEqual(state.decisions, {'change-0': 'pending', 'change-1': 'ignored'});
   assert.equal(state.pdfHash, A); assert.equal(state.readOnly, false);
   assert.equal(panel.webview.options.enableScripts, true);

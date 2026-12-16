@@ -1,6 +1,8 @@
 /* global acquireVsCodeApi */
+import {createPdfOverview} from './pdf-overview.js';
 const vscode=acquireVsCodeApi();
 const pagesNode=document.getElementById('pages'),statusNode=document.getElementById('save-status'),errorBar=document.getElementById('error-bar');
+const overview=createPdfOverview(pagesNode,document.querySelector('.change-scrollbar'));
 const menu=document.getElementById('review-menu'),explanation=document.getElementById('explanation');
 const assets=document.body.dataset.pdfAssets;
 let pdfjs,rendererReady,loadingTask,pdfDocument,manifest,confirmed={},pdfHash='',queue=[],sequence=0,lastError='',loadGeneration=0;
@@ -63,14 +65,18 @@ function updateStatus(){
  document.getElementById('error-message').textContent=lastError;
  document.getElementById('retry-save').hidden=!lastError || !queue.length || reloadRequired || sending.size>0;
  const next=manifest?projected():{};
- for(const button of pagesNode.querySelectorAll('[data-entry-id][data-decision]')){
+ overview.updateDecisions(next);
+ updateControls(pagesNode,next);
+ settleFlushes();
+}
+function updateControls(root,next){
+ for(const button of root.querySelectorAll('[data-entry-id][data-decision]')){
   button.classList.toggle('is-selected',next[button.dataset.entryId]===button.dataset.decision);
   button.setAttribute('aria-pressed',String(next[button.dataset.entryId]===button.dataset.decision));
   button.classList.toggle('is-unsaved',next[button.dataset.entryId]!==confirmed[button.dataset.entryId]);
   button.disabled=Boolean(lastError)||readOnly;
  }
- for(const button of pagesNode.querySelectorAll('.more-control'))button.disabled=Boolean(lastError);
- settleFlushes();
+ for(const button of root.querySelectorAll('.more-control'))button.disabled=Boolean(lastError);
 }
 function settleFlushes(){
  if(sending.size||(!lastError&&queue.length))return;
@@ -95,8 +101,27 @@ function showAt(node,anchor){
 }
 function openMenu(entryId,anchor){
  closeMenu();const entry=entriesById.get(entryId);if(!entry)return;
+ const change=manifest.request.request[entry.index],reason=entry.reason??change?.reason??'';
+ function details(source){
+  closeMenu();
+  explanation.classList.toggle('show-source',source);
+  document.getElementById('explanation-title').textContent=source?'Change '+(entry.index+1)+' · line '+change.line:'Why';
+  const body=document.getElementById('explanation-text');
+  body.textContent=source?'':reason;
+  if(source){
+   for(const [label,value] of [['Original',change.before],['Proposed',change.after]]){
+    if(value==null)continue;
+    const heading=document.createElement('strong'),code=document.createElement('pre');
+    heading.textContent=label;code.textContent=value;
+    body.append(heading,code);
+   }
+  }
+  showAt(explanation,anchor);explanation.scrollTop=0;
+  document.getElementById('close-explanation').focus({preventScroll:true});
+ }
  for(const [label,callback,disabled]of [
-  ['Show change explanation',()=>{document.getElementById('explanation-text').textContent=entry.reason??manifest.request.request[entry.index]?.reason??'';closeMenu();showAt(explanation,anchor);document.getElementById('close-explanation').focus();},!(entry.reason??manifest.request.request[entry.index]?.reason??'').trim()],
+  ['Show change explanation',()=>details(false),!reason.trim()],
+  ['Show TeX change',()=>details(true),!change],
   ['Accept all up to here',()=>choose(entryId,'accepted',true),readOnly]
  ]){
   const item=document.createElement('button');item.type='button';item.textContent=label;item.disabled=disabled;item.setAttribute('role','menuitem');item.addEventListener('click',callback);menu.append(item);
@@ -121,7 +146,8 @@ function controlsFor(annotations,viewport,node){
   else {button.dataset.decision=value;button.addEventListener('click',()=>choose(id,projected()[id]===value?'pending':value));}
   layer.append(button);
  }
- node.append(layer);updateStatus();
+ updateControls(layer,queue.length?projected():confirmed);
+ node.append(layer);
 }
 function showFailure(error){lastError=typeof error==='string'?error:error?.message||'The PDF could not be displayed.';updateStatus();}
 function clearRender(page){
@@ -156,6 +182,7 @@ function setPageSize(page,width,height){
  page.width=width;page.height=height;
  page.node.style.setProperty('--page-w',width+'px');
  page.node.style.setProperty('--page-h',height+'px');
+ overview.layout();
 }
 function updatePageNavigation(current){
  const pageInput=document.getElementById('page-number');
@@ -251,6 +278,7 @@ function changeScale(next,mode=null,anchor=null,sizes=null){
  updateZoom();
  if(old!==scale||sizes){
   pagesNode.style.setProperty('--pdf-scale',String(scale));
+  overview.layout();
   if(anchor){
    const after=anchor.page.getBoundingClientRect(),ratio=scale/old;
    pagesNode.scrollBy(after.left+(anchor.x-before.left)*ratio-anchor.x,after.top+(anchor.y-before.top)*ratio-anchor.y);
@@ -259,8 +287,7 @@ function changeScale(next,mode=null,anchor=null,sizes=null){
  }
  if(!anchor)schedule();
 }
-// The first page often has no controls. Inspect page boxes only when the user
-// asks to include all review panels. Never rasterize a page just to measure it.
+// Fall back to measuring page boxes if the host could not supply geometry.
 async function fitReview(){
  if(!pdfReady)return;
  if(widest)return changeScale(fitScale(widest),'review');
@@ -295,7 +322,7 @@ async function load(message){
   ||!Array.isArray(message.manifest?.entries)||!message.manifest.entries.length||message.manifest.entries.length>10000)return showFailure('Invalid PDF review data.');
  const generation=++loadGeneration;pdfReady=false;lastError='';reloadRequired=false;closeMenu();explanation.hidden=true;
  clearTimeout(zoomTimer);zoomTimer=0;wheelZoom=null;widest=0;fitWarning.hidden=true;reviewFit.removeAttribute('aria-busy');
- for(const page of pages)page.task?.cancel();pages=[];rendering=0;pagesNode.replaceChildren();updateStatus();
+ for(const page of pages)page.task?.cancel();pages=[];rendering=0;pagesNode.replaceChildren();overview.load();updateStatus();
  try{
   await loadingTask?.destroy();if(generation!==loadGeneration)return;pdfDocument=null;
   manifest=message.manifest;if(!decisionsValid(message.decisions))throw Error('Invalid PDF review decisions.');
@@ -310,6 +337,8 @@ async function load(message){
   if(loaded.numPages>2000)throw Error('This PDF has too many pages to open in the review viewer.');
   const first=await loaded.getPage(1);if(generation!==loadGeneration)return;
   const base=pageSize(first);
+  const layout=message.overview?.pages?.length===loaded.numPages?message.overview:null;
+  if(layout)widest=Math.max(...layout.pages.map(page=>page.width));
   if(fit){scale=fitScale(base.width);minScale=Math.min(.25,scale);}
   pagesNode.style.setProperty('--pdf-pixel',1/displayRatio()+'px');
   pagesNode.style.setProperty('--pdf-scale',String(scale));
@@ -318,9 +347,11 @@ async function load(message){
   for(let number=1;number<=loaded.numPages;number++){
    const node=document.createElement('section');node.className='pdf-page';node.dataset.pageNumber=String(number);node.setAttribute('aria-label','Page '+number);
    const page={number,node,ready:false,task:null,busy:false,canvas:null};
-   setPageSize(page,base.width,base.height);pages.push(page);clearRender(page);sections.append(node);
+   const size=layout?.pages[number-1]??base;
+   setPageSize(page,size.width,size.height);pages.push(page);clearRender(page);sections.append(node);
   }
   pagesNode.append(sections);
+  overview.load(layout,pages,manifest);
   document.getElementById('page-number').max=String(loaded.numPages);document.getElementById('page-count').textContent='/ '+loaded.numPages;
   pdfReady=true;updateStatus();schedule();
   if(fit==='review')void fitReview();
@@ -382,6 +413,7 @@ pagesNode.addEventListener('wheel',event=>{
 pagesNode.addEventListener('scroll',()=>{closeMenu();explanation.hidden=true;schedule();},{passive:true});
 function refreshDisplay(){
  pagesNode.style.setProperty('--pdf-pixel',1/displayRatio()+'px');
+ overview.layout();
  if(pdfReady&&fit==='width')changeScale(fitScale(pages[0].width),'width');
  else if(pdfReady&&fit==='review'&&widest)changeScale(fitScale(widest),'review');
  else schedule();

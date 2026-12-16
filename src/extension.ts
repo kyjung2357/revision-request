@@ -693,8 +693,11 @@ export class ReviewService implements vscode.Disposable {
     if (!/\.(?:tex|ltx|latex)$/i.test(loaded.resolved.request.path)) throw new Error('Review PDF generation currently supports LaTeX files.');
     const file = loaded.request.files[0]!;
     const tracking = loaded.tracking ?? createTrackedReview(file, loaded.resolved.review.decisions);
+    // Match resolveRequest: zero-width insertions precede a replacement at
+    // the same offset, and simultaneous insertions retain request order.
     const entries = tracking.entries.filter(entry => entry.decision === 'pending')
-      .sort((a, b) => a.start - b.start || loaded.resolved.review.entryIndexByHunkId[a.hunk.id]! - loaded.resolved.review.entryIndexByHunkId[b.hunk.id]!);
+      .sort((a, b) => a.start - b.start || a.end - b.end ||
+        loaded.resolved.review.entryIndexByHunkId[a.hunk.id]! - loaded.resolved.review.entryIndexByHunkId[b.hunk.id]!);
     if (!entries.length) throw new Error('There are no pending changes to export.');
     if (entries.some(entry => entry.conflict)) throw new Error('Resolve pending source conflicts before generating a review PDF.');
     const target = await this.inspectTarget(uri, file, loaded.decisions, tracking);

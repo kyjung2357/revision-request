@@ -10,12 +10,31 @@
 \sys_if_engine_xetex:T { \special{dvipdfmx:config~C~0x0010} }
 \cs_new_protected:Npn \RRpdfdestination #1
   { \pdf_destination:nn { rrreview.#1 } { xyz } }
+% Resolve retired keys after the aux file has loaded. Never emit two labels
+% for one amsmath display or replace a key that is still defined.
+\cs_new_protected:Npn \RRpdfalias #1#2
+  {
+    \AtBeginDocument
+      {
+        \cs_if_exist:cF {r@#1}
+          {
+            \cs_if_exist:cT {r@#2}
+              {
+                \cs_set_eq:cc {r@#1} {r@#2}
+                \cs_if_exist:cT {r@#2@cref}
+                  { \cs_set_eq:cc {r@#1@cref} {r@#2@cref} }
+              }
+          }
+      }
+  }
 \ExplSyntaxOff
 % Draft overflow bars can obscure a changed equation in the widened review
 % margin. TeX still reports the overflow to the compiler log.
 \AtBeginDocument{\overfullrule=0pt\relax}
 \makeatletter
 \AtBeginDocument{\@ifpackageloaded{listings}{\lstset{extendedchars=true}}{}}
+% Keep internal links clickable without drawing frames over nearby redlines.
+\@ifpackageloaded{hyperref}{\hypersetup{pdfborder={0 0 0}}}{}
 \makeatother
 % Nonvisual stable destinations identify proposals after typesetting/reflow.
 % Keep the manuscript's hyperref behavior when present; otherwise the LaTeX
@@ -23,6 +42,13 @@
 \newcommand{\RRpdfanchor}[1]{%
   \ifdefined\hypertarget\hypertarget{rrreview.#1}{}\else\RRpdfdestination{#1}\fi}
 \newcommand{\RRpdfend}[1]{}
+% amsmath measures an alignment before typesetting the actual rows.
+% Only the final pass may emit the destination for a display change.
+\makeatletter
+\newcommand{\RRpdfwithdisplay}[1]{%
+  \protected\def\RRpdfplacedestination{%
+    \@ifundefined{ifmeasuring@}{#1}{\ifmeasuring@\else#1\fi}}}
+\makeatother
 % In vertical mode a destination after a display can stay on the previous page.
 % Put prose destinations on their first natural line without starting a paragraph.
 \newcommand{\RRpdfwithtext}[1]{%
@@ -33,6 +59,7 @@
   \pdfstringdefDisableCommands{%
     \def\RRpdfanchor#1{}\def\RRpdfend#1{}\def\RRpdfwithtext#1{}%
     \def\DIFadd#1{#1}\def\DIFdel#1{}%
+    \def\RRadd#1{#1}\def\RRdelmath#1{}%
     \def\DIFaddbegin{}\def\DIFaddend{}%
     \def\DIFdelbegin{}\def\DIFdelend{}%
   }

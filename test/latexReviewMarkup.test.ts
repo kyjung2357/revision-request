@@ -1,8 +1,76 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {adaptLatexReviewMarkup} from '../src/latexReviewMarkup';
+import {adaptLatexReviewMarkup, deletedReviewDisplay, isReviewStatement, markReviewDeletion, reviewDisplayKind} from '../src/latexReviewMarkup';
 const del = (text: string) => '\\DIFdel{' + text + '}';
 const block = (text: string) => '\\RRdelblock{' + text + '}';
+
+test('reject split math accents before TeX consumes a diff command as their argument', () => {
+  for (const accent of ['dot', 'ddot', 'dddot', 'ddddot', 'hat', 'vec', 'tilde', 'bar', 'widehat']) {
+    for (const mark of ['DIFadd', 'DIFdel', 'DIFaddbegin', 'DIFdelend']) {
+      const source = 'x + \\' + accent + ' % comment\n  \\' + mark + '{u(t)+h}';
+      assert.equal(adaptLatexReviewMarkup(source).unsafeAt, 4);
+    }
+  }
+  for (const source of ['\\DIFadd{\\dot u}', '\\dot{\\DIFadd{u}}', '\\dots\\DIFadd{u}',
+    '\\dot \\DIFadditional{u}', '\\\\dot \\DIFadd{u}', '% \\hat \\DIFdel{u}\n', '\\verb|\\hat \\DIFadd{u}|']) {
+    assert.deepEqual(adaptLatexReviewMarkup(source), {text: source});
+  }
+});
+
+test('reject deleted grouping commands lost inside latexdiff comments', () => {
+  for (const command of ['\\left(', '\\bigr)', '\\Biggl[', '\\middle|', '\\end{cases}']) {
+    const source = 'a%DIFDELCMD < ' + command + '%%%\nb';
+    assert.equal(adaptLatexReviewMarkup(source).unsafeAt, 1);
+    assert.equal(adaptLatexReviewMarkup(del(source)).unsafeAt, 0);
+  }
+  for (const source of ['% ordinary \\left(', '%DIFDELCMD < \\label{eq:old}', '%DIFDELCMD < \\leftarrow',
+    '\\verb|%DIFDELCMD < \\right)|']) {
+    assert.deepEqual(adaptLatexReviewMarkup(source), {text: source});
+  }
+});
+
+test('only supported, complete single displays have an isolatable kind', () => {
+  const body = '\\begin{align*} x&=\\dot u(t) \\end{align*}';
+  assert.equal(reviewDisplayKind(body), 'align*');
+  for (const value of [body + body, body + ' suffix', body.slice(0, -1), body.replace('end{align*}', 'end{equation}'),
+    '\\begin{unknown}x\\end{unknown}', '\\begin{equation*}\\verb|x|\\end{equation*}']) {
+    assert.equal(reviewDisplayKind(value), undefined);
+  }
+});
+
+test('deleted displays preserve every factor and delimiter without repeating labels, tags or counters', () => {
+  const formula = '\\left(\\frac ab+c\\right)\\bigl(v(t)-v(s)\\bigr)=z';
+  const text = '\\begin{equation}\\label[eq]{live}' + formula + '\\tag*{\\text{old}}\\end{equation}';
+  assert.equal(deletedReviewDisplay(text), del('\\begin{displaymath} ' + formula + ' \\end{displaymath}'));
+  for (const env of ['align','multline']) {
+    const row = env === 'align' ? 'x&=y' : 'x=y';
+    const original = '\\begin{' + env + '}' + row + '\\label{eq:1}\\\\[6pt]' + row + '\\tag{2}\\end{' + env + '}';
+    assert.equal(deletedReviewDisplay(original), del('\\begin{' + env + '*}' + row + ' \\\\[6pt]' + row + ' \\end{' + env + '*}'));
+  }
+  for (const invalid of [text.slice(0,-1), text + text, text.replace('\\label[eq]{live}', '\\label x')]) {
+    assert.equal(deletedReviewDisplay(invalid), undefined);
+  }
+});
+
+test('deleted case cells preserve optional row gaps, delimiters and alignment separators', () => {
+  const head = '\\begin{equation*}F(x)=\\begin{cases}';
+  const tail = '\\end{cases}\\end{equation*}';
+  const first = '\\left(\\frac ab+c\\right)\\bigl(v(t)-v(s)\\bigr)';
+  for (const gap of ['', '[6pt]', '[4pt]']) {
+    const source = head + first + '&x>0\\\\' + gap + 'y&x\\le0' + tail;
+    const deleted = deletedReviewDisplay(source)!;
+    assert.equal(deleted, '\\begin{equation*}' + del('F(x)=') + '{\\color{red}\\begin{cases}' +
+      del(first) + '&' + del('x>0') + '\\\\' + gap + del('y') + '&' + del('x\\le0') + '\\end{cases}}\\end{equation*}');
+    assert.deepEqual(adaptLatexReviewMarkup(deleted), {text: deleted});
+  }
+});
+
+test('complex cases rows keep the entire expression rather than splitting macro arguments', () => {
+  for (const body of ['x&y\\\\[\\mygap]a&b', 'x&\\text{a\\&b}', 'x&\\begin{matrix}a&b\\end{matrix}', 'a&b% ignored\n']) {
+    const text = '\\begin{cases}' + body + '\\end{cases}';
+    assert.equal(markReviewDeletion(text), del(text));
+  }
+});
 
 test('plain deleted text and math fragments retain their exact generated TeX', () => {
   for (const body of ['old text', String.raw`a_{i}+\frac{x}{y}`,
@@ -11,6 +79,27 @@ test('plain deleted text and math fragments retain their exact generated TeX', (
     String.raw`\begin{unknown}first\par second\end{unknown}`]) {
     assert.deepEqual(adaptLatexReviewMarkup(del(body)), {text: del(body)});
   }
+});
+
+test('only a single complete statement with supported nested structures may be isolated', () => {
+  const proof = String.raw`\begin{proof}Here is the argument.\end{proof}`;
+  assert.ok(isReviewStatement(proof));
+  for (const fragment of [proof + proof, proof + ' More.', proof.slice(0,-4),
+    String.raw`\begin{proof}Bad $x\end{proof}`,
+    String.raw`\begin{proof}\begin{unknown}A\end{unknown}\end{proof}`,
+    String.raw`\begin{proof}\verb|{|\end{proof}`,
+    String.raw`\begin{proof}\RRpdfend{fake}\end{proof}`]) {
+    assert.equal(isReviewStatement(fragment), false, fragment);
+  }
+});
+
+test('moved labels and their references are renamed only inside deleted material', () => {
+  const live = '\\ref{old} \\DIFadd{\\ref{old}}';
+  const statement = '\\begin{lemma}\\label{old}A\\end{lemma}';
+  const prose = '\\cref{other, old}, \\vref{old}, \\labelcref{old}. % \\ref{old}\n';
+  const expected = '\\cref{other, moved}, \\vref{moved}, \\labelcref{moved}. % \\ref{old}\n';
+  const result = adaptLatexReviewMarkup(del(statement) + del(prose) + live, new Map([['old','moved']]));
+  assert.equal(result.text, block(statement.replace('{old}', '{moved}')) + del(expected) + live);
 });
 
 test('paragraph, explicit par and list item deletions become complete block deletions', () => {

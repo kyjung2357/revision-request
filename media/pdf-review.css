@@ -63,7 +63,28 @@ button:hover:not(:disabled){filter:brightness(1.12)}button:disabled{opacity:.5;c
 }
 @media(forced-colors:active){.fit-nav button[aria-pressed="true"]{outline:2px solid Highlight}}
 .error-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 12px;flex:0 0 auto;background:var(--vscode-inputValidation-errorBackground,#4b2525);color:var(--vscode-errorForeground,#f48771)}#error-message{flex:1;min-width:180px;overflow-wrap:anywhere}
-#pages{flex:1;min-height:0;overflow:auto;padding:16px;scrollbar-gutter:stable;overflow-anchor:none}
+.pdf-workspace{display:flex;flex:1;min-height:0}
+#pages{position:relative;flex:1;min-width:0;overflow:auto;padding:16px;overflow-anchor:none}
+/* Only the vertical axis is replaced. Wide pages still scroll horizontally. */
+#pages::-webkit-scrollbar{width:0;height:12px}
+#pages::-webkit-scrollbar-thumb:horizontal{background:var(--vscode-scrollbarSlider-background,#79797966)}
+#pages::-webkit-scrollbar-thumb:horizontal:hover{background:var(--vscode-scrollbarSlider-hoverBackground,#aaa8)}
+.change-scrollbar{
+ --added:var(--vscode-gitDecoration-addedResourceForeground,#73c991);
+ --removed:var(--vscode-gitDecoration-deletedResourceForeground,#f48771);
+ position:relative;flex:0 0 15px;overflow:hidden;user-select:none;touch-action:none;
+ background:color-mix(in srgb,var(--muted) 10%,var(--bg));border-inline:1px solid var(--border)
+}
+.change-scrollbar:focus-visible{outline:1px solid var(--vscode-focusBorder,#3794ff);outline-offset:-1px}
+.change-scrollbar-thumb{position:absolute;top:0;width:100%;background:var(--vscode-scrollbarSlider-background,#79797966);border:1px solid var(--vscode-scrollbarSlider-hoverBackground,#aaa8);border-radius:2px;cursor:grab}
+.change-scrollbar-thumb:hover{background:var(--vscode-scrollbarSlider-hoverBackground,#aaa8)}
+.change-scrollbar:active{cursor:grabbing}
+.change-scrollbar-marker{position:absolute;width:50%;min-height:3px;cursor:pointer}
+.change-scrollbar-marker.removed{left:0;background:var(--removed)}
+.change-scrollbar-marker.added{right:0;background:var(--added)}
+.change-scrollbar-marker.removed.added{width:100%;background:linear-gradient(to right,var(--removed) 50%,var(--added) 50%)}
+.change-scrollbar-marker.resolved{width:100%}
+.change-scrollbar-marker:hover{filter:brightness(1.35)}
 .pdf-page{
  position:relative;background:white;margin:0 auto 16px;box-shadow:0 1px 6px #0008;color:#233145;
  width:calc(var(--pdf-scale)*var(--page-w));height:calc(var(--pdf-scale)*var(--page-h));
@@ -76,5 +97,12 @@ button:hover:not(:disabled){filter:brightness(1.12)}button:disabled{opacity:.5;c
 .pdf-page-label{position:absolute;top:5px;left:7px;color:#999;font-size:10px;pointer-events:none}.page-placeholder{display:flex;align-items:center;justify-content:center;height:100%;color:#aaa;font-size:12px}
 .review-menu,.explanation{position:fixed;z-index:20;background:var(--vscode-menu-background,#30343a);color:var(--fg);border:1px solid var(--border);border-radius:4px;box-shadow:0 5px 15px #0008;max-width:calc(100vw - 16px)}
 .review-menu{padding:4px;min-width:190px}.review-menu button{display:block;text-align:left;width:100%;border:0;background:none;padding:7px 9px;border-radius:2px}.review-menu button:hover{background:var(--vscode-list-hoverBackground,#444)}
-.explanation{width:340px;max-height:260px;overflow:auto;padding:10px 12px}.explanation-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}.explanation-heading button{border:0;background:none;font-size:17px;padding:0 3px}.explanation p{margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.explanation{width:340px;max-height:min(260px,calc(100vh - 16px));overflow:auto;padding:10px 12px}
+.explanation-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.explanation-heading button{border:0;background:none;font-size:17px;padding:0 3px}
+#explanation-text{margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.explanation.show-source{width:530px;max-height:min(480px,calc(100vh - 16px))}
+.show-source #explanation-text strong{font-size:11px;color:var(--muted)}
+.show-source pre{font:13px/1.5 var(--vscode-editor-font-family,monospace);white-space:pre-wrap;margin:4px 0 10px;padding:7px 9px;user-select:text;background:var(--vscode-editor-background,#202329);border-left:2px solid var(--vscode-focusBorder,#439de1)}
+.show-source pre:last-child{margin-bottom:0}
 @keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){#save-status.saving:before{animation:none}}

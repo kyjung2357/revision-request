@@ -161,7 +161,7 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
         const bytes = snapshot.bytes;
         await session.panel.webview.postMessage({type:'pdfState', base64:Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
           manifest:snapshot.review.manifest, decisions:snapshot.review.decisions, pdfHash:snapshot.review.pdfHash,
-          readOnly:!vscode.workspace.isTrusted});
+          overview:snapshot.review.overview, readOnly:!vscode.workspace.isTrusted});
       } catch(error) {
         if (!session.disposed && session.epoch === epoch) await session.panel.webview.postMessage({type:'pdfError', error:errorText(error)});
       }

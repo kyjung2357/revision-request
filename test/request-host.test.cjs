@@ -2081,6 +2081,23 @@ async function setPdfDecisions(item, decisions, shouldRead = true) {
   return value;
 }
 
+test('PDF export inserts at a shared line before replacing it and retains original change numbers', async () => {
+  const source = '\\begin{document}\nold\n\\end{document}\n';
+  const item = await pdfFixture({}, [
+    {line: 2, before: 'old', after: 'new', status: 'pending'},
+    {line: 2, before: null, after: 'insert one', status: 'pending'},
+    {line: 2, before: null, after: 'insert two', status: 'pending'},
+  ], source);
+  const {entries} = item.calls.compile[0];
+  assert.deepEqual(entries.map(e => e.index), [1, 2, 0]);
+  const {after} = require('../src/latexReviewPdf.ts').prepareReviewSources(source, entries);
+  assert.equal(after.replace(/\\RRpdf(?:anchor|end)\{[^}]+\}/g, ''),
+    '\\begin{document}\ninsert one\ninsert two\nnew\n\\end{document}\n');
+  const {manifest} = JSON.parse(await fs.readFile(item.request.fsPath + '.pdf', 'utf8'));
+  assert.deepEqual(manifest.entries.map(e => e.index), [1, 2, 0]);
+  assert.equal(await read(item.target), source);
+});
+
 test('PDF export preserves source and local statuses without implicitly importing its pending entries', async () => {
   const item = await fixture(undefined, undefined, true, 'tex'), fake = fakePdfTools(), created = service(undefined, undefined, fake.tools);
   let state = await ready(created.api, item);
