@@ -29,6 +29,39 @@ test('reject deleted grouping commands lost inside latexdiff comments', () => {
   }
 });
 
+function markedPair(old: string, next: string) {
+  return '\\DIFdelbegin \\DIFdel{' + old + '}\\DIFdelend \\DIFaddbegin \\DIFadd{' + next + '}\\DIFaddend';
+}
+
+test('matched fractions preserve custom commands and only mark changed scripts or coefficients', () => {
+  for (const name of ['frac', 'dfrac', 'tfrac']) {
+    const top = String.raw`\left\langle \PhiOp_v^{\kind}\left( x \right), \PhiOp\right\rangle`;
+    const old = '\\' + name + '{' + top + '}{2}';
+    const next = old.replace('_v', '_{v,\\lambda}').replace('Op\\right', 'Op_{\\mu}\\right').replace('{2}', '{3}');
+    const pair = markedPair(old, next);
+    const expected = '\\' + name + '{' + top.replace('_v', '_{v\\RRadd{,\\lambda}}')
+      .replace('Op\\right', 'Op_{\\RRadd{\\mu}}\\right') + '}{\\RRdelmath{2}\\,\\RRadd{3}}';
+    assert.deepEqual(adaptLatexReviewMarkup(pair), {text: expected});
+    const extra = markedPair(old + '\\relax', next + '\\relax');
+    assert.deepEqual(adaptLatexReviewMarkup(extra), {text: extra});
+  }
+});
+
+test('a lost fraction or an unmatched delimiter is unsafe even when both brace groups close', () => {
+  const good = '\\dfrac{\\left. x \\right|}{\\frac{a}{b}}';
+  for (const bad of ['\\dfrac{\\left(x}{y\\right)}', '\\dfrac{\\right|}{2}',
+    '\\dfrac{x}{\\middle|}', '\\dfrac{\\left(\\frac{x}{y}}{2}']) {
+    for (const pair of [markedPair(bad, good), markedPair(good, bad)]) {
+      assert.deepEqual(adaptLatexReviewMarkup(pair), {text: pair, unsafeAt: 0});
+    }
+  }
+  for (const name of ['frac', 'dfrac', 'tfrac']) {
+    assert.equal(adaptLatexReviewMarkup('%DIFDELCMD < \\' + name + '{x}{y}').unsafeAt, 0);
+  }
+  const fallback = markedPair(good, '\\dfrac{\\Other{x}}{y}');
+  assert.deepEqual(adaptLatexReviewMarkup(fallback), {text: fallback});
+});
+
 test('only supported, complete single displays have an isolatable kind', () => {
   const body = '\\begin{align*} x&=\\dot u(t) \\end{align*}';
   assert.equal(reviewDisplayKind(body), 'align*');

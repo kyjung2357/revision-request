@@ -597,6 +597,29 @@ test('combined prefix and numerator edits preserve both changes and a changed fr
   }
 });
 
+test('real PDF keeps paired delimiters, nested fractions, deleted content and compact script destinations',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const first = '  \\dfrac{\\partial_v^{\\kind}\\left( g(x) \\right)}{\\|v\\|}';
+    const second = '  \\tfrac{\\left|\\left\\langle \\Op x,y\\right\\rangle + \\Op z\\right|}{\\frac{a}{b}} = 1.';
+    const third = '  \\dfrac{\\left( x+y \\right)}{z}';
+    const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\newcommand{\\kind}{K}',
+      '\\newcommand{\\Op}{D}', '\\begin{document}', '\\begin{equation}', '  R =', first, '\\end{equation}',
+      '\\[', second, '\\]', '\\[', third, '\\]', '\\end{document}', ''].join('\r\n');
+    const entries = [entry(source, 'v^', '{v,\\lambda}^', 'script'),
+      entry(source, second, second.replaceAll('\\Op', '\\Op_{\\mu}'), 'twice'),
+      entry(source, third, '  \\dfrac{\\left[ 3x \\right]}{z}', 'changed')].map((e, index) => ({...e, index}));
+    const output = await checkCompiledFixture(source, entries);
+    const body = (await fs.readFile(path.join(output, 'review.tex'), 'utf8')).split('\\begin{document}').at(-1)!;
+    assert.ok(body.includes(first.trim().replace('_v', '_{v\\RRadd{,\\lambda}}')));
+    assert.equal(body.match(/\\Op_\{\\RRadd\{\\mu\}\}/g)?.length, 2);
+    assert.equal(body.match(/\\tfrac\{/g)?.length, 1);
+    assert.match(body, /\\DIFdel\{\\dfrac\{\\left\( x\+y \\right\)\}\{z\}/);
+    assert.match(body, /\\DIFadd\{\\dfrac\{\\left\[ 3x \\right\]\}\{z\}/);
+    assert.doesNotMatch(body, /%DIFDELCMD.*\\[dt]?frac|\\RRpdfguard/);
+    assert.deepEqual([...body.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m => m[1] + m[2]),
+      entries.flatMap(e => ['anchor' + e.id, 'end' + e.id]));
+});
+
 test('real PDF keeps independent decisions on multiline macros with changed surroundings and nested arguments',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
     const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\DeclareMathOperator{\\sgn}{sgn}',

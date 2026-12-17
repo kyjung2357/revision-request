@@ -747,10 +747,11 @@ async function reviewComparison(before: string, after: string, output: string, p
       '--graphics-markup=both', '--exclude-safecmd=RRpdfanchor,RRpdfend', '--append-context2cmd=RRpdfanchor,RRpdfend',
       // latexdiff's generic citation pattern omits stars, as do its standard
       // reference patterns. The isolated renderer protects these complete calls.
-      // Retain complete accent calls in deletions. Otherwise latexdiff can
-      // comment out the accented variable and leave only its argument list.
+      // Keep accent and fraction calls in active deletion markup. In
+      // particular, latexdiff may otherwise comment out an entire \dfrac,
+      // including any paired delimiters in its arguments.
       '--append-safecmd=(?:cite|citep|citet|citealt|citealp|citenum|citeauthor|citefullauthor|citeyear|citeyearpar|citetalias|citepalias|Citep|Citet|Citealt|Citealp|Citeauthor)\\*?,(?:ref|pageref|autoref)\\*' +
-        ',widehat,widetilde,hat,vec,tilde,bar,dot,ddot,dddot,ddddot',
+        ',widehat,widetilde,hat,vec,tilde,bar,dot,ddot,dddot,ddddot,frac,dfrac,tfrac',
       '--config=MINWORDSBLOCK=0', before, after], output, 120000, env);
     const code = maskNonCode(stdout);
     const bodyStart = code.search(/\\begin\s*\{document\}/);

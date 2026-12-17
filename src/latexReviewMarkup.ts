@@ -1,3 +1,5 @@
+import {fractionArgumentDelta, fractionScriptDelta, maxBlockLength} from './latexMathDelta';
+
 /** Adapt complete deleted structures without changing ordinary latexdiff fragments.
  * This is a bounded lexical pass, not a general TeX parser. Macro arguments are
  * opaque: commands inside them are never promoted to top-level structures.
@@ -76,7 +78,7 @@ function paragraphAt(source: string, i: number, end: number): boolean {
 // turns its grouping delimiters into comments. Retry rather than render it.
 function lostMathGrouping(source: string, at: number): boolean {
   return source.startsWith('%DIFDELCMD', at) &&
-    /^%DIFDELCMD\s*<[^\r\n]*\\(?:(?:left|right|middle|[bB]igg?[lrm]?)(?![A-Za-z])|(?:begin|end)\s*\{cases\})/.test(
+    /^%DIFDELCMD\s*<[^\r\n]*\\(?:(?:left|right|middle|[bB]igg?[lrm]?|[dt]?frac)(?![A-Za-z])|(?:begin|end)\s*\{cases\})/.test(
       source.slice(at, commentEnd(source, at)));
 }
 
@@ -288,6 +290,62 @@ function renameDeletedReferences(text: string, labels: ReadonlyMap<string, strin
   });
 }
 
+// A \left cannot be closed by a \right in a different argument or group.
+// The delimiters themselves may differ, as in \left. ... \right|.
+function balancedDelimiters(text: string) {
+  const depth = [0];
+  for (const match of text.matchAll(/\\([A-Za-z@]+)|\\[\s\S]|[{}]/g)) {
+    const level = depth.length - 1;
+    if (match[0] === '{') depth.push(0);
+    else if (match[0] === '}') { if (depth.pop() !== 0) return false; }
+    else if (match[1] === 'left') depth[level]++;
+    else if (match[1] === 'right') { if (--depth[level] < 0) return false; }
+    else if (match[1] === 'middle' && !depth[level]) return false;
+  }
+  return depth.length === 1 && depth[0] === 0;
+}
+
+// Only compact two complete, adjacent latexdiff calls. When we cannot
+// compare an argument safely, retain both original marked fractions.
+function fractionPair(source: string, at: number) {
+  const opening = /\s*\\DIFdel\s*(?=\{\s*\\[dt]?frac\s*\{)/y;
+  opening.lastIndex = at;
+  if (!opening.test(source)) return;
+  const old = groupAt(source, opening.lastIndex);
+  if (!old || old.end - at > maxBlockLength) return;
+  const middle = /\s*\\DIFdelend\s*\\DIFaddbegin\s*\\DIFadd\s*(?=\{)/y;
+  middle.lastIndex = old.end;
+  if (!middle.test(source)) return;
+  const next = groupAt(source, middle.lastIndex);
+  if (!next || next.end - middle.lastIndex > maxBlockLength) return;
+  const closing = /\s*\\DIFaddend(?![A-Za-z@])/y;
+  closing.lastIndex = next.end;
+  if (!closing.test(source)) return;
+
+  function fraction(group: Group) {
+    const body = source.slice(group.contentStart, group.contentEnd);
+    const command = /^\s*\\([dt]?frac)\s*(?=\{)/.exec(body);
+    if (!command || !isReviewMathAtom(body) || /\\DIF/.test(body)) return;
+    const top = groupAt(body, command[0].length);
+    const bottom = top && groupAt(body, top.end);
+    if (!top || !bottom || body.slice(bottom.end).trim()) return;
+    return {body, name: command[1], top, bottom};
+  }
+  const a = fraction(old), b = fraction(next);
+  if ((a && !balancedDelimiters(a.body)) || (b && !balancedDelimiters(b.body))) return {unsafe: true};
+  if (!a || !b || a.name !== b.name) return;
+  const compare = (left: Group, right: Group) => {
+    const prev = a.body.slice(left.contentStart, left.contentEnd);
+    const curr = b.body.slice(right.contentStart, right.contentEnd);
+    return prev === curr ? curr : fractionArgumentDelta(prev, curr) ?? fractionScriptDelta(prev, curr);
+  };
+  const top = compare(a.top, b.top), bottom = compare(a.bottom, b.bottom);
+  if (top === undefined || bottom === undefined) return;
+  const text = b.body.slice(0, b.top.contentStart) + top + b.body.slice(b.top.contentEnd, b.bottom.contentStart) +
+    bottom + b.body.slice(b.bottom.contentEnd);
+  return {text, end: closing.lastIndex};
+}
+
 export function adaptLatexReviewMarkup(source: string, labels?: ReadonlyMap<string, string>): LatexReviewMarkup {
   const parts: string[] = [];
   let i = 0, copied = 0;
@@ -299,6 +357,15 @@ export function adaptLatexReviewMarkup(source: string, labels?: ReadonlyMap<stri
     if (source[i] !== '\\') { i++; continue; }
     const start = i, command = commandAt(source, i);
     i = inlineVerbatimEnd(source, command) ?? command.end;
+    if (command.name === 'DIFdelbegin') {
+      const pair = fractionPair(source, i);
+      if (pair?.unsafe) return {text: source, unsafeAt: start};
+      if (pair?.text !== undefined) {
+        parts.push(source.slice(copied, start), pair.text);
+        copied = i = pair.end;
+        continue;
+      }
+    }
     if (mathAccents.test(command.name)) {
       diffCommand.lastIndex = skipSpace(source, i);
       if (diffCommand.test(source)) return {text: source, unsafeAt: start};

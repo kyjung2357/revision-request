@@ -158,6 +158,29 @@ export function fractionArgumentDelta(before: string, after: string): string | u
   return pieces.join('');
 }
 
+// Custom macros and sized delimiters can be shared verbatim even when
+// their arity is unknown. Change only the contents of simple scripts,
+// requiring an exact token match everywhere else.
+export function fractionScriptDelta(before: string, after: string): string | undefined {
+  if (before.length > maxBlockLength || after.length > maxBlockLength) return;
+  const token = /\\[A-Za-z@]+|\\[\s\S]|([_^])(?:\{([^{}]+)\}|([A-Za-z0-9]))|[\s\S]/g;
+  const left = before.matchAll(token);
+  let old = left.next().value, copied = 0;
+  const parts: string[] = [];
+  for (const next of after.matchAll(token)) {
+    if (old?.[0] === next[0]) { old = left.next().value; continue; }
+    if (!next[1] || !next.index) return;
+    const sameScript = old?.[1] === next[1];
+    const previous = sameScript ? old![2] ?? old![3] : '';
+    const delta = fractionArgumentDelta(previous, next[2] ?? next[3]);
+    if (delta === undefined) return;
+    parts.push(after.slice(copied, next.index), next[1], '{', delta, '}');
+    copied = next.index + next[0].length;
+    if (sameScript) old = left.next().value;
+  }
+  if (!old && parts.length) return parts.join('') + after.slice(copied);
+}
+
 function inlineParts(source: string): {prose: string[]; formulas: string[]} | undefined {
   if (/%|\\(?:verb|lstinline|begin|end)\b|\$\$|\^\^/.test(source)) return;
   const prose: string[] = [], formulas: string[] = [];
