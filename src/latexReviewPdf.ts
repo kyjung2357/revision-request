@@ -4,8 +4,8 @@ import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {readPortableReviewAnchors} from './portableReviewPdf';
-import {adaptLatexReviewMarkup, deletedReviewDisplay, isReviewInlineCommand, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
-import {displayMathDelta, fractionArgumentDelta, inlineMathDelta} from './latexMathDelta';
+import {adaptLatexReviewMarkup, deletedReviewDisplay, isReviewInlineCommand, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
+import {displayMathDelta, fractionArgumentDelta, inlineMathDelta, maxBlockLength} from './latexMathDelta';
 import {neutralizeReviewInk, sourceOnlyChange} from './latexReviewRules';
 import type {CompiledReviewPdf, LatexReviewPdfInput, PdfReviewAnchor, PdfReviewSourceEntry, PdfCompilationProgressReporter} from './pdfReviewTypes';
 
@@ -306,80 +306,149 @@ function misplacedReviewBoundary(body: string, entries: PdfReviewSourceEntry[]):
   return markers.next().done ? undefined : entries[entries.length - 1];
 }
 
-interface FractionArgument {start: number; end: number; side: 'numerator' | 'denominator'}
+// Keep line-based anchors out of the mandatory arguments TeX is about to
+// scan. Match both braced groups before moving anything. Only known math
+// commands participate, so a following ordinary group is never assumed to
+// be an argument. Comments and verbatim are masked at their original offsets.
+interface MathArgument {body: string; remaining?: number}
 
-// An end marker between the arguments of \frac would become its denominator.
-// Match both braced arguments in one pass, even for fractions inside fractions.
-function splitFractionArguments(code: string) {
-  const ranges = new Map<string, FractionArgument>();
-  const token = /(\\[td]?frac\s*\{)|\\[\s\S]|[{}]/g;
-  const gap = /[ \t]*(?:\r?\n[ \t]*)?(?=\\RRpdf)(?:\\RRpdfend\{([\w-]+)\})?(?:\\RRpdfanchor\{([\w-]+)\})?[ \t]*\{/y;
-  type Denominator = {start: number; numerator: number; close: number; first?: string; second?: string};
-  const stack: (number | Denominator | undefined)[] = [];
+function positionMathMarkers(source: string) {
+  const code = maskNonCode(source);
+  const token = /\\([td]?frac|[td]?binom|overset|underset|stackrel)(?![A-Za-z@])|\\[\s\S]|[{}]/g;
+  const open = /\s*(?:(\\RRpdfend\{[\w-]+\})\s*)?(?:(\\RRpdfanchor\{[\w-]+\})\s*)?\{/dy;
+  type Group = {start: number; gap: RegExpExecArray; previous?: {start: number; gap: RegExpExecArray; close: number}};
+  const stack: (Group | undefined)[] = [];
+  const edits: {start: number; end: number; text: string}[] = [];
+  const args = new Map<string, MathArgument>();
+
+  function place(gap: RegExpExecArray, first: boolean) {
+    const [, tail = '', head = ''] = gap;
+    if (!tail && !head) return;
+    const start = gap.index, end = start + gap[0].length;
+    // Slice the actual whitespace and comments, never the masked text.
+    let between = source.slice(start, end);
+    for (const span of [gap.indices![2], gap.indices![1]]) {
+      if (span) between = between.slice(0, span[0] - start) + between.slice(span[1] - start);
+    }
+    if (first) edits.push({start, end, text: between + tail + head});
+    else edits.push({start: start - 1, end, text: tail + '}' + between + head});
+  }
+
   let match: RegExpExecArray | null;
   while ((match = token.exec(code))) {
-    if (match[1]) stack.push(token.lastIndex);
-    else if (match[0] === '{') stack.push(undefined);
-    else if (match[0] === '}') {
-      const group = stack.pop();
-      if (group === undefined) continue;
-      if (typeof group === 'number') {
-        gap.lastIndex = token.lastIndex;
-        const between = gap.exec(code);
-        if (!between || !(between[1] || between[2])) continue;
-        token.lastIndex = gap.lastIndex;
-        stack.push({start: token.lastIndex, numerator: group, close: match.index, first: between[1], second: between[2]});
-      } else {
-        // A line can finish an inner denominator and an outer numerator.
-        // Prefer the innermost argument that contains the edit.
-        if (group.first && !ranges.has(group.first)) ranges.set(group.first, {start: group.numerator, end: group.close, side: 'numerator'});
-        if (group.second) ranges.set(group.second, {start: group.start, end: match.index, side: 'denominator'});
+    if (match[0] === '{') { stack.push(undefined); continue; }
+    const arg = match[0] === '}' ? stack.pop() : undefined;
+    if (arg?.previous) {
+      const {previous: first, start, gap} = arg;
+      place(first.gap, true);
+      place(gap, false);
+      if (first.close - first.start <= maxBlockLength) {
+        const body = source.slice(first.start, first.close);
+        if (first.gap[2]) args.set(first.gap[2], {body});
+        // Marker relocation preserves the length of the complete call.
+        if (gap[1]) args.set(gap[1], {body, remaining: match.index + 1 - first.close - gap[1].length});
       }
+      if (gap[2] && match.index - start <= maxBlockLength) args.set(gap[2], {body: source.slice(start, match.index)});
+    } else if (match[1] || arg) {
+      open.lastIndex = token.lastIndex;
+      const gap = open.exec(code);
+      if (!gap) continue;
+      token.lastIndex = open.lastIndex;
+      stack.push({start: token.lastIndex, gap, previous: arg && {...arg, close: match.index}});
     }
   }
-  return ranges;
+  const parts: string[] = [];
+  let copied = 0;
+  for (const edit of edits.sort((a, b) => a.start - b.start)) {
+    parts.push(source.slice(copied, edit.start), edit.text);
+    copied = edit.end;
+  }
+  return {text: parts.join('') + source.slice(copied), args};
 }
 
-// Keep the request and its spans intact. Only move a pair of comparison
-// markers inward if both sides have exactly the same surrounding material.
-function positionFractionMarkers(before: string, after: string, entries: PdfReviewSourceEntry[]) {
-  const changes = new Map<string, string>();
-  if (!/\\[td]?frac\b/.test(before) || !/\\[td]?frac\b/.test(after)) return {before, after, changes};
-  function side(source: string) {
-    const code = maskNonCode(source), args = splitFractionArguments(code);
-    const pieces: string[] = [];
-    let copied = 0, searched = 0;
-    return {
-      find(id: string, head: string, tail: string) {
-        const arg = args.get(id);
-        if (!arg) return;
-        const start = code.indexOf(head, searched), end = code.indexOf(tail, start + head.length);
-        if (start < 0 || end < 0) return;
-        searched = end + tail.length;
-        if (start + head.length > arg.start || end < arg.end) return;
-        const prefix = source.slice(start + head.length, arg.start), suffix = source.slice(arg.end, end);
-        const body = source.slice(arg.start, arg.end);
-        if (/\\RRpdf/.test(prefix + body + suffix)) return;
-        return {prefix, suffix, body, side: arg.side, move() {
-          pieces.push(source.slice(copied, start), prefix, head, body, tail, suffix);
-          copied = end + tail.length;
-        }};
-      },
-      result: () => pieces.join('') + source.slice(copied),
-    };
-  }
-  const left = side(before), right = side(after);
-  for (const {id} of entries) {
-    const head = '\\RRpdfanchor{' + id + '}', tail = '\\RRpdfend{' + id + '}';
-    const a = left.find(id, head, tail), b = right.find(id, head, tail);
-    if (!a || !b || a.side !== b.side || a.prefix !== b.prefix || a.suffix !== b.suffix) continue;
-    const delta = fractionArgumentDelta(a.body, b.body);
+// Switching fraction styles changes the entire call. A second proposal
+// can own the denominator. Retain its anchor only in the added copy, and
+// require both guards to survive before restoring either part.
+function fractionCall(source: string, context: string, arg: MathArgument, tail: ComparisonToken, adjacent?: ComparisonToken) {
+  const command = /\\[dt]?frac\s*\{$/.exec(context)?.[0];
+  if (!command || !arg.remaining || arg.remaining + arg.body.length > maxBlockLength) return;
+  const start = tail.at - arg.body.length - command.length;
+  const end = tail.at + tail.original.length + arg.remaining;
+  const rest = source.slice(tail.at + tail.original.length, end);
+  const anchor = /^\}\s*\{(\\RRpdfanchor\{[\w-]+\})/.exec(rest)?.[1];
+  if (anchor && (adjacent?.original !== anchor || adjacent.at !== end - rest.length + rest.indexOf(anchor))) return;
+  const call = command + arg.body + (anchor ? rest.replace(anchor, '') : rest);
+  if (!isReviewMathAtom(call) || restrictedProposalCommand.test(call) || call.includes('^^')) return;
+  return {command, call, anchor, start, end};
+}
+
+// A single line can change both a prefix and the numerator, or span
+// two different fractions. Guard only the complete argument adjacent to
+// each marker. The rest of the line still needs its own comparison.
+function guardMathArguments(before: string, after: string, left: ComparisonToken[], right: ComparisonToken[],
+  oldArgs: Map<string, MathArgument>, newArgs: Map<string, MathArgument>) {
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i]!, b = right[i]!, marker = a.original;
+    const from = oldArgs.get(marker), to = newArgs.get(marker);
+    if (!from || !to || a.rendered !== undefined) continue;
+    const old = from.body, next = to.body;
+    const head = marker.startsWith('\\RRpdfanchor');
+    // A wrapped inline expression may put a delimiter between the two
+    // markers. Its position is independent of the physical line boundary.
+    const step = head ? 1 : -1;
+    let other = i + step;
+    while (left[other]?.inline) other += step;
+    const end = left[other], otherEnd = right[other];
+    if (!end || !otherEnd || end.entry !== a.entry) continue;
+    function outside(source: string, t: ComparisonToken, neighbor: ComparisonToken, body: string) {
+      const start = head ? t.at + marker.length : t.at - body.length;
+      const stop = start + body.length;
+      if (!source.startsWith(body, start)) return;
+      if (head && stop <= neighbor.at) return source.slice(stop, neighbor.at);
+      if (!head && start >= neighbor.at + neighbor.original.length) return source.slice(neighbor.at + neighbor.original.length, start);
+    }
+    const context = outside(before, a, end, old), proposed = outside(after, b, otherEnd, next);
+    if (context === undefined || proposed === undefined) continue;
+    if (!head && context !== proposed) {
+      const prev = fractionCall(before, context, from, a, left[i + 1]);
+      const curr = fractionCall(after, proposed, to, b, right[i + 1]);
+      if (prev && curr && prev.command !== curr.command && prev.anchor === curr.anchor) {
+        const adjacent = prev.anchor !== undefined;
+        a.at = prev.start;
+        b.at = curr.start;
+        a.original = before.slice(a.at, adjacent ? left[i + 1]!.at : prev.end);
+        b.original = after.slice(b.at, adjacent ? right[i + 1]!.at : curr.end);
+        const deleted = '\\RRdelmath{' + prev.call + '}\\,';
+        if (adjacent) {
+          const c = left[i + 1]!, d = right[i + 1]!;
+          c.original = before.slice(c.at, prev.end);
+          d.original = after.slice(d.at, curr.end);
+          a.rendered = deleted + '\\RRadd{' + b.original;
+          c.rendered = d.original + '}';
+        } else {
+          a.rendered = deleted + '\\RRadd{' + curr.call + '}' + marker;
+        }
+        continue;
+      }
+    }
+    if (old === next) continue;
+    if ([old, next].some(part => part.length > maxBlockLength || restrictedProposalCommand.test(part) || part.includes('^^'))) continue;
+    let delta = fractionArgumentDelta(old, next);
+    if (delta === undefined && isReviewMathAtom(old) && isReviewMathAtom(next)) {
+      delta = '\\RRdelmath{' + old + '}\\,\\RRadd{' + next + '}';
+    }
     if (delta === undefined) continue;
-    a.move();
-    b.move();
-    changes.set(head, delta);
+    if (!head) { a.at -= old.length; b.at -= next.length; }
+    a.original = before.slice(a.at, a.at + old.length + marker.length);
+    b.original = after.slice(b.at, b.at + next.length + marker.length);
+    a.rendered = head ? marker + delta : delta + marker;
+    // When only the argument changed, restore both markers next to it.
+    // Both guards still have to survive latexdiff in their original order.
+    if (context === proposed && end.rendered === undefined) {
+      a.rendered = head ? a.rendered + end.original : end.original + a.rendered;
+      end.rendered = '';
+    }
   }
-  return {before: left.result(), after: right.result(), changes};
 }
 
 interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; inline?: 'open' | 'close'}
@@ -463,7 +532,7 @@ function reviewLabelAliases(before: string, after: string, changes: Map<number, 
 // have incompatible cells. Compare guarded destinations as one token in both cases.
 // Both must survive verbatim before the original block can be restored.
 function isolateBlocks(before: string, after: string, left: ComparisonToken[], right: ComparisonToken[],
-  fractions: ReadonlyMap<string, string>, labelEntries: Map<number, LabelRename>) {
+  labelEntries: Map<number, LabelRename>) {
   const first: ComparisonToken[] = [], second: ComparisonToken[] = [];
   const deletions: string[] = [];
   for (let i = 0; i < left.length; i++) {
@@ -474,14 +543,14 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
     // guard that command with its two neighbors and keep the shared math once.
     const edge = (a.original.startsWith('\\RRpdfanchor{') && end?.inline === 'close') ||
       (a.inline === 'open' && end?.original.startsWith('\\RRpdfend{'));
-    if ((block || edge) && end && otherEnd) {
+    if ((block || edge) && end && otherEnd && a.rendered === undefined && end.rendered === undefined) {
       const old = before.slice(a.at + a.original.length, end.at);
       const next = after.slice(b.at + b.original.length, otherEnd.at);
       const safe = ![old, next].some(part => restrictedProposalCommand.test(part) || part.includes('^^'));
       const statement = block && (!old || !next) && isReviewStatement(old || next);
       // Compare isolated math before passing the surrounding prose to latexdiff.
       // A removed numbered display needs its delimiters, but not its live label.
-      let content = safe && block ? fractions.get(a.original) : undefined;
+      let content: string | undefined;
       const rename = safe && block && old.startsWith('\\label') ? labelRename(old, next) : undefined;
       if (rename && rename.old.command === old && rename.next.command === next) {
         content = next;
@@ -560,10 +629,11 @@ function restoreComparison(body: string, tokens: ComparisonToken[]): {text: stri
  * before adapting the markup or passing it to any TeX engine. */
 export function prepareLatexdiffComparison(marked: {before: string; after: string}, entries: PdfReviewSourceEntry[]) {
   const prepare = (source: string) => normalizeMathForDiff(neutralizeReviewInk(source, maskNonCode(source)));
-  const {before, after, changes} = positionFractionMarkers(prepare(marked.before), prepare(marked.after), entries);
+  const {text: before, args: oldArgs} = positionMathMarkers(prepare(marked.before));
+  const {text: after, args: newArgs} = positionMathMarkers(prepare(marked.after));
   // Compact request fragments may omit delimiters on the same physical line.
   const hasMath = /\$|\\[()\[\]]|\\begin\s*\{(?:equation|align|gather|multline|displaymath|math|eqnarray|flalign)/;
-  const protect = hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
+  const protect = oldArgs.size || newArgs.size || hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
     entries.some(entry => [entry.before, entry.after].some(side => /^\s*(?:\\begin\s*\{|[\[{])/.test(side)));
   const left = protect ? comparisonTokens(before, entries.length) : [];
   const right = protect ? comparisonTokens(after, entries.length) : [];
@@ -571,7 +641,8 @@ export function prepareLatexdiffComparison(marked: {before: string; after: strin
   const matched = left.length === right.length && left.every((token, i) =>
     token.original === right[i]!.original && token.marked === right[i]!.marked);
   const labelEntries = new Map<number, LabelRename>();
-  const [from, to, labels] = matched ? isolateBlocks(before, after, left, right, changes, labelEntries) : [[], [], undefined];
+  if (matched) guardMathArguments(before, after, left, right, oldArgs, newArgs);
+  const [from, to, labels] = matched ? isolateBlocks(before, after, left, right, labelEntries) : [[], [], undefined];
   return {
     labelEntries,
     aliases: reviewLabelAliases(before, after, labelEntries),

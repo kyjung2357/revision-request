@@ -12,7 +12,7 @@ interface Atom {
 
 // Bound both the object graph and the amount of expanded review markup.
 // Larger blocks continue through the ordinary comparison path.
-const maxBlockLength = 32 * 1024;
+export const maxBlockLength = 32 * 1024;
 const maxAtoms = 4096;
 
 const symbols = new Set((

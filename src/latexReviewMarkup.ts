@@ -179,7 +179,7 @@ export function reviewDisplayKind(text: string): string | undefined {
 
 // A deleted cases environment loses its alignment if latexdiff comments out
 // the separators. Keep it in math mode, paired only with a complete math atom.
-function isReviewMathAtom(text: string): boolean {
+export function isReviewMathAtom(text: string): boolean {
   const body = text.trim();
   if (!body || /[&$%]|\\(?:\\|begin\b|end\b|label\b|verb\b|lstinline\b|RRpdf|[\[\]()])/.test(body)) return false;
   return groupAt('{' + body + '}', 0)?.end === body.length + 2;

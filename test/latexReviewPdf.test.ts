@@ -545,9 +545,8 @@ test('two adjacent edits in a nested fraction stay within the innermost argument
     + '{\\RRpdfanchor{n}\\RRdelmath{n}\\,\\RRadd{b}\\RRpdfend{n}}}\n{k}'));
 });
 
-test('fraction handling never discards changed surroundings or treats an ordinary group as a denominator', () => {
+test('only complete argument pairs are considered, not ordinary groups or malformed fractions', () => {
   for (const [old, next, rest] of [
-    ['X=\\frac{a}', 'Y=\\frac{b}', '{c}'], ['\\frac{a}', '\\dfrac{b}', '{c}'],
     ['\\frac{a}', '\\frac{b}', '+{c}'], ['\\hat{a}', '\\hat{b}', '{c}'],
     ['\\frac{a}', '\\frac{b}', '{c'], ['\\frac{a}', '\\frac{b}', '% comment only'],
   ]) {
@@ -557,6 +556,83 @@ test('fraction handling never discards changed surroundings or treats an ordinar
     assert.notEqual(comparison.before, comparison.after);
     assert.ok(comparison.before.includes(old) && comparison.after.includes(next));
   }
+});
+
+test('prefix and suffix edits keep both split arguments and all IDs, even outside the math delta grammar', () => {
+  for (const nl of ['\n', '\r\n']) for (const macro of ['frac', 'dfrac', 'tfrac', 'binom', 'overset']) {
+    const top = '    \\' + macro + '{\\sgn(c(t)) |\\nabla^- E_t|(u(t))} % literal }';
+    const bottom = '      {\\sqrt{1+x^2}}';
+    const source = ['\\begin{document}', '\\begin{equation*}', top, bottom, '\\end{equation*}', '\\end{document}'].join(nl);
+    const a = entry(source, top + nl, top.replace('\\' + macro, 'p(t)=\\' + macro) + nl, 'a');
+    const b = entry(source, bottom, bottom + ' = q', 'b');
+    for (const entries of [[a], [b], [a, {...b, index: 1}]]) {
+      const marked = prepareReviewSources(source, entries);
+      const comparison = prepareLatexdiffComparison(marked, entries);
+      for (const side of ['before', 'after'] as const) {
+        const {text, misplaced} = comparison.restore(comparison[side]);
+        assert.equal(misplaced, undefined);
+        const strip = (value: string) => value.replace(/\\RRpdf(?:end|anchor)\{\w+\}/g, '');
+        assert.equal(strip(text), strip(marked[side]));
+        assert.ok(text.includes('(u(t))' + (entries.includes(a) ? '\\RRpdfend{a}' : '') + '} % literal }' + nl
+          + '      {' + (entries.some(e => e.id === 'b') ? '\\RRpdfanchor{b}' : '') + '\\sqrt{1+x^2}}'));
+      }
+    }
+  }
+});
+
+test('combined prefix and numerator edits preserve both changes and a changed fraction command', () => {
+  for (const [old, next] of [['X=\\frac{a}', 'Y=\\frac{b}'], ['\\frac{a}', '\\dfrac{b}']]) {
+    const source = ['\\begin{document}', '\\begin{equation*}', old, '{c}', '\\end{equation*}', '\\end{document}'].join('\n');
+    const entries = [entry(source, old, next)];
+    const comparison = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+    for (const side of ['before', 'after'] as const) {
+      const {text, misplaced} = comparison.restore(comparison[side]);
+      assert.equal(misplaced, undefined);
+      if (old.startsWith('X')) {
+        assert.ok(text.includes((side === 'before' ? 'X' : 'Y') + '=\\frac{\\RRdelmath{a}\\,\\RRadd{b}\\RRpdfend{change_one}}\n{c}'));
+      } else {
+        assert.ok(text.includes('\\RRdelmath{\\frac{a}\n{c}}\\,\\RRadd{\\dfrac{b}\n{c}}'));
+      }
+    }
+  }
+});
+
+test('real PDF keeps independent decisions on multiline macros with changed surroundings and nested arguments',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\DeclareMathOperator{\\sgn}{sgn}',
+      '\\begin{document}', '\\begin{equation*}', '    \\frac{\\sgn(c(t)) |\\nabla^- E_t|(u(t))}',
+      '    {\\sqrt{1+x^2}}', '\\end{equation*}',
+      '\\[', '\\dfrac{x}', '{\\sgn(t)}', '\\]',
+      '\\[', '\\frac{\\tfrac{a}', '{b}}', '{c}', '\\]',
+      '\\[', '\\frac{m}', '{n} + \\frac{r}', '{s}', '\\]',
+      '\\[', '\\frac{u}', '{v}', '\\]',
+      '\\[', '\\frac{k}', '{l}', '\\]',
+      '\\[', '\\frac', '{\\sgn(f)}', '{g}', '\\]', '\\end{document}', ''].join('\r\n');
+    const entries = [
+      entry(source, '    \\frac{\\sgn', '    p(t)=\\frac{\\sgn', 'prefix'),
+      entry(source, '{\\sgn(t)}', '{\\sgn(t)} = c', 'suffix'),
+      entry(source, '\\frac{\\tfrac{a}', 'z=\\frac{\\tfrac{d}', 'inner'),
+      entry(source, '{b}}', '{e}}', 'next'),
+      entry(source, '{c}\r\n', '{c} + q\r\n', 'outer'),
+      entry(source, '{n} + \\frac{r}', '{i} + \\frac{j}', 'both'),
+      entry(source, '\\frac{u}', '\\dfrac{w}', 'style'),
+      entry(source, '\\frac{k}', '\\dfrac{k}', 'switch'),
+      entry(source, '{l}', '{s}', 'lower'),
+      entry(source, '{\\sgn(f)}', '{\\sgn(h)}', 'separate'),
+    ].map((change, index) => ({...change, index}));
+    const out = await checkCompiledFixture(source, entries);
+    const tex = (await fs.readFile(path.join(out, 'review.tex'), 'utf8')).split('\\begin{document}').at(-1)!;
+    assert.match(tex, /\\DIFadd\{p\(t\)=\}.*\\frac\{\\sgn.*\\RRpdfend\{prefix\}\}\s*\{\\sqrt/);
+    assert.match(tex, /\\dfrac\{x\}\s*\{\\RRpdfanchor\{suffix\}\\sgn\(t\)\}.*= c/);
+    assert.match(tex, /\\tfrac\{\\RRdelmath\{a\}.*\\RRadd\{d\}\\RRpdfend\{inner\}\}\s*\{\\RRpdfanchor\{next\}/);
+    assert.match(tex, /\\RRpdfend\{next\}\}\}\s*\{\\RRpdfanchor\{outer\}c\}/);
+    assert.match(tex, /\\RRpdfanchor\{both\}\\RRdelmath\{n\}.*\\RRadd\{i\}\} \+ \\frac\{\\RRdelmath\{r\}.*\\RRadd\{j\}\\RRpdfend\{both\}/);
+    assert.match(tex, /\\RRdelmath\{\\frac\{u\}\s*\{v\}\}.*\\RRadd\{\\dfrac\{w\}\s*\{v\}\}/);
+    assert.match(tex, /\\RRdelmath\{\\frac\{k\}\s*\{l\}\}.*\\RRadd\{\\dfrac\{k\\RRpdfend\{switch\}\}\s*\{\\RRpdfanchor\{lower\}s\}\}/);
+    assert.match(tex, /\\frac\s*\{\\RRpdfanchor\{separate\}\\RRdelmath\{\\sgn\(f\)\}.*\\RRadd\{\\sgn\(h\)\}\\RRpdfend\{separate\}\}\s*\{g\}/);
+    assert.doesNotMatch(tex, /\\RRpdfguard/);
+    assert.deepEqual([...tex.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m => m[1] + m[2]),
+      entries.flatMap(e => ['anchor' + e.id, 'end' + e.id]));
 });
 
 test('real PDF keeps a split fraction intact with independent numerator, denominator and nested changes',
