@@ -35,13 +35,17 @@ export interface PdfReviewSourceEntry {
   reason?: string;
 }
 export interface PdfGenerationProgress {
-  stage: 'confirming' | 'preparing' | 'diffing' | 'compiling' | 'annotating' | 'saving';
+  stage: 'confirming' | 'preparing' | 'diffing' | 'compiling' | 'annotating' | 'saving' | 'cancelling';
+  buildId: string;
+  cancellable: boolean;
   startedAt: number;
   message: string;
 }
 export type PdfCompilationProgressReporter = (progress: Pick<PdfGenerationProgress, 'stage' | 'message'>) => void;
 export interface PdfGenerationResult {
   outcome: 'created' | 'cancelled' | 'failed';
+  stage?: PdfGenerationProgress['stage'];
+  log?: string;
   error?: string;
   warnings?: string[];
 }

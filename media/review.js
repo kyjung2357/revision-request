@@ -69,7 +69,13 @@
     return Boolean(state?.trusted && !state.files.some(file=>file.issue || file.notebook) &&
       ((!state.closed && quickCandidates().length) || (quickReview && (quickPending || quickHistory.length))));
   }
-  function quickPaused() {return Boolean(editing || draftWrite || openMenu || openWhy || completion || splitDrag);}
+  const find = window.createReviewFind(root, () => {
+    if (completion || splitDrag) return false;
+    if (openMenu) closeActionMenu();
+    if (openWhy) closeExplanation();
+    return true;
+  }, () => { if (quickReview) updateQuickPresentation(); });
+  function quickPaused() {return Boolean(find.focused() || editing || draftWrite || openMenu || openWhy || completion || splitDrag);}
   function quickControl(selection=quickSelection) {
     return selection?root.querySelector('button[data-hunk="'+CSS.escape(selection.hunkId)+'"][data-quick-decision="'+selection.decision+'"]'):null;
   }
@@ -352,12 +358,26 @@
     if (side === 'right') cell.append(element('span', 'action-gutter'));
     return cell;
   }
+  // Split rows interleave both columns in DOM order. Set the selectable side
+  // before the native mouse selection starts and keep it through mouseup.
+  root.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    const source = layout === 'sideBySide' && event.target.closest('.code-source');
+    const cell = source && !event.target.closest('textarea') && source.closest('.code-side');
+    if (cell) {
+      const side = cell.classList.contains('left') ? 'left' : 'right';
+      if (root.dataset.selectionSide !== side) root.dataset.selectionSide = side;
+    } else if (root.dataset.selectionSide) delete root.dataset.selectionSide;
+  }, true);
+
   // Copy source characters, not line numbers, buttons, wrapping, or spacer glyphs.
   // In split view a DOM range can cross nodes from both columns; retain its column.
   function selectedCodeText() {
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
     const range = selection.getRangeAt(0);
+    const log = root.querySelector('.pdf-log-output:not([hidden])');
+    if (log?.contains(range.commonAncestorContainer)) return range.toString();
     const sourceAt = node => (node instanceof Element ? node : node?.parentElement)?.closest('.code-text');
     const first = sourceAt(range.startContainer), last = sourceAt(range.endContainer);
     const documentView = first?.closest('.paired-document');
@@ -389,7 +409,7 @@
       button('PDF', 'button button-secondary button-inline original-pdf-button',
         () => post({type: 'openTargetPdf', filePath: file.path, hunkId: hunk.id, revision: state.revision}),
         {disabled: blocked || !isTex || !state.trusted, key: file.path + ':' + hunk.id + ':pdf',
-          title: file.issue || hunk.conflict || (!isTex ? 'PDF navigation is available for LaTeX files' : !state.trusted ? 'Trust this workspace to navigate to the PDF' : 'Go to PDF at this original line using LaTeX Workshop SyncTeX'),
+          title: file.issue || hunk.conflict || (!isTex ? 'PDF navigation is available for LaTeX files' : !state.trusted ? 'Trust this workspace to navigate to the PDF' : 'Open the compiled PDF on the right at this line using SyncTeX'),
           label: 'Go to PDF for change ' + (hunk.index + 1)})
     );
     const refresh = button('', 'button button-ghost button-inline original-refresh-button',
@@ -692,7 +712,12 @@
     dismissedErrors.clear(); openWhy = null; closeActionMenu(); saveViewState();
     const message = {type, filePath:editing.filePath, hunkId:editing.hunkId,
       ...(type !== 'ignoreEdited' ? {draft:editing.draft} : {}), revision:ignoreCurrent ? state.revision : editing.revision, editId:editing.editId};
-    render(); post(message);
+    // Keep the live draft and its selection in place until the host responds.
+    lockReviewControls();
+    root.querySelector('.pending-editor-error')?.remove();
+    const finish = root.querySelector('.finish-editing');
+    if (finish) finish.textContent = 'Saving\u2026';
+    post(message);
   }
   function editorActions() {
     const file = state.files.find(item => item.path === editing.filePath) || {path:editing.filePath};
@@ -867,7 +892,10 @@
     let pendingInput = null, composition = null;
     const active = () => editing && editing.hunkId === hunkId;
     textarea.addEventListener('pointerdown', event => {
-      if (!active() || textarea.readOnly || event.button !== 0 || composition) return;
+      if (textarea.readOnly || event.button !== 0 || composition) return;
+      // Releasing a selection outside the input must not trigger the click-away save.
+      if (event.pointerType === 'mouse' && event.isTrusted) textarea.setPointerCapture(event.pointerId);
+      if (!active()) return;
       if (event.altKey) {
         const offset = editorOffsetAtPoint(textarea,event.clientX,event.clientY);
         if (offset === null) return;
@@ -1030,8 +1058,9 @@
       code.replaceChildren(original);
     });
     paintedEditorSources.set(mirror, {edit: editing, value, rows});
+    find.refresh();
   }
-  function sizeEditor() {
+  function sizeEditor(refreshMarkers = true) {
     const textarea = root.querySelector('.pending-editor textarea');
     if (!textarea) return;
     // The ordinary code surface determines height; the input adds no box or row.
@@ -1045,7 +1074,7 @@
     cell.querySelector('.line-number').textContent = hasProposed ? (editing.rightStart || editing.oldStart || '') : '';
     textarea.style.height = mirror.getBoundingClientRect().height + 'px';
     drawEditorSelections(textarea);
-    refreshOverview();
+    if (refreshMarkers) refreshOverview();
   }
   function renderEditorRow(leftText, leftStart, rightStart, inlineChanges) {
     const row = element('div', 'diff-row editing-row');
@@ -1321,14 +1350,24 @@
       const physicalAfter = hunk.displayAfter === undefined ? hunk.after : '\n' + hunk.after;
       const leftText = decision === 'accepted' ? proposedRows : hunk.before;
       const rightText = decision === 'ignored' ? hunk.before : proposedRows;
-      const signature = !editing && !preview && !state.closed ? JSON.stringify([layout, cursor.left, cursor.right, busy, state.trusted,
+      const activeEditor = editing && decision === 'pending' && editing.filePath === file.path && editing.hunkId === hunk.id;
+      const signature = !activeEditor && !preview && !state.closed ? JSON.stringify([layout, cursor.left, cursor.right, state.trusted,
         file.issue, Boolean(openMenu?.hunkId === hunk.id), {...hunk, start: undefined, end: undefined, contextBefore: undefined, contextAfter: undefined}]) : null;
       const cached = signature && reusable?.hunks?.get(hunk.id);
       if (cached && cached.signature === signature && !cached.block.classList.contains('hunk-editing')) {
-        // A decision locks controls immediately. Restore their exact rendered
-        // permissions when the unchanged block is reused in the settled state.
-        for (const {node, disabled} of cached.buttons) node.disabled = disabled;
-        for (const {node, readOnly} of cached.inputs) node.readOnly = readOnly;
+        // Keep unrelated blocks in place while another proposal is edited.
+        // Only idle controls are cached, so temporary locks can be reversed.
+        for (const {node, disabled} of cached.buttons) node.disabled = busy || disabled;
+        for (const {node, readOnly} of cached.inputs) {
+          node.readOnly = busy || readOnly;
+          node.tabIndex = node.readOnly ? -1 : 0;
+        }
+        if (busy !== cached.locked) {
+          for (const node of cached.block.querySelectorAll('.editable-source')) {
+            node.setAttribute('aria-disabled', String(busy || !state.trusted));
+          }
+          cached.locked = busy;
+        }
         cursor.left += cached.leftLines; cursor.right += cached.rightLines;
         output.append(cached.block); hunkRows.set(hunk.id, cached);
         projectedLeft += decision === 'accepted' ? physicalAfter : hunk.before;
@@ -1343,7 +1382,7 @@
       block.dataset.added = String(decision === 'accepted' || (decision === 'pending' && sourceLines(hunk.after).length > 0));
       block.setAttribute('aria-label', 'Change ' + (hunk.index + 1) + ', ' + decision);
       if (hunk.conflict) {block.classList.add('hunk-conflict');block.tabIndex = -1;}
-      if (editing && decision === 'pending' && editing.filePath === file.path && editing.hunkId === hunk.id) {
+      if (activeEditor) {
         block.classList.add('hunk-editing');
         block.append(renderEditorRow(leftText, cursor.left, cursor.right, hunk.inlineChanges));
         cursor.left += sourceLines(leftText).length; cursor.right += sourceLines(rightText).length;
@@ -1356,7 +1395,7 @@
         const notice = element('p', 'hunk-conflict-message', hunk.conflict); notice.setAttribute('role', 'status');
         block.append(notice);
       }
-      if (signature && block.childElementCount) hunkRows.set(hunk.id, {signature, block,
+      if (signature && !busy && block.childElementCount) hunkRows.set(hunk.id, {signature, block, locked: false,
         leftLines: cursor.left - firstLeft, rightLines: cursor.right - firstRight,
         buttons: Array.from(block.querySelectorAll('button'), node => ({node, disabled: node.disabled})),
         inputs: Array.from(block.querySelectorAll('textarea'), node => ({node, readOnly: node.readOnly}))});
@@ -1635,7 +1674,7 @@
   }
   function lockReviewControls() {
     const active = document.activeElement;
-    if (active?.matches('.inline-actions button,.file-actions button,.rr-notebook-actions button')) {
+    if (!editing?.saving && active?.matches('.inline-actions button,.file-actions button,.rr-notebook-actions button')) {
       decisionFocus = {key: active.dataset.focusKey, hunk: active.dataset.hunk,
         notebookGroup: active.closest('[data-notebook-group],[data-notebook-linked-group]')?.dataset.notebookGroup || active.closest('[data-notebook-linked-group]')?.dataset.notebookLinkedGroup,
         notebookCell: active.closest('[data-notebook-cell]')?.dataset.notebookCell,
@@ -1643,7 +1682,7 @@
     }
     // PDF progress is a live status; do not defer its announcements behind a busy ancestor.
     root.querySelector('.review-app')?.setAttribute('aria-busy', String(!pdfGeneration));
-    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.quick-review-toggle,.finish-editing,.pdf-review-bar button,.rr-notebook-actions button')) control.disabled = true;
+    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.quick-review-toggle,.finish-editing,.pdf-review-controls button:not(.pdf-review-cancel),.rr-notebook-actions button')) control.disabled = true;
     for (const input of root.querySelectorAll('.pending-editor-textarea')) {
       if (!draftWrite || editing?.saving || input.dataset.hunk !== editing?.hunkId) input.readOnly = true;
     }
@@ -1746,9 +1785,11 @@
     const blocks = new Map();
     for (const {block} of markers) if (!blocks.has(block)) blocks.set(block, block.getBoundingClientRect());
     const maxTop = Math.max(0, rail.clientHeight - 3);
+    // Reading scrollTop between marker writes forces layout for every change.
+    const scrollTop = scroll.scrollTop;
     for (const {node, block} of markers) {
       const blockRect = blocks.get(block);
-      node.style.top = Math.min(Math.max(0, (blockRect.top - rect.top + scroll.scrollTop) * scale), maxTop) + 'px';
+      node.style.top = Math.min(Math.max(0, (blockRect.top - rect.top + scrollTop) * scale), maxTop) + 'px';
       node.style.height = Math.max(3, blockRect.height * scale) + 'px';
     }
     updateOverviewThumb();
@@ -1873,7 +1914,7 @@
       return;
     }
     if (layout === 'unified') {
-      sizeEditor(); positionExplanation(); positionActionMenu(); refreshOverview();
+      sizeEditor(false); positionExplanation(); positionActionMenu(); refreshOverview();
       return;
     }
     const metrics = splitMetrics();
@@ -1895,7 +1936,7 @@
       separator.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
       separator.setAttribute('aria-valuetext', 'Original ' + Math.round(ratio * 100) + '%, Revision ' + Math.round((1 - ratio) * 100) + '%');
     }
-    sizeEditor(); positionExplanation(); positionActionMenu(); refreshOverview();
+    sizeEditor(false); positionExplanation(); positionActionMenu(); refreshOverview();
   }
   function setSplitRatio(value, persist = true) {
     const metrics = splitMetrics();
@@ -2055,6 +2096,70 @@
       else parent.insertBefore(node, next);
     }
   }
+  function canCancelPdfGeneration() {
+    return pdfGeneration?.cancellable === true && pdfGeneration.stage !== 'cancelling' &&
+      typeof pdfGeneration.buildId === 'string' && pdfGeneration.buildId.length > 0;
+  }
+  function cancelPdfGeneration() {
+    if (!canCancelPdfGeneration()) return;
+    const {buildId} = pdfGeneration;
+    setPdfGeneration({...pdfGeneration, stage: 'cancelling', cancellable: false, message: 'Cancelling PDF generation…'});
+    // This action must get through while the build owns the review lock.
+    post({type: 'cancelReviewPdf', buildId});
+  }
+  function updatePdfLogCopy(section, result) {
+    section.querySelector('.pdf-log-copy').setAttribute('aria-disabled', String(result.copying === true));
+    section.querySelector('[role="status"]').textContent = result.copying ? 'Copying…' :
+      result.copied === true ? 'Copied' : result.copied === false ? 'Copy failed. Select and copy the log below.' : '';
+  }
+  function renderPdfBuildLog(result) {
+    const section = element('div', 'pdf-build-log');
+    const log = element('pre', 'pdf-log-output');
+    log.id = 'pdf-log-output';
+    log.tabIndex = 0;
+    log.setAttribute('aria-label', 'PDF build log');
+    log.addEventListener('keydown', event => {
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'a') {
+        event.preventDefault(); event.stopPropagation();
+        window.getSelection()?.selectAllChildren(log);
+      }
+    });
+    log.addEventListener('scroll', () => {
+      if (log.isConnected && !log.hidden) result.scrollTop = log.scrollTop;
+    });
+    const toggle = button('', 'button button-secondary pdf-log-toggle', () => {
+      if (result.expanded) result.scrollTop = log.scrollTop;
+      result.expanded = !result.expanded;
+      showLog();
+      refreshOverview();
+    }, {key: 'pdf:log'});
+    toggle.setAttribute('aria-controls', log.id);
+    const copy = button('Copy log', 'button button-secondary pdf-log-copy', () => {
+      if (result !== pdfGenerationResult || !result.buildId || result.copying) return;
+      result.copying = true;
+      updatePdfLogCopy(section, result);
+      post({type: 'copyPdfBuildLog', buildId: result.buildId});
+    }, {key: 'pdf:copyLog'});
+    copy.hidden = !result.buildId;
+    const feedback = element('span', 'pdf-log-feedback');
+    feedback.setAttribute('role', 'status');
+    section.append(copy, feedback, log);
+    function showLog() {
+      toggle.textContent = result.expanded ? 'Hide log' : 'Show log';
+      toggle.setAttribute('aria-expanded', String(Boolean(result.expanded)));
+      section.hidden = log.hidden = !result.expanded;
+      if (!result.expanded) return;
+      if (!log.hasChildNodes()) log.textContent = result.log;
+      // A newly rendered bar is not yet attached. Reveal the fatal lines on
+      // first open and keep the user's reading position on later renders.
+      requestAnimationFrame(() => {
+        if (log.isConnected && !log.hidden) log.scrollTop = result.scrollTop ?? log.scrollHeight;
+      });
+    }
+    showLog();
+    updatePdfLogCopy(section, result);
+    return {toggle, section};
+  }
   function updatePdfGenerationElapsed(bar = root.querySelector('.pdf-review-bar')) {
     const elapsed = bar?.querySelector('.pdf-generation-elapsed');
     if (!elapsed) return;
@@ -2070,26 +2175,48 @@
     control.querySelector('.pdf-generation-label').textContent = active ? 'Generating PDF…' : 'Generate PDF from RR';
     control.title = active ? pdfGeneration.message : control.dataset.idleTitle;
     if (active) control.disabled = true;
-    // Progress temporarily replaces the previous notice. A current PDF error
-    // supersedes any result left over from an earlier build.
+    const cancel = bar.querySelector('.pdf-review-cancel');
+    const cancelling = pdfGeneration?.stage === 'cancelling';
+    if (document.activeElement === cancel && !canCancelPdfGeneration()) decisionFocus = {key: 'pdf:generate'};
+    cancel.disabled = !canCancelPdfGeneration();
+    cancel.hidden = cancel.disabled && !cancelling;
+    cancel.textContent = cancelling ? 'Cancelling…' : 'Cancel';
+    // A refreshed state may repeat the failure as a PDF notice. Keep the
+    // diagnostic log attached without announcing the same error twice.
     const notice = bar.querySelector('.pdf-review-message');
-    const result = state?.pdfReview?.error ? null : pdfGenerationResult;
-    if (notice) notice.hidden = active || Boolean(result);
+    const failure = pdfGenerationResult?.outcome === 'failed' ? pdfGenerationResult : null;
+    const error = state?.pdfReview?.error;
+    const duplicate = failure && error === failure.error;
+    const result = error && !failure ? null : pdfGenerationResult;
+    if (notice) notice.hidden = active || duplicate || (Boolean(result) && !error);
     const status = bar.querySelector('.pdf-generation-status');
     status.hidden = !active && !result;
     status.classList.toggle('pdf-generation-failed', result?.outcome === 'failed');
     const text = active ? pdfGeneration.message : result?.outcome === 'created' ? 'PDF created.'
       : result?.outcome === 'cancelled' ? 'PDF generation cancelled.'
-      : result?.outcome === 'failed' ? 'PDF generation failed.' : '';
+      : failure?.error || '';
     const warnings = !active && result?.warnings;
     const message = status.querySelector('[role="status"]');
     const summary = warnings?.length ? text + ' ' + warnings[0] : text;
-    if (message.textContent !== summary) message.textContent = summary;
+    if (failure) {
+      const headings = {preparing: 'PDF preparation failed', confirming: 'Build confirmation failed',
+        diffing: 'LaTeX comparison failed', compiling: 'LaTeX compilation failed',
+        annotating: 'PDF annotation failed', saving: 'Could not save the PDF'};
+      const heading = Object.hasOwn(headings, failure.stage) ? headings[failure.stage] : 'PDF build failed';
+      message.replaceChildren(element('strong', '', heading), element('span', 'pdf-build-error', failure.error));
+    } else if (message.textContent !== summary) message.textContent = summary;
     const details = bar.querySelector('.pdf-generation-warnings');
     details.hidden = !(warnings?.length > 1);
     if (!details.hidden) {
       const list = details.querySelector('ul');
       list.replaceChildren(...warnings.slice(1).map(warning => element('li', '', warning)));
+    }
+    bar.querySelector('.pdf-log-toggle')?.remove();
+    bar.querySelector('.pdf-build-log')?.remove();
+    if (failure?.stage === 'compiling') {
+      const {toggle, section} = renderPdfBuildLog(failure);
+      bar.querySelector('.pdf-review-import').after(toggle);
+      bar.append(section);
     }
     updatePdfGenerationElapsed(bar);
     // The progress row changes the viewport height without rebuilding review rows.
@@ -2119,14 +2246,18 @@
     const spinner = element('span', 'pdf-generation-spinner');
     spinner.setAttribute('aria-hidden', 'true');
     generate.append(spinner, element('span', 'pdf-generation-label'));
-    controls.append(generate);
+    const cancel = button('Cancel', 'button pdf-review-cancel', cancelPdfGeneration,
+      {key: 'pdf:cancel', label: 'Cancel PDF build', title: 'Cancel PDF build'});
+    controls.append(generate, cancel);
     if (pdf.available) controls.append(button('Open PDF review', 'button button-secondary pdf-review-open',
       () => post({type: 'openPdfReview'}),
       {key: 'pdf:open', disabled: busy, title: 'Open ' + pdf.filename + ' with automatic review saving'}));
-    controls.append(button('Import review from PDF', 'button button-secondary pdf-review-import',
+    const importActions = element('div', 'pdf-import-actions');
+    importActions.append(button('Import review from PDF', 'button button-secondary pdf-review-import',
       () => decide({type: 'importPdfReview'}),
       {key: 'pdf:import', disabled: busy || !pdf.available || !state.trusted,
         title: 'Import saved decisions from ' + pdf.filename + ' and apply accepted changes to the original'}));
+    controls.append(importActions);
     bar.append(controls);
     const progress = element('p', 'pdf-generation-status');
     const phase = element('span');
@@ -2371,11 +2502,14 @@
     revealFirstChange();
     updateQuickPresentation();
     if (quickFocusRequested) { decisionFocus = null; focusQuickSelection(quickScrollRequested); }
+    if (completion) find.close(false);
+    else find.refresh();
     saveViewState();
   }
   window.addEventListener('message', event => {
     const message = event.data;
     if (!message) return;
+    if (message.type === 'showFind') { find.open(); return; }
     if (message.type === 'previewVisible') {
       recoverLayout();
       return;
@@ -2419,8 +2553,10 @@
     }
     if (message.type === 'pdfGenerationProgress') {
       const progress = message.progress;
-      if (progress !== null && (!progress || !['confirming', 'preparing', 'diffing', 'compiling', 'annotating', 'saving'].includes(progress.stage)
+      if (progress !== null && (!progress || !['confirming', 'preparing', 'diffing', 'compiling', 'annotating', 'saving', 'cancelling'].includes(progress.stage)
         || !Number.isFinite(progress.startedAt) || typeof progress.message !== 'string')) return;
+      // A phase update already in transit must not re-enable a cancelled build.
+      if (progress?.cancellable && pdfGeneration?.stage === 'cancelling' && progress.buildId === pdfGeneration.buildId) return;
       setPdfGeneration(progress);
       if (progress) lockReviewControls();
       return;
@@ -2428,9 +2564,24 @@
     if (message.type === 'pdfGenerationResult') {
       if (!['created', 'cancelled', 'failed'].includes(message.outcome)) return;
       setPdfGeneration(null);
-      pdfGenerationResult = {outcome: message.outcome, warnings: message.outcome === 'created' && Array.isArray(message.warnings)
-        ? message.warnings.filter(warning => typeof warning === 'string' && warning.length) : []};
+      if (message.outcome === 'failed') {
+        const error = typeof message.error === 'string' && message.error || 'PDF generation failed.';
+        pdfGenerationResult = {outcome: 'failed', stage: message.stage, error, buildId: typeof message.buildId === 'string' ? message.buildId : '',
+          log: typeof message.log === 'string' && message.log || error};
+      } else {
+        pdfGenerationResult = {outcome: message.outcome, warnings: message.outcome === 'created' && Array.isArray(message.warnings)
+          ? message.warnings.filter(warning => typeof warning === 'string' && warning.length) : []};
+      }
       updatePdfGenerationPresentation();
+      return;
+    }
+    if (message.type === 'pdfBuildLogCopied') {
+      const result = pdfGenerationResult;
+      if (!result?.copying || result.buildId !== message.buildId) return;
+      result.copying = false;
+      result.copied = message.ok === true;
+      const section = root.querySelector('.pdf-build-log');
+      if (section) updatePdfLogCopy(section, result);
       return;
     }
     if (message.type === 'busy') {
@@ -2496,8 +2647,12 @@
       if (!editing || !editing.saving || message.editId !== editing.editId || message.filePath !== editing.filePath || message.hunkId !== editing.hunkId) return;
       captureEditor();
       if (message.success === true) {
+        const waitingForState = message.revision && state.revision === editing.revision && state.revision !== message.revision;
         focusAfterEdit = {filePath: editing.filePath, oldStart: editing.oldStart, index: editing.index, revision: message.revision};
         editing = null; editHistory = {undo: [], redo: []};
+        // The acknowledgement can precede the verified state. Do not render
+        // the previous proposal or unlock its actions during that interval.
+        if (waitingForState) { awaitingDecision = true; saveViewState(); return; }
       } else { editing.saving = false; editing.editId = null; editing.error = typeof message.error === 'string' ? message.error : 'The proposal could not be saved. Your draft is kept.'; }
       saveViewState(); render();
       if (editing) root.querySelector('.pending-editor textarea')?.focus({preventScroll: true});
@@ -2538,7 +2693,8 @@
       }
     }
     state = message;
-    if (state.pdfReview?.error || (!state.pdfReview?.available && pdfGenerationResult?.outcome === 'created')) pdfGenerationResult = null;
+    if ((state.pdfReview?.error && pdfGenerationResult?.outcome !== 'failed') ||
+        (!state.pdfReview?.available && pdfGenerationResult?.outcome === 'created')) pdfGenerationResult = null;
     awaitingDecision = false;
     render();
     if (pendingQuickMode!==null) {const enabled=pendingQuickMode;pendingQuickMode=null;setQuickReview(enabled);}
@@ -2553,7 +2709,7 @@
     // Deliberately leave the native default enabled: it dispatches copy/cut/paste.
   }, true);
   for (const kind of ['copy','cut']) window.addEventListener(kind, event => {
-    if (event.defaultPrevented || !event.clipboardData) return;
+    if (event.defaultPrevented || !event.clipboardData || find.focused()) return;
     const text = selectedCodeText();
     if (text === null) return;
     event.preventDefault(); event.stopImmediatePropagation();
@@ -2578,7 +2734,7 @@
     if (!editing || event.button !== 0 || event.defaultPrevented || selectedCodeText() !== null) return;
     const target = event.target;
     if (!target || typeof target.closest !== 'function') return;
-    if (target.closest('.pending-editor .code-source, button, a, input, select, .review-action-menu, .why-popover, .pane-splitter, .change-scrollbar')) return;
+    if (target.closest('.rr-find, .pdf-build-log, .pending-editor .code-source, button, a, input, select, .review-action-menu, .why-popover, .pane-splitter, .change-scrollbar')) return;
     if (root.querySelector('.pending-editor textarea')?.dataset.composing === 'true') return;
     const source = target.closest('[data-edit-hunk]');
     let next;
@@ -2631,7 +2787,7 @@
       return;
     }
     if (!quickReview || event.defaultPrevented || event.isComposing || event.keyCode===229 || quickPaused()) return;
-    if (event.target?.closest?.('textarea,input,select,[contenteditable="true"],.pane-splitter,.change-scrollbar')) return;
+    if (event.target?.closest?.('textarea,input,select,[contenteditable="true"],.pdf-review-bar,.pane-splitter,.change-scrollbar')) return;
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !['ArrowLeft','ArrowRight','Tab'].includes(event.key)) return;
     event.preventDefault();
     if (event.repeat || state?.busy || awaitingDecision || quickPending) return;

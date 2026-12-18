@@ -138,15 +138,22 @@ function displayLine(line: string): string {
   return line.replace(/(?:\r\n|\r|\n)$/, '');
 }
 
+/** Only the last TeX preview is retained. IDs can survive source edits, so compare both displayed strings. */
+export type TexInlineCache = Map<string, {path: string; before: string; after: string; rows: InlineChangeLine[]}>;
+
 /** Highlight pending blocks in the same lexical context as the visible review columns. */
 export function computeFileInlineChanges(
-  file: RequestFile, hunks: Hunk[], decisions: Record<string, Decision>, timeBudgetMs = 120,
+  file: RequestFile, hunks: Hunk[], decisions: Record<string, Decision>, timeBudgetMs = 120, cache?: TexInlineCache,
 ): Map<string, InlineChangeLine[]> {
   const deadline = Date.now() + Math.max(0, timeBudgetMs);
   const result = new Map<string, InlineChangeLine[]>();
+  const rules = inlineDiffRulesFor(file.path);
+  const previous = cache && !rules.createTokenizer && /\.(?:tex|ltx|latex)$/i.test(file.path) ? new Map(cache) : undefined;
+  cache?.clear();
+  let remainingChars = 256 * 1024, remainingRows = 4096;
   if (!hunks.some(hunk => (decisions[hunk.id] ?? 'pending') === 'pending')) return result;
   let context: InlineDiffContext | undefined;
-  if (inlineDiffRulesFor(file.path).createTokenizer && Date.now() < deadline) {
+  if (rules.createTokenizer && Date.now() < deadline) {
     const rightDecisions: Record<string, Decision> = Object.fromEntries(hunks.map(hunk =>
       [hunk.id, decisions[hunk.id] === 'ignored' ? 'ignored' : 'accepted']));
     const before = renderAccepted(file.before, hunks, decisions).replace(/^\uFEFF/, '');
@@ -157,10 +164,22 @@ export function computeFileInlineChanges(
   for (const hunk of hunks) {
     const decision = decisions[hunk.id] ?? 'pending';
     if (decision === 'pending') {
-      result.set(hunk.id, computeInlineChanges({
-        before: hunk.before, after: hunk.displayAfter ?? hunk.after,
-        oldStart: hunk.oldStart + leftDelta, newStart: hunk.oldStart + rightDelta,
-      }, Math.min(40, Math.max(0, deadline - Date.now())), file.path, context));
+      const before = hunk.before, after = hunk.displayAfter ?? hunk.after;
+      const budget = Math.min(40, Math.max(0, deadline - Date.now()));
+      const hit = budget > 0 ? previous?.get(hunk.id) : undefined;
+      const rows = hit && hit.path === file.path && hit.before === before && hit.after === after
+        ? hit.rows : computeInlineChanges({before, after,
+          oldStart: hunk.oldStart + leftDelta, newStart: hunk.oldStart + rightDelta,
+        }, budget, file.path, context);
+      result.set(hunk.id, rows);
+      // A wholly highlighted pair may be a timeout fallback. Retry it next time.
+      const size = before.length + after.length;
+      if (cache && previous && cache.size < 1024 && size <= remainingChars && rows.length <= remainingRows &&
+          !rows.some(row => row.before.length === 1 && row.after.length === 1 && row.before[0]!.changed && row.after[0]!.changed)) {
+        cache.set(hunk.id, {path: file.path, before, after, rows});
+        remainingChars -= size;
+        remainingRows -= rows.length;
+      }
     }
     const delta = hunk.newLines - hunk.oldLines;
     if (decision === 'accepted') leftDelta += delta;

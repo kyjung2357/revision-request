@@ -5,14 +5,14 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { parseTree } from 'jsonc-parser';
-import { computeHunks, computeFileInlineChanges, renderAccepted, requestFingerprint, type Decision, type RequestFile, type InlineChangeLine } from './core';
+import { computeHunks, computeFileInlineChanges, renderAccepted, requestFingerprint, type Decision, type RequestFile, type InlineChangeLine, type TexInlineCache } from './core';
 import { getReviewHtml, getReviewRestoreErrorHtml } from './webview';
 import { findDirtyFile, findRevisionRequests } from './workspaceFiles';
-import { captureLatexPdfView, resolveLatexPdfView, focusLatexPdfView } from './latexNavigation';
+import {SourcePdfViewer} from './latexNavigation';
 import {ReviewPdfEditor, PDF_REVIEW_VIEW} from './reviewPdfEditor';
 import {checkPdfReplacementSupport} from './reviewPdfDocument';
 import { createTrackedReview, rebaseTrackedReview, reconfigureTrackedReview, transitionTrackedReview, projectTrackedReview, validateTrackedReview, refreshPendingOriginal, type TrackedReview } from './reviewRebase';
-import { parseRequestDocument, proposalIdentity, resolveRequest, patchRequestStatuses, editPendingRequest, ensureRequestTime, type RevisionRequest } from './request';
+import { parseRequestDocument, proposalIdentity, resolveRequest, patchRequestStatuses, editResolvedPendingRequest, ensureRequestTime, type RevisionRequest } from './request';
 import {registerMcpManagement} from './mcpManagement';
 import { McpHost } from './mcpHost';
 import type { PendingEntry } from './mcpTypes';
@@ -27,13 +27,15 @@ import { getNotebookSourceSplit } from './notebookLineSplit';
 import type {CompiledReviewPdf, ImportedPdfReview, LatexReviewPdfInput, PdfReviewAnchor, PdfReviewManifest, PdfReviewState, PdfGenerationProgress, PdfGenerationResult, PdfCompilationProgressReporter} from './pdfReviewTypes';
 
 export interface PdfReviewTools {
-  compile(input: LatexReviewPdfInput, onProgress?: PdfCompilationProgressReporter): Promise<CompiledReviewPdf>;
-  create(pdf: Uint8Array, manifest: PdfReviewManifest, anchors: PdfReviewAnchor[], rightPadding?: Record<number, number>): Promise<Uint8Array>;
+  compile(input: LatexReviewPdfInput, onProgress?: PdfCompilationProgressReporter, signal?: AbortSignal, onLog?: (text: string) => void): Promise<CompiledReviewPdf>;
+  create(pdf: Uint8Array, manifest: PdfReviewManifest, anchors: PdfReviewAnchor[], rightPadding?: Record<number, number>, signal?: AbortSignal): Promise<Uint8Array>;
   read(bytes: Uint8Array): Promise<ImportedPdfReview>;
 }
 const pdfReviewTools: PdfReviewTools = {
-  compile: async (input, onProgress) => (require('./latexReviewPdf') as typeof import('./latexReviewPdf')).generateLatexReviewPdf(input, onProgress),
-  create: async (pdf, manifest, anchors, rightPadding) => (require('./portableReviewPdf') as typeof import('./portableReviewPdf')).createPortableReviewPdf(pdf, manifest, anchors, rightPadding),
+  compile: async (input, onProgress, signal, onLog) =>
+    (require('./latexReviewPdf') as typeof import('./latexReviewPdf')).generateLatexReviewPdf(input, onProgress, signal, onLog),
+  create: async (pdf, manifest, anchors, rightPadding, signal) =>
+    (require('./portableReviewPdf') as typeof import('./portableReviewPdf')).createPortableReviewPdf(pdf, manifest, anchors, rightPadding, signal),
   read: async bytes => (require('./portableReviewPdf') as typeof import('./portableReviewPdf')).readPortableReviewPdf(bytes),
 };
 async function confirmPdfBuild(requestName: string, targetPath: string, replacing: boolean): Promise<boolean> {
@@ -161,12 +163,12 @@ export class ReviewService implements vscode.Disposable {
   readonly onDidDeleteRequest = this.completed.event;
   private readonly pdfProgress = new vscode.EventEmitter<{uri: vscode.Uri; progress: PdfGenerationProgress | null}>();
   readonly onDidChangePdfGeneration = this.pdfProgress.event;
-  private readonly pdfFinished = new vscode.EventEmitter<{uri: vscode.Uri} & PdfGenerationResult>();
+  private readonly pdfFinished = new vscode.EventEmitter<{uri: vscode.Uri; buildId: string} & PdfGenerationResult>();
   readonly onDidFinishPdfGeneration = this.pdfFinished.event;
-  private readonly pdfGenerations = new Map<string, PdfGenerationProgress>();
+  private readonly pdfGenerations = new Map<string, {controller: AbortController; progress: PdfGenerationProgress}>();
   isPdfGenerationActive(): boolean { return this.pdfGenerations.size > 0; }
   getPdfGenerationProgress(uri: vscode.Uri): PdfGenerationProgress | undefined {
-    const progress = this.pdfGenerations.get(uri.toString());
+    const progress = this.pdfGenerations.get(uri.toString())?.progress;
     return progress ? {...progress} : undefined;
   }
   private queue: Promise<unknown> = Promise.resolve();
@@ -176,6 +178,7 @@ export class ReviewService implements vscode.Disposable {
   // Cache pure parsing/resolution only. Every action still rereads and checks both files.
   private readonly parsedRequests: {text: string; request: RevisionRequest}[] = [];
   private readonly resolvedRequests: {request: RevisionRequest; baseline: string; review: ReturnType<typeof resolveRequest>}[] = [];
+  private readonly texInlineCache: TexInlineCache = new Map();
   private readonly pdfImports = new Map<string, {stamp: string; review: ImportedPdfReview}>();
   busy = false;
   private flushPdfReview: (uri: vscode.Uri) => Promise<void> = async () => {};
@@ -186,6 +189,8 @@ export class ReviewService implements vscode.Disposable {
     this.completionRecorder = recorder;
     this.reopenRecorder = onReopen;
   }
+  private navigation = 0;
+  private readonly sourcePdfs: SourcePdfViewer;
   private readonly watchedTargets = new Set<string>();
   private readonly dirtyAliasCandidates = new WeakSet<vscode.TextDocument>();
   constructor(
@@ -193,8 +198,17 @@ export class ReviewService implements vscode.Disposable {
     private readonly writeRequest: (uri: vscode.Uri, bytes: Uint8Array) => Thenable<void> = (uri, bytes) => vscode.workspace.fs.writeFile(uri, bytes),
     private readonly pdfTools: PdfReviewTools = pdfReviewTools,
     private readonly confirmBuild: typeof confirmPdfBuild = confirmPdfBuild,
-  ) {}
-  dispose() { this.pdfImports.clear(); this.pdfGenerations.clear(); this.parsedRequests.length = 0; this.resolvedRequests.length = 0; this.emitter.dispose(); this.completed.dispose(); this.pdfProgress.dispose(); this.pdfFinished.dispose(); }
+  ) {
+    this.sourcePdfs = new SourcePdfViewer(context.extensionUri, readBoundedPdf);
+  }
+  dispose() {
+    this.navigation++;
+    this.sourcePdfs.dispose();
+    for (const job of this.pdfGenerations.values()) if (job.progress.cancellable) job.controller.abort();
+    this.texInlineCache.clear(); this.pdfImports.clear(); this.pdfGenerations.clear();
+    this.parsedRequests.length = 0; this.resolvedRequests.length = 0;
+    this.emitter.dispose(); this.completed.dispose(); this.pdfProgress.dispose(); this.pdfFinished.dispose();
+  }
   changed(retryPreparation = false) { if (retryPreparation || !this.busy) this.attemptedPreparation.clear(); this.emitter.fire(); }
   isTarget(uri: vscode.Uri) { return this.watchedTargets.has(uri.toString()); }
   async shouldRefreshAlias(document: vscode.TextDocument, savedOrClosed = false) {
@@ -662,30 +676,64 @@ export class ReviewService implements vscode.Disposable {
     } catch (error) { this.pdfImports.delete(key); state.imported = false; state.error = failure(error); state.canApply = false; }
     return {state, imported, record, stamp};
   }
+  // Cancellation must bypass runExclusive: the running build already owns the queue.
+  cancelReviewPdf(uri: vscode.Uri, buildId: string): boolean {
+    const job = this.pdfGenerations.get(uri.toString());
+    if (!job || job.progress.buildId !== buildId || !job.progress.cancellable) return false;
+    job.progress = {...job.progress, stage: 'cancelling', cancellable: false, message: 'Stopping the PDF build…'};
+    job.controller.abort(new Error('PDF build cancelled.'));
+    this.pdfProgress.fire({uri, progress: {...job.progress}});
+    return true;
+  }
   async generateReviewPdf(uri: vscode.Uri, revision: string) {
     return this.runExclusive(async () => {
-      const startedAt = Date.now(), key = uri.toString();
+      const startedAt = Date.now(), key = uri.toString(), buildId = randomUUID();
+      const controller = new AbortController(), {signal} = controller;
+      // Retain diagnostics only for this build. Discard older output first, so
+      // a noisy tool cannot push the actual failure out of the displayed log.
+      const maxLog = 64 * 1024;
+      let log = '', truncated = false;
+      const append = (text: string) => {
+        const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+        log += '[' + seconds + 's] ' + text.trimEnd() + '\n';
+        if (log.length > maxLog) {
+          log = log.slice(-maxLog);
+          truncated = true;
+        }
+      };
       const report: PdfCompilationProgressReporter = progress => {
-        const current = {...progress, startedAt};
-        this.pdfGenerations.set(key, current);
+        if (signal.aborted) return;
+        const cancellable = progress.stage !== 'confirming' && progress.stage !== 'saving';
+        const current = {...progress, startedAt, buildId, cancellable};
+        append(progress.message);
+        this.pdfGenerations.set(key, {controller, progress: current});
         this.pdfProgress.fire({uri, progress: {...current}});
       };
       let result: PdfGenerationResult = {outcome: 'failed'};
-      report({stage: 'preparing', message: 'Checking request and source…'});
       try {
-        result = await this.generateReviewPdfNow(uri, revision, report);
+        report({stage: 'preparing', message: 'Checking request and source…'});
+        result = await this.generateReviewPdfNow(uri, revision, report, signal, append);
       } catch (error) {
-        result = {outcome: 'failed', error: failure(error)};
+        if (signal.aborted) {
+          result = {outcome: 'cancelled'};
+          return;
+        }
+        const stage = this.pdfGenerations.get(key)?.progress.stage;
+        const reason = failure(error).trim() || 'The build stopped without an error message.';
+        append('Build failed during ' + stage + '. ' + reason);
+        result = {outcome: 'failed', stage, error: reason.length > 1200 ? reason.slice(0, 1200) + '…' : reason,
+          log: (truncated ? '[Earlier build output omitted]\n' : '') + log.trimEnd()};
         throw error;
       } finally {
         this.pdfGenerations.delete(key);
         this.pdfProgress.fire({uri, progress: null});
-        this.pdfFinished.fire({uri, ...result});
+        this.pdfFinished.fire({uri, buildId, ...result});
       }
     });
   }
   private async generateReviewPdfNow(uri: vscode.Uri, revision: string,
-    report: PdfCompilationProgressReporter): Promise<PdfGenerationResult> {
+    report: PdfCompilationProgressReporter, signal: AbortSignal, append: (text: string) => void): Promise<PdfGenerationResult> {
+    signal.throwIfAborted();
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before generating a review PDF.');
     await this.prepareReview(uri);
     const loaded = await this.load(uri);
@@ -702,6 +750,7 @@ export class ReviewService implements vscode.Disposable {
     if (entries.some(entry => entry.conflict)) throw new Error('Resolve pending source conflicts before generating a review PDF.');
     const target = await this.inspectTarget(uri, file, loaded.decisions, tracking);
     const prior = await this.companionPdf(uri);
+    signal.throwIfAborted();
     report({stage: 'confirming', message: 'Waiting for PDF build confirmation…'});
     if (!await this.confirmBuild(path.basename(uri.fsPath), loaded.resolved.request.path, prior.bytes !== undefined)) return {outcome: 'cancelled'};
     report({stage: 'preparing', message: 'Preparing the LaTeX review…'});
@@ -725,16 +774,21 @@ export class ReviewService implements vscode.Disposable {
       sourceHash: requestFingerprint(target.current), request: loaded.resolved.request,
       entries: entries.map(entry => { const index = loaded.resolved.review.entryIndexByHunkId[entry.hunk.id]!;
         return {id: entry.hunk.id, index, originalDecision: entry.decision, reason: loaded.resolved.request.request[index]!.reason}; })};
+    signal.throwIfAborted();
     await fs.mkdir(outputDirectory, {recursive: true});
     try {
+      signal.throwIfAborted();
       const compiled = await this.pdfTools.compile({workspaceRoot: folder.uri.fsPath, targetPath: target.uri.fsPath,
         source: target.current, outputDirectory,
         entries: entries.map(entry => { const index = loaded.resolved.review.entryIndexByHunkId[entry.hunk.id]!;
           return {id: entry.hunk.id, index, start: entry.start, end: entry.end,
             before: target.current.slice(entry.start, entry.end), after: entry.hunk.after,
-            reason: loaded.resolved.request.request[index]!.reason}; })}, report);
+            reason: loaded.resolved.request.request[index]!.reason}; })}, report, signal, append);
+      signal.throwIfAborted();
       report({stage: 'annotating', message: 'Adding review buttons to the PDF…'});
-      const bytes = await this.pdfTools.create(compiled.pdf, manifest, compiled.anchors, compiled.rightPadding);
+      signal.throwIfAborted();
+      const bytes = await this.pdfTools.create(compiled.pdf, manifest, compiled.anchors, compiled.rightPadding, signal);
+      signal.throwIfAborted();
       if (bytes.length > 50 * 1024 * 1024) throw new Error('The generated PDF exceeds the 50 MiB size limit.');
       await this.assertRawRequest(uri, loaded);
       const current = await this.inspectTarget(uri, file, loaded.decisions, tracking);
@@ -746,6 +800,8 @@ export class ReviewService implements vscode.Disposable {
       // Sibling staging keeps displacement and exclusive installation on one
       // filesystem even when extension storage is on another disk. No source
       // or persistent project configuration is changed by this transaction.
+      // No cancellation once the atomic replacement and its rollback can begin.
+      signal.throwIfAborted();
       report({stage: 'saving', message: 'Saving the review PDF…'});
       const stageParent = path.dirname(latest.filename);
       const stageDirectory = path.join(stageParent, '.codex-pdf-review-' + randomUUID());
@@ -1027,7 +1083,7 @@ export class ReviewService implements vscode.Disposable {
         const bomLength = display.before.startsWith('\uFEFF') ? 1 : 0;
         const notebook = this.notebookReview(loaded, file);
         const inlineChanges = includeInlineChanges && (!notebook || notebook.issue)
-          ? computeFileInlineChanges(display, hunks, this.fileDecisions(file, decisions)) : undefined;
+          ? computeFileInlineChanges(display, hunks, this.fileDecisions(file, decisions), undefined, this.texInlineCache) : undefined;
         base.files.push({
           path: file.path, before: display.before.slice(bomLength),
           currentText: currentText?.replace(/^\uFEFF/, ''), reason: file.reason, issue,
@@ -1358,7 +1414,7 @@ export class ReviewService implements vscode.Disposable {
       const anchorIndex = loaded.resolved.review.entryIndexByHunkId[hunkId]!;
       let removed = false;
       if (draft !== undefined) {
-        const edited = editPendingRequest(text, loaded.resolved.review.baseline, hunkId, draft);
+        const edited = editResolvedPendingRequest(loaded, hunkId, draft);
         if (edited.review.expectedTarget !== loaded.resolved.review.expectedTarget) throw new Error('Editing a proposal must preserve accepted source content.');
         text = edited.text;
         removed = edited.request.request.length < loaded.resolved.request.request.length;
@@ -1530,7 +1586,7 @@ export class ReviewService implements vscode.Disposable {
     this.assertEditable(loaded, hunkId);
     const target = await this.inspectTarget(uri, file, loaded.decisions, loaded.tracking);
     // This validates Unicode, size, and entry boundaries without saving the draft.
-    editPendingRequest(loaded.savedText, loaded.resolved.review.baseline, hunkId, draft);
+    editResolvedPendingRequest(loaded, hunkId, draft);
     const start = loaded.tracking?.entries.find(item => item.hunk.id === hunkId)?.start ?? hunk.start;
     const input: ReviewActionInput = {path: file.path, hasOriginal: hunk.end > hunk.start, hasProposed: hunk.newLines > 0,
       before: hunk.before.replace(/\r\n|\r/g, '\n').replace(/\n$/, ''),
@@ -1550,7 +1606,7 @@ export class ReviewService implements vscode.Disposable {
     const selected = actions.find(item => item.id === action);
     if (!selected?.enabled) throw new Error(selected?.reason || 'This action is unavailable for this change.');
     const transformed = applyReviewAction(context.input, action);
-    editPendingRequest(context.loaded.savedText, context.loaded.resolved.review.baseline, hunkId, transformed);
+    editResolvedPendingRequest(context.loaded, hunkId, transformed);
     await this.assertRawRequest(uri, context.loaded);
     return {draft: transformed, reviewActions: getReviewActions({...context.input, after: transformed})};
   }
@@ -1568,7 +1624,7 @@ export class ReviewService implements vscode.Disposable {
       if (!file) throw new Error('This file is not part of the request.');
       this.assertEditable(loaded, hunkId);
       const target = await this.inspectTarget(uri, file, loaded.decisions, loaded.tracking);
-      const edited = editPendingRequest(loaded.savedText, loaded.resolved.review.baseline, hunkId, draft);
+      const edited = editResolvedPendingRequest(loaded, hunkId, draft);
       await this.assertRawRequest(uri, loaded);
       if (!edited.changed) return {changed: false, revision: loaded.revision};
       if (edited.review.expectedTarget !== loaded.resolved.review.expectedTarget) throw new Error('Editing a proposal must preserve accepted source content.');
@@ -1621,7 +1677,7 @@ export class ReviewService implements vscode.Disposable {
       if (!file) throw new Error('This file is not part of the request.');
       this.assertEditable(loaded, hunkId);
       const target = await this.inspectTarget(uri, file, loaded.decisions, loaded.tracking);
-      const edited = editPendingRequest(loaded.savedText, loaded.resolved.review.baseline, hunkId, draft);
+      const edited = editResolvedPendingRequest(loaded, hunkId, draft);
       await this.assertRawRequest(uri, loaded);
       if (edited.review.expectedTarget !== loaded.resolved.review.expectedTarget) throw new Error('Editing a proposal must preserve accepted source content.');
       const index = loaded.resolved.review.entryIndexByHunkId[hunkId]!;
@@ -1697,7 +1753,7 @@ export class ReviewService implements vscode.Disposable {
     }
     return vscode.window.showTextDocument(target, showOptions);
   }
-  async openTargetLine(requestUri: vscode.Uri, filePath: string, hunkId: string, revision: string, viewColumn: vscode.ViewColumn = vscode.ViewColumn.Active) {
+  private async originalLine(requestUri: vscode.Uri, filePath: string, hunkId: string, revision: string) {
     const loaded = await this.load(requestUri);
     if (loaded.revision !== revision) throw new Error('The request changed. Refresh the preview before navigating to the original.');
     const file = loaded.request.files.find(item => item.path === filePath);
@@ -1719,40 +1775,47 @@ export class ReviewService implements vscode.Disposable {
     const line = mapped ? target.current.slice(0, mapped.start).split(/\r\n|\r|\n/).length - 1 :
       hunk.oldStart - 1 + hunks.slice(0, index).reduce((offset, item) => offset + (decisions[item.id] === 'accepted' ? item.newLines - item.oldLines : 0), 0);
     if (line < 0 || line >= document.lineCount) throw new Error('The original line is no longer available. Refresh the preview.');
+    return {document, line};
+  }
+  async openTargetLine(requestUri: vscode.Uri, filePath: string, hunkId: string, revision: string,
+    viewColumn: vscode.ViewColumn = vscode.ViewColumn.Beside) {
+    const navigation = ++this.navigation;
+    const {document, line} = await this.originalLine(requestUri, filePath, hunkId, revision);
+    if (navigation !== this.navigation) return;
     const position = new vscode.Position(line, 0), selection = new vscode.Range(position, position);
     const editor = await vscode.window.showTextDocument(document, {
-      viewColumn, preserveFocus: false, preview: false, selection
+      viewColumn, preserveFocus: true, preview: false, selection
     });
     editor.revealRange(selection, vscode.TextEditorRevealType.InCenter);
     return editor;
   }
-  async openTargetPdf(requestUri: vscode.Uri, filePath: string, hunkId: string, revision: string) {
+  async openTargetPdf(requestUri: vscode.Uri, filePath: string, hunkId: string, revision: string,
+    viewColumn: vscode.ViewColumn = vscode.ViewColumn.Beside) {
+    const navigation = ++this.navigation;
     if (!/\.(?:tex|ltx|latex)$/i.test(filePath)) throw new Error('PDF navigation is available for LaTeX source files only.');
-    if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before using LaTeX Workshop PDF navigation.');
-    const workshop = vscode.extensions.getExtension('James-Yu.latex-workshop');
-    if (!workshop) throw new Error('Install or enable LaTeX Workshop to navigate from this change to its PDF.');
-    try { await workshop.activate(); }
-    catch (error) { throw new Error('Could not activate LaTeX Workshop: ' + failure(error)); }
-    const editor = await this.openTargetLine(requestUri, filePath, hunkId, revision);
-    if (!['latex', 'latex-expl3', 'context', 'doctex', 'pweave', 'jlweave', 'rsweave'].includes(editor.document.languageId)) {
+    if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before using PDF navigation.');
+    // Load the source model without showing a TeX editor. Both buttons resolve
+    // the same current line, including earlier decisions and manual edits.
+    const {document, line} = await this.originalLine(requestUri, filePath, hunkId, revision);
+    if (navigation !== this.navigation) return;
+    if (!['latex', 'latex-expl3', 'context', 'doctex', 'pweave', 'jlweave', 'rsweave'].includes(document.languageId)) {
       throw new Error('Select a LaTeX language mode for the original file before navigating to its PDF.');
     }
-    // SyncTeX requires the active native source editor. The View command also
-    // awaits LaTeX Workshop's root discovery, avoiding a stale project root on
-    // the first click from a webview. It opens an existing PDF without building.
-    const pdfView = captureLatexPdfView(editor.viewColumn);
-    try { await vscode.commands.executeCommand('latex-workshop.view'); }
-    catch (error) { throw new Error('Could not open the PDF with LaTeX Workshop: ' + failure(error)); }
-    const pdfTab = resolveLatexPdfView(pdfView);
-    // Viewing can move focus or take time; revalidate and restore the exact
-    // source location before invoking the same command as SyncTeX from cursor.
-    await this.openTargetLine(requestUri, filePath, hunkId, revision, editor.viewColumn);
-    if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before using LaTeX Workshop PDF navigation.');
-    try { await vscode.commands.executeCommand('latex-workshop.synctex'); }
-    catch (error) { throw new Error('Could not run LaTeX Workshop SyncTeX: ' + failure(error)); }
-    // Workshop's forward search does not focus its viewer, and cannot reveal a
-    // PDF hidden behind TeX in the same group. Finish on the actual output PDF.
-    if (pdfTab) await focusLatexPdfView(pdfTab);
+    const folder = vscode.workspace.getWorkspaceFolder(requestUri);
+    if (!folder || !vscode.workspace.isTrusted) throw new Error('Trust this workspace before using PDF navigation.');
+    const config = vscode.workspace.getConfiguration('latex-workshop', document.uri);
+    const source = document.getText();
+    await this.sourcePdfs.open({workspaceRoot: folder.uri.fsPath, targetPath: document.uri.fsPath, source,
+      line: line + 1, outDir: config.get<string>('latex.outDir'), jobname: config.get<string>('latex.jobname'),
+      auxDir: config.get<string>('latex.auxDir')}, viewColumn, async () => {
+      if (navigation !== this.navigation) return false;
+      const current = await this.originalLine(requestUri, filePath, hunkId, revision);
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before using PDF navigation.');
+      if (current.line !== line || current.document.uri.toString() !== document.uri.toString() || current.document.getText() !== source) {
+        throw new Error('The original changed while locating its PDF. Refresh the preview and try again.');
+      }
+      return navigation === this.navigation;
+    });
   }
   async snapshots(requestUri: vscode.Uri, filePath: string, revision: string) {
     const loaded = await this.load(requestUri);
@@ -1878,11 +1941,13 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
     mode.sent = false;
     await this.deliverQuickReview(panel);
   }
-  async toggleLayout(uri?: vscode.Uri): Promise<void> {
+  toggleLayout(uri?: vscode.Uri) { return this.sendPreviewAction('toggleLayout', uri); }
+  findInReview(uri?: vscode.Uri) { return this.sendPreviewAction('showFind', uri); }
+  private async sendPreviewAction(type: 'toggleLayout' | 'showFind', uri?: vscode.Uri): Promise<void> {
     const active = this.activeReviewPanel();
     if (!active || (uri && uri.scheme !== 'file' && uri.scheme !== 'webview-panel') ||
         (uri?.scheme === 'file' && uri.toString() !== active[0])) return;
-    await active[1].webview.postMessage({type: 'toggleLayout'});
+    await active[1].webview.postMessage({type});
   }
   async openSource(uri?: vscode.Uri) {
     // Editor-title commands receive VS Code's virtual panel resource. The
@@ -1980,7 +2045,7 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
         panel = vscode.window.createWebviewPanel(
           VIEW, path.basename(uri.fsPath) + ' — Preview',
           {viewColumn: vscode.ViewColumn.Active, preserveFocus: false},
-          {...this.webviewOptions(), retainContextWhenHidden: true, enableFindWidget: true}
+          {...this.webviewOptions(), retainContextWhenHidden: true, enableFindWidget: false}
         );
         this.panels.set(key, panel);
         this.connect(uri, panel);
@@ -2010,6 +2075,13 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
     let panelWasVisible = panel.visible;
     let actionError: string | undefined;
     let pdfActionError: string | undefined;
+    // Diagnostics stay in this preview only. Never copy arbitrary webview text.
+    let lastPdfFailure: (PdfGenerationResult & {buildId: string; log: string}) | undefined;
+    const showPdfResult = (result: PdfGenerationResult & {buildId: string}) => {
+      lastPdfFailure = result.outcome === 'failed'
+        ? {...result, log: result.log || result.error || 'The build stopped without an error message.'} : undefined;
+      return panel.webview.postMessage({type: 'pdfGenerationResult', ...(lastPdfFailure ?? result)});
+    };
     let refreshRequested = false;
     let refreshTask: Promise<void> | undefined;
     let notifiedBusy = false;
@@ -2060,12 +2132,14 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
     const disposables = [
       this.service.onDidChangePdfGeneration(event => {
         if (!disposed && event.uri.toString() === uri.toString()) {
+          if (event.progress) lastPdfFailure = undefined;
           void panel.webview.postMessage({type: 'pdfGenerationProgress', progress: event.progress});
         }
       }),
       this.service.onDidFinishPdfGeneration(event => {
         if (!disposed && event.uri.toString() === uri.toString()) {
-          void panel.webview.postMessage({type: 'pdfGenerationResult', outcome: event.outcome, error: event.error, warnings: event.warnings});
+          const {buildId, outcome, stage, error, log, warnings} = event;
+          void showPdfResult({buildId, outcome, stage, error, log, warnings});
         }
       }),
       this.service.onDidChange(() => { pdfActionError = undefined; void update(); }),
@@ -2089,6 +2163,22 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
       }),
       panel.webview.onDidReceiveMessage(async message => {
         if (!message || typeof message.type !== 'string') return;
+        if (message.type === 'cancelReviewPdf' || message.type === 'copyPdfBuildLog') {
+          const {buildId} = message;
+          if (disposed || typeof buildId !== 'string' || !buildId || buildId.length > 128 ||
+              Object.keys(message).some(key => key !== 'type' && key !== 'buildId')) return;
+          if (message.type === 'cancelReviewPdf') {
+            this.service.cancelReviewPdf(uri, buildId);
+          } else {
+            let ok = false;
+            if (lastPdfFailure?.buildId === buildId) {
+              try { await vscode.env.clipboard.writeText(lastPdfFailure.log); ok = true; }
+              catch { /* The selectable log remains available for manual copy. */ }
+            }
+            if (!disposed) await panel.webview.postMessage({type: 'pdfBuildLogCopied', buildId, ok});
+          }
+          return;
+        }
         if (message.type === 'quickReviewState') {
           if (typeof message.enabled !== 'boolean' || Object.keys(message).some(key => !['type', 'enabled', 'initial'].includes(key)) ||
               (message.initial !== undefined && (message.initial !== true || message.enabled !== false))) return;
@@ -2120,6 +2210,7 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
           return; // A local draft must not trigger a preview refresh or any file write.
         }
         const deliveriesBeforeAction = deliveries;
+        const hadError = Boolean(actionError || pdfActionError);
         let editResult: Awaited<ReturnType<ReviewService['editPending']>> | undefined;
         let decisionResult: Awaited<ReturnType<ReviewService['decide']>>;
         let completionSucceeded = false;
@@ -2151,6 +2242,8 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
                     const currentProgress = this.service.getPdfGenerationProgress(uri);
                     if (currentProgress) await panel.webview.postMessage({type: 'pdfGenerationProgress', progress: currentProgress});
                   }
+                } else if (lastPdfFailure) {
+                  await showPdfResult(lastPdfFailure);
                 }
               }
               break;
@@ -2269,15 +2362,21 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
               await this.service.refreshOriginal(uri, message.filePath, message.hunkId, message.rawRevision);
               break;
             case 'openTargetLine':
-            case 'openTargetPdf':
+            case 'openTargetPdf': {
               if (typeof message.filePath !== 'string' || !message.filePath || typeof message.hunkId !== 'string' || !message.hunkId ||
                   typeof message.revision !== 'string' || !message.revision ||
                   Object.keys(message).some(key => !['type', 'filePath', 'hunkId', 'revision'].includes(key))) {
                 throw new Error('Invalid original-line navigation.');
               }
-              if (message.type === 'openTargetPdf') await this.service.openTargetPdf(uri, message.filePath, message.hunkId, message.revision);
-              else await this.service.openTargetLine(uri, message.filePath, message.hunkId, message.revision);
+              const column = panel.viewColumn && panel.viewColumn > 0 && panel.viewColumn < vscode.ViewColumn.Nine
+                ? panel.viewColumn + 1 : vscode.ViewColumn.Beside;
+              if (message.type === 'openTargetPdf') await this.service.openTargetPdf(uri, message.filePath, message.hunkId, message.revision, column);
+              else await this.service.openTargetLine(uri, message.filePath, message.hunkId, message.revision, column);
+              // Navigation preserves the comparison DOM, draft selection and scroll position.
+              // Only a previous error needs a refreshed state to clear its banner.
+              if (!hadError) return;
               break;
+            }
             case 'openPdfReview':
               if (Object.keys(message).some(key => key !== 'type')) throw new Error('Invalid PDF view action.');
               await this.service.openPdfReview(uri); break;
@@ -2289,10 +2388,13 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
         } catch (error) {
           if (!pdfGenerationStarted && ['generateReviewPdf', 'regenerateReviewPdf'].includes(message.type) && !disposed) {
             await panel.webview.postMessage({type: 'pdfGenerationProgress', progress: null});
-            await panel.webview.postMessage({type: 'pdfGenerationResult', outcome: 'failed', error: failure(error)});
+            await showPdfResult({buildId: randomUUID(), outcome: 'failed', stage: 'preparing', error: failure(error)});
           }
-          if (['generateReviewPdf', 'regenerateReviewPdf', 'openPdfReview', 'importPdfReview', 'applyPdfReview'].includes(message.type)) pdfActionError = failure(error);
-          else actionError = failure(error);
+          // The finished event owns build failures, including after the state refresh.
+          if (!pdfGenerationStarted) {
+            if (['generateReviewPdf', 'regenerateReviewPdf', 'openPdfReview', 'importPdfReview', 'applyPdfReview'].includes(message.type)) pdfActionError = failure(error);
+            else actionError = failure(error);
+          }
         }
         if ((message.type === 'decide' || message.type === 'undo') && typeof message.quickDecisionId === 'string' && !disposed) {
           await panel.webview.postMessage({type: 'quickDecisionResult', quickDecisionId: message.quickDecisionId,
@@ -2592,6 +2694,7 @@ export async function activate(context: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand('revisionRequest.openSource', (uri?: vscode.Uri) => editor.openSource(uri)),
     vscode.commands.registerCommand('revisionRequest.toggleLayout', (uri?: vscode.Uri) => editor.toggleLayout(uri)),
+    vscode.commands.registerCommand('revisionRequest.findInReview', (uri?: vscode.Uri) => editor.findInReview(uri)),
     vscode.commands.registerCommand('revisionRequest.openDiff', async (uri?: vscode.Uri) => {
       const active = vscode.window.activeTextEditor?.document.uri;
       const target = uri ?? (active?.path.endsWith('.rr') ? active : editor.activeUri);
@@ -2615,6 +2718,8 @@ export async function activate(context: vscode.ExtensionContext) {
       testFailNextRequestWriteAfterSave: () => {failNextRequestWriteAfterSave = true;},
       testConfirmNextPdfBuild: () => {confirmNextPdfBuildForTest = true;},
       testRestorePreview: (panel: vscode.WebviewPanel, state: unknown) => editor.deserializeWebviewPanel(panel, state),
+      testNavigateOriginal: (uri: vscode.Uri, file: string, id: string, revision: string, column: vscode.ViewColumn, pdf: boolean) =>
+        pdf ? service.openTargetPdf(uri, file, id, revision, column) : service.openTargetLine(uri, file, id, revision, column),
       resolveCompletion: (uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean) =>
         service.resolveCompletion(uri, completionId, revision, deleteRequest, rememberChoice),
       deleteRequest: (uri: vscode.Uri) => service.deleteRequest(uri),

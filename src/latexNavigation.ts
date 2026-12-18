@@ -1,74 +1,108 @@
 import * as vscode from 'vscode';
+import * as path from 'node:path';
+import * as fs from 'node:fs/promises';
+import type {BigIntStats} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {createReviewPdfViewHtml} from './reviewPdfView';
+import type {locateSourcePdf} from './sourcePdfLocation';
 
-const PDF_VIEW = 'latex-workshop-pdf-hook';
+type Destination = Awaited<ReturnType<typeof locateSourcePdf>>;
+type Session = {
+  panel: vscode.WebviewPanel;
+  target: Destination;
+  stat: BigIntStats;
+  hash: string;
+  pending?: Buffer;
+  ready: boolean;
+};
 
-export interface LatexPdfTab {
-  uri: vscode.Uri;
-  viewType: string;
-  viewColumn: vscode.ViewColumn;
-}
-interface ObservedPdfTab extends LatexPdfTab {
-  active: boolean;
-}
-export interface LatexPdfViewSnapshot {
-  tabs: ObservedPdfTab[];
-  sourceColumn: vscode.ViewColumn | undefined;
-  viewer: string;
-  destination: string;
-}
-
-function pdfTabs(): ObservedPdfTab[] {
-  return vscode.window.tabGroups.all.flatMap(group => group.tabs.flatMap(tab => {
-    const input = tab.input;
-    return input instanceof vscode.TabInputCustom && input.viewType === PDF_VIEW
-      ? [{uri: input.uri, viewType: input.viewType, viewColumn: group.viewColumn, active: tab.isActive}]
-      : [];
-  }));
-}
-const sameTab = (a: LatexPdfTab, b: LatexPdfTab) =>
-  a.uri.toString() === b.uri.toString() && a.viewType === b.viewType && a.viewColumn === b.viewColumn;
-
-/** Observe the public tabs before Workshop resolves the source's actual root/output PDF. */
-export function captureLatexPdfView(sourceColumn: vscode.ViewColumn | undefined): LatexPdfViewSnapshot {
-  const config = vscode.workspace.getConfiguration('latex-workshop');
-  return {
-    tabs: pdfTabs(), sourceColumn,
-    viewer: config.get<string>('view.pdf.viewer', 'tab'),
-    destination: config.get<string>('view.pdf.tab.editorGroup', 'right')
-  };
+function sameFile(a: BigIntStats, b: BigIntStats) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
-/** Select only the actual PDF surfaced by View; never guess a sibling source.pdf. */
-export function resolveLatexPdfView(before: LatexPdfViewSnapshot): LatexPdfTab | undefined {
-  // These viewers have no URI-bearing custom tab to activate through this API.
-  if (['browser', 'external', 'legacy', 'singleton'].includes(before.viewer)) return undefined;
-  const after = pdfTabs(), active = after.filter(tab => tab.active);
-  const opened = active.filter(tab => !before.tabs.some(old => sameTab(old, tab)));
-  if (opened.length === 1) return opened[0];
-  if (opened.length > 1) throw new Error('Multiple PDF tabs opened. Choose the original PDF and try again.');
-  const activated = active.filter(tab => before.tabs.some(old => sameTab(old, tab) && !old.active));
-  if (activated.length === 1) return activated[0];
-  if (activated.length > 1) throw new Error('Multiple PDF tabs became active. Choose the original PDF and try again.');
-  const source = before.sourceColumn;
-  const destination = source === undefined || source < 1 ? undefined :
-    before.destination === 'current' ? source :
-    before.destination === 'left' ? Math.max(1, source - 1) :
-    before.destination === 'right' ? source + 1 : undefined;
-  if (destination !== undefined) {
-    const inDestination = active.filter(tab => tab.viewColumn === destination);
-    if (inDestination.length === 1) return inDestination[0];
+/** The original PDF is read-only. Its panel cannot edit a review or open a file by message. */
+export class SourcePdfViewer implements vscode.Disposable {
+  private readonly sessions = new Map<string, Session>();
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly readPdf: (file: string, expected: BigIntStats) => Promise<Buffer>,
+    private readonly locate: typeof locateSourcePdf = input =>
+      (require('./sourcePdfLocation') as typeof import('./sourcePdfLocation')).locateSourcePdf(input)
+  ) {}
+
+  dispose() {
+    for (const session of this.sessions.values()) session.panel.dispose();
+    this.sessions.clear();
   }
-  if (active.length === 1) return active[0];
-  throw new Error('Could not identify the PDF opened by LaTeX Workshop. Open the original PDF and try again.');
-}
 
-/** Workshop preserves source focus; explicitly activate its identified PDF after forwarding. */
-export async function focusLatexPdfView(target: LatexPdfTab): Promise<void> {
-  const matches = pdfTabs().filter(tab => tab.uri.toString() === target.uri.toString() && tab.viewType === target.viewType);
-  const current = matches.find(tab => tab.viewColumn === target.viewColumn) ?? (matches.length === 1 ? matches[0] : undefined);
-  if (!current) throw new Error('The original PDF tab changed or closed. Try PDF navigation again.');
-  await vscode.commands.executeCommand('vscode.openWith', current.uri, current.viewType, {
-    viewColumn: current.viewColumn, preserveFocus: false, preview: false
-  });
-}
+  async open(input: Parameters<typeof locateSourcePdf>[0], column: vscode.ViewColumn,
+    validate: () => Promise<boolean | void>) {
+    const target = await this.locate(input);
+    const key = vscode.Uri.file(target.pdfPath).toString();
+    const stat = await fs.lstat(target.pdfPath, {bigint: true});
+    const previous = this.sessions.get(key);
+    const unchanged = previous && sameFile(previous.stat, stat);
+    const bytes = unchanged ? undefined : await this.readPdf(target.pdfPath, stat);
+    if (bytes && !bytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))) throw new Error('The compiled file is not a PDF.');
+    // SyncTeX and PDF reads are asynchronous. Never display a now-stale request.
+    if (await validate() === false) return;
+    const session = this.sessions.get(key);
+    // A closed panel must stay closed even if a pending lookup completes later.
+    if (previous && previous !== session) return;
+    if (session) {
+      session.target = target;
+      if (bytes) {
+        session.stat = stat;
+        session.hash = createHash('sha256').update(bytes).digest('hex');
+        session.pending = bytes;
+      }
+      session.panel.reveal(column, true);
+      if (session.ready) await this.send(session);
+      return;
+    }
+    if (!bytes) return;
+    const panel = vscode.window.createWebviewPanel('revisionRequest.sourcePdf', path.basename(target.pdfPath),
+      {viewColumn: column, preserveFocus: true}, {
+        enableScripts: true, retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media'),
+          vscode.Uri.joinPath(this.extensionUri, 'dist', 'pdfjs'), vscode.Uri.joinPath(this.extensionUri, '.codex-build', 'pdfjs')]
+      });
+    const current: Session = {panel, target, stat, pending: bytes, hash: createHash('sha256').update(bytes).digest('hex'), ready: false};
+    this.sessions.set(key, current);
+    const listener = panel.webview.onDidReceiveMessage(async message => {
+      if (message?.type !== 'ready' || this.sessions.get(key) !== current) return;
+      const version = current.stat;
+      try {
+        // A reloaded renderer needs bytes again, never a new path from the webview.
+        current.ready = false;
+        const data = current.pending ?? await this.readPdf(target.pdfPath, version);
+        if (this.sessions.get(key) !== current) return;
+        if (version === current.stat) current.pending = data;
+        current.ready = true;
+        await this.send(current);
+      } catch (error) {
+        if (this.sessions.get(key) === current) {
+          current.ready = true;
+          await panel.webview.postMessage({type: 'pdfError', error: error instanceof Error ? error.message : String(error)});
+        }
+      }
+    });
+    panel.onDidDispose(() => { listener.dispose(); this.sessions.delete(key); });
+    panel.webview.html = createReviewPdfViewHtml(panel.webview, this.extensionUri);
+  }
 
+  private async send(session: Session) {
+    const {location, notice, pdfPath} = session.target;
+    const detail = {location, notice, pdfHash: session.hash};
+    const data = session.pending;
+    session.pending = undefined;
+    const delivered = await session.panel.webview.postMessage(data
+      ? {type: 'sourcePdf', ...detail, filename: path.basename(pdfPath), base64: data.toString('base64')}
+      : {type: 'sourceLocation', ...detail});
+    if (!delivered && session.hash === detail.pdfHash) {
+      session.ready = false;
+      session.pending = data;
+    }
+  }
+}

@@ -22,7 +22,9 @@ Each choice is saved to the PDF automatically. Wait for **Saving…** to disappe
 
 The request preview shows PDF status below the buttons. If the PDF is out of date or an action fails, the error replaces the availability hint and any previous review counts. Follow the error message before importing again.
 
-During generation, the **Generate PDF from RR** button shows a spinner. The toolbar reports the current stage and elapsed time, then shows whether the PDF was created, cancelled, or failed. It stays visible while LaTeX is compiling; generation does not have a reliable percentage estimate.
+The toolbar shows the current build stage and elapsed time. Click **Cancel** to stop preparation, comparison, compilation, or annotation. The existing PDF and its saved choices stay intact. Once the final save begins, let it finish.
+
+If a build fails, the toolbar shows the stage and the error. Only a LaTeX compilation failure adds **Show log** to the right of **Import review from PDF**. Click it to expand the diagnostics below the toolbar. Drag to select individual lines or click **Copy log** to copy all displayed diagnostics. Long output is truncated and marked. The preview keeps the log in memory until the next build or until you close the preview. Check paths and source excerpts before sharing it.
 
 You can also check **Generate a review PDF** in **Create Revision Request**. The option starts unchecked and disabled; selecting a saved workspace original with a `.tex`, `.ltx`, or `.latex` extension enables it. Git-commit originals remain disabled. Creation saves the `.rr` first, then runs the same PDF build and trust confirmation. A cancelled or failed PDF build leaves the request available in its preview.
 

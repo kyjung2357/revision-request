@@ -44,11 +44,15 @@ export function createReviewPdfViewHtml(webview: vscode.Webview, extensionUri: v
 <div id="error-bar" class="error-bar" hidden><span id="error-message" role="alert"></span><button id="retry-save" type="button" hidden>Retry save</button><button id="reload-pdf" type="button">Reload saved PDF</button></div>
 <div class="pdf-workspace">
  <main id="pages" aria-label="PDF review pages" tabindex="-1"></main>
- <div class="change-scrollbar" role="scrollbar" tabindex="0" aria-controls="pages" aria-orientation="vertical"
-  aria-label="Scroll PDF and jump to review changes" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"
-  title="Click a marker to jump to a change. Accepted changes are green and ignored changes are red.">
-  <div class="change-scrollbar-thumb"></div>
-  <div class="change-markers" aria-hidden="true"></div>
+ <div class="pdf-scrollbar">
+  <button id="scroll-up" type="button" aria-controls="pages" aria-label="Scroll up" title="Scroll up" disabled></button>
+  <div class="change-scrollbar" role="scrollbar" tabindex="0" aria-controls="pages" aria-orientation="vertical"
+   aria-label="Scroll PDF and jump to review changes" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"
+   title="Click a marker to jump to a change. Accepted changes are green and ignored changes are red.">
+   <div class="change-scrollbar-thumb"></div>
+   <div class="change-markers" aria-hidden="true"></div>
+  </div>
+  <button id="scroll-down" type="button" aria-controls="pages" aria-label="Scroll down" title="Scroll down" disabled></button>
  </div>
 </div>
 <div id="review-menu" class="review-menu" role="menu" hidden></div>

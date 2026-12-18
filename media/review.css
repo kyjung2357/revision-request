@@ -86,6 +86,10 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .code-side.empty { background: repeating-linear-gradient(135deg, transparent 0px, transparent 4px, color-mix(in srgb, var(--rr-muted) 5%, transparent) 4px, color-mix(in srgb, var(--rr-muted) 5%, transparent) 5px); }
 .line-number { text-align: right; padding-right: 9px; user-select: none; color: var(--vscode-editorLineNumber-foreground, #858585); font-size: 11px; }
 .line-marker { text-align: center; user-select: none; }
+/* Controls share a row with source text but never belong to its selection. */
+.review-app button, .action-gutter, .action-gutter * { user-select: none; }
+#app[data-selection-side="left"] .review-app:not(.layout-unified) .code-side.right .code-text,
+#app[data-selection-side="right"] .review-app:not(.layout-unified) .code-side.left .code-text { user-select: none; }
 .added .line-marker { color: var(--rr-green); }
 .removed .line-marker { color: var(--rr-red); }
 .code-source { position: relative; min-width: 0; overflow: hidden; }
@@ -261,16 +265,238 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .pdf-review-bar { flex: 0 0 auto; padding: 7px 14px; border-bottom: 1px solid var(--rr-border); display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
 .pdf-review-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .pdf-review-controls .button { height: 24px; padding: 0 7px; font-size: 11px; line-height: 22px; }
+.pdf-import-actions { display: flex; align-items: center; gap: 6px; }
 .pdf-review-generate { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 138px; }
 .pdf-review-generate.is-generating { opacity: 1; cursor: progress; }
+.pdf-review-cancel:not([hidden]) {
+  --stop: var(--vscode-debugIcon-stopForeground, var(--rr-red));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 4px;
+  color: var(--rr-fg);
+  border-color: color-mix(in srgb, var(--stop) 42%, transparent);
+  background: color-mix(in srgb, var(--stop) 9%, transparent);
+}
+.pdf-review-cancel::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 1.5px;
+  background: var(--stop);
+}
+.pdf-review-cancel:enabled:hover { border-color: var(--stop); background: color-mix(in srgb, var(--stop) 18%, transparent); }
+.pdf-review-cancel:disabled { cursor: progress; }
+.pdf-build-log {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex-basis: 100%;
+  min-width: 0;
+  gap: 5px 8px;
+  font-size: 11px;
+}
+.pdf-build-log .button { font-size: inherit; line-height: 20px; padding: 0 7px; }
+.pdf-build-log[hidden] { display: none; }
+.pdf-log-toggle { min-width: 80px; }
+.pdf-log-toggle::before {
+  content: "";
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-top: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  margin: 0 8px 1px 0;
+}
+.pdf-log-toggle[aria-expanded=true]::before { transform: rotate(135deg); margin-bottom: 3px; }
+.pdf-log-copy[aria-disabled=true] { opacity: .65; cursor: progress; }
+.pdf-log-feedback { color: var(--rr-muted); }
+.pdf-log-output {
+  flex-basis: 100%;
+  min-width: 0;
+  max-height: min(25vh, 190px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--vscode-scrollbarSlider-background, #8888) transparent;
+  margin: 0;
+  border: 1px solid var(--rr-border);
+  border-radius: 4px;
+  padding: 8px 10px;
+  background: var(--vscode-textCodeBlock-background, var(--rr-panel));
+  color: var(--rr-fg);
+  font: 12px/1.5 var(--vscode-editor-font-family, Consolas, monospace);
+  user-select: text;
+  cursor: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .pdf-generation-spinner { width: 11px; height: 11px; flex: 0 0 11px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: pdf-generation-spin .8s linear infinite; }
 .pdf-generation-status { display: flex; flex-basis: 100%; align-items: baseline; gap: 8px; font-size: 11px; color: var(--rr-fg); overflow-wrap: anywhere; }
 .pdf-generation-status[hidden], .pdf-generation-spinner[hidden] { display: none; }
 .pdf-generation-warnings { flex-basis: 100%; color: var(--vscode-editorWarning-foreground); overflow-wrap: anywhere; }
 .pdf-generation-warnings summary { cursor: pointer; }
 .pdf-generation-elapsed { flex-shrink: 0; color: var(--rr-muted); font-variant-numeric: tabular-nums; }
-.pdf-generation-failed { color: var(--vscode-errorForeground, #f48771); }
+.pdf-generation-failed strong { display: block; color: var(--vscode-errorForeground, #f48771); font-size: 12px; font-weight: 600; }
+.pdf-build-error { display: block; white-space: pre-wrap; max-height: 6em; overflow: auto; }
 @keyframes pdf-generation-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .pdf-generation-spinner { animation: none; } }
 .pdf-review-message { flex-basis: 100%; overflow-wrap: anywhere; font-size: 11px; color: var(--rr-muted); }
 .pdf-review-error { color: var(--vscode-errorForeground, #f48771); }
+
+/* Keep Find above the comparison, clear of the decision controls. */
+.rr-find {
+  --find-surface: var(--vscode-editorWidget-background, #292d35);
+  --find-border: var(--vscode-editorWidget-border, color-mix(in srgb, var(--rr-fg) 18%, var(--rr-bg)));
+  --find-accent: color-mix(in srgb, var(--rr-focus) 72%, var(--rr-fg));
+  --find-error: var(--vscode-errorForeground, #f48771);
+  position: fixed;
+  z-index: 90;
+  top: 7px;
+  right: 12px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 6px;
+  width: min(442px, calc(100vw - 24px));
+  background: var(--find-surface);
+  color: var(--vscode-editorWidget-foreground, var(--rr-fg));
+  border: 1px solid var(--find-border);
+  border-radius: 9px;
+  box-shadow: 0 4px 14px var(--vscode-widget-shadow, #0003), 0 1px 3px #0001;
+  font: 13px/1.25 var(--vscode-font-family, "Segoe UI", system-ui, sans-serif);
+}
+.rr-find[hidden] { display: none; }
+.rr-find-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  padding: 2px 3px 2px 8px;
+  height: 32px;
+  border-radius: 5px;
+  cursor: text;
+  color: var(--vscode-input-foreground, var(--rr-fg));
+  background: var(--vscode-input-background, var(--rr-bg));
+  border: 1px solid var(--vscode-input-border, var(--find-border));
+}
+.rr-find-field:focus-within {
+  border-color: var(--find-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--rr-focus) 16%, transparent);
+}
+.rr-find svg {
+  display: block;
+  width: 17px;
+  height: 17px;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  fill: none;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.rr-find-field > svg { color: var(--rr-muted); }
+.rr-find-field:focus-within > svg { color: var(--find-accent); }
+#rr-find-input {
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  padding: 0 5px;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  line-height: 26px;
+  border: 0;
+  outline: none;
+  background: transparent;
+}
+#rr-find-input::placeholder { color: var(--vscode-input-placeholderForeground, var(--rr-muted)); }
+.rr-find-button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 26px;
+  height: 26px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 0;
+  font-weight: 500;
+  color: inherit;
+  cursor: pointer;
+}
+.rr-find-button:hover:enabled { background: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, currentColor 12%, transparent)); }
+.rr-find-button:active:enabled { background: var(--vscode-toolbar-activeBackground, color-mix(in srgb, currentColor 20%, transparent)); }
+.rr-find-button:disabled { cursor: default; opacity: .4; }
+.rr-find-button[aria-pressed] { height: 24px; flex-basis: 24px; color: color-mix(in srgb, currentColor 85%, var(--rr-muted)); }
+.rr-find-button[aria-pressed=true] {
+  color: var(--vscode-inputOption-activeForeground, var(--rr-fg));
+  background: var(--vscode-inputOption-activeBackground, color-mix(in srgb, var(--rr-focus) 28%, transparent));
+  border-color: var(--vscode-inputOption-activeBorder, var(--find-accent));
+}
+#rr-find-word { position: relative; padding-bottom: 3px; font-size: 12px; }
+#rr-find-word::after {
+  position: absolute;
+  content: "";
+  height: 3px;
+  width: 16px;
+  bottom: 3px;
+  border: 1px solid currentColor;
+  border-top: 0;
+}
+.rr-find-count {
+  min-width: 68px;
+  text-align: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--rr-fg);
+  padding: 0 4px;
+}
+.rr-find-count:empty { display: none; }
+.vscode-light .rr-find { --find-error: var(--vscode-errorForeground, #b42318); }
+.rr-find-missing .rr-find-count, .rr-find-missing .rr-find-field > svg { color: var(--find-error); }
+.rr-find-missing .rr-find-field {
+  border-color: var(--vscode-inputValidation-errorBorder, var(--find-error));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--find-error) 10%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rr-find-button { transition: color 80ms, background-color 80ms, border-color 80ms; }
+}
+#rr-find-close { position: relative; margin-left: 7px; }
+#rr-find-close::before { content: ""; position: absolute; left: -6px; height: 16px; border-left: 1px solid var(--find-border); }
+.rr-finding .code-side.context .code-source.rr-find-active { opacity: 1; }
+::highlight(rr-matches) { background-color: var(--vscode-editor-findMatchHighlightBackground, #d2983959); color: var(--rr-fg); }
+::highlight(rr-current) { background-color: #ffd37a; color: #211b12; }
+@media (min-width: 681px) {
+  .rr-finding .pane-filename { max-width: calc(100vw - 482px); }
+  .rr-finding .pane-banner.right { container-type: inline-size; }
+  @container (max-width: 592px) {
+    .rr-finding .pane-banner.right > .eyebrow { visibility: hidden; }
+  }
+}
+@media (max-width: 680px) {
+  #app.rr-finding { padding-top: 52px; }
+  .rr-find { top: 6px; right: 8px; width: min(442px, calc(100vw - 16px)); }
+}
+@media (max-width: 420px) {
+  .rr-find { gap: 1px; padding: 4px; }
+  .rr-find-count { min-width: 48px; font-size: 11px; padding-inline: 3px; }
+  .rr-find-field { padding-left: 4px; }
+  .rr-find-field > svg { display: none; }
+  .rr-find-button { flex-basis: 24px; }
+}
+@media (max-width: 320px) {
+  .rr-find { flex-wrap: wrap; justify-content: flex-end; gap: 2px; }
+  .rr-find-field { flex: 0 0 100%; }
+  .rr-find-count { margin-right: auto; }
+  #app.rr-finding { padding-top: 78px; }
+}
+@media (forced-colors: active) {
+  .rr-find-button[aria-pressed=true], .rr-find-field:focus-within { outline: 1px solid Highlight; }
+  ::highlight(rr-current) { color: HighlightText; background-color: Highlight; }
+}

@@ -35,6 +35,7 @@ interface ExtensionApi {
   deleteRequest(uri: vscode.Uri): Promise<void>;
   generateReviewPdf(uri: vscode.Uri, revision: string): Promise<void>;
   testConfirmNextPdfBuild(): void;
+  testNavigateOriginal(uri: vscode.Uri, file: string, id: string, revision: string, column: vscode.ViewColumn, pdf: boolean): Promise<unknown>;
   importPdfReview(uri: vscode.Uri, revision: string): Promise<{completionPrompt: CompletionPrompt} | undefined>;
   applyPdfReview(uri: vscode.Uri, revision: string, pdfHash: string): Promise<{completionPrompt: CompletionPrompt} | undefined>;
   undo(uri: vscode.Uri, file: string, hunk: string, revision: string): Promise<void>;
@@ -397,6 +398,49 @@ export async function run(): Promise<void> {
     assert.deepEqual(await bytes(item.target), original);
     assert.notDeepEqual(await bytes(item.request), sourceBefore, 'Decisions must persist in the .rr request.');
     assert.deepEqual(JSON.parse((await bytes(item.request)).toString('utf8')).request.map((entry: {status: string}) => entry.status), ['ignored', 'ignored']);
+  });
+
+  await check('Original PDF and TeX share the right group while Preview keeps focus', async () => {
+    const before = '\\documentclass{article}\n\\begin{document}\nOld line.\n\\end{document}\n';
+    const item = await fixture('side-navigation', before, before.replace('Old line.', 'New line.'));
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText('Old line.');
+    const pdfName = 'side-navigation.pdf';
+    await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(workspace!, pdfName), await pdf.save());
+    const state = await ready(item);
+    await vscode.commands.executeCommand('revisionRequest.openPreview', item.request);
+    const groups = vscode.window.tabGroups;
+    const title = path.basename(item.request.fsPath) + ' — Preview';
+    const preview = () => groups.activeTabGroup.activeTab?.label === title;
+    const wait = async (condition: () => boolean) => {
+      const until = Date.now() + 7000;
+      while (!condition() && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 40));
+      assert.ok(condition(), JSON.stringify(groups.all.map(g => [g.viewColumn, g.isActive, g.activeTab?.label])));
+    };
+    await wait(preview);
+    const left = groups.activeTabGroup.viewColumn, right = left + 1;
+    const side = () => groups.all.find(g => g.viewColumn === right);
+    const hasSource = (tab: vscode.Tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === item.target.toString();
+    let showedSource = false;
+    const watcher = groups.onDidChangeTabs(event => { if (event.opened.some(hasSource)) showedSource = true; });
+    const go = (pdf: boolean) => api.testNavigateOriginal(item.request, item.relative, state.files[0]!.hunks[0]!.id, state.revision, right, pdf);
+    try {
+      await go(true);
+      await wait(() => preview() && side()?.activeTab?.label === pdfName);
+      assert.equal(showedSource, false);
+      assert.equal(groups.all.some(g => g.tabs.some(hasSource)), false);
+      await go(false);
+      await wait(() => preview() && Boolean(side()?.activeTab && hasSource(side()!.activeTab!)));
+      assert.equal(vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === item.target.toString())?.selection.active.line, 2);
+      await go(true);
+      await wait(() => preview() && side()?.activeTab?.label === pdfName);
+      assert.equal(groups.all.flatMap(g => g.tabs).filter(tab => tab.label === pdfName).length, 1);
+      assert.equal(groups.activeTabGroup.viewColumn, left);
+      assert.equal((await bytes(item.target)).toString(), before);
+    } finally {
+      watcher.dispose();
+      await groups.close(groups.all.flatMap(g => g.tabs).filter(tab => hasSource(tab) || tab.label === pdfName || tab.label === title), true);
+    }
   });
 
   await check('Partial approvals change only selected groups, in either order', async () => {

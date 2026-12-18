@@ -10,6 +10,7 @@ const sending=new Set();
 const reviewFit=document.getElementById('zoom-review'),fitWarning=document.getElementById('fit-warning');
 let pages=[],scale=1,minScale=.25,fit='width',widest=0,rendering=0,frame=0,flushes=[],pdfReady=false,readOnly=false,reloadRequired=false;
 let wheelZoom=null,zoomTimer=0;
+let sourceMode=false,sourceTarget=null,sourceNotice='',noticeTimer=0;
 const allowed=new Set(['pending','accepted','ignored']);
 const post=message=>vscode.postMessage(message);
 let entriesById=new Map(),fields=new Map(),more=new Map();
@@ -59,11 +60,13 @@ function projected(){
 function updateStatus(){
  const saving=queue.length>0;
  statusNode.classList.toggle('saving',saving&&!lastError);
- statusNode.textContent=lastError?'Not saved':saving?'Saving…':pdfReady?(readOnly?'Read only · trust this workspace to save':''):'Loading PDF…';
+ statusNode.textContent=sourceMode?(lastError?'':pdfReady?sourceNotice:'Loading PDF…'):
+  lastError?'Not saved':saving?'Saving…':pdfReady?(readOnly?'Read only · trust this workspace to save':''):'Loading PDF…';
  statusNode.hidden=!statusNode.textContent;
  errorBar.hidden=!lastError;
  document.getElementById('error-message').textContent=lastError;
  document.getElementById('retry-save').hidden=!lastError || !queue.length || reloadRequired || sending.size>0;
+ if(sourceMode)return;
  const next=manifest?projected():{};
  overview.updateDecisions(next);
  updateControls(pagesNode,next);
@@ -179,9 +182,14 @@ function pageSize(proxy){
 }
 function setPageSize(page,width,height){
  if(page.width===width&&page.height===height)return;
+ // A nearby page with different dimensions can finish loading after the
+ // destination. Preserve its position as the placeholder above it changes.
+ const marker=sourceMode&&page.node.isConnected?pagesNode.querySelector('.source-location'):null;
+ const top=marker?.getBoundingClientRect().top;
  page.width=width;page.height=height;
  page.node.style.setProperty('--page-w',width+'px');
  page.node.style.setProperty('--page-h',height+'px');
+ if(marker)pagesNode.scrollTop+=marker.getBoundingClientRect().top-top;
  overview.layout();
 }
 function updatePageNavigation(current){
@@ -193,9 +201,10 @@ function renderVisible(){
  if(!pdfDocument)return;
  const bounds=pagesNode.getBoundingClientRect(),visible=[],near=[];
  let current;
+ const currentY=bounds.top+(sourceMode&&pagesNode.scrollTop>0?pagesNode.clientHeight/2:20);
  for(const page of pages){
   const box=page.node.getBoundingClientRect(),distance=box.bottom<bounds.top?bounds.top-box.bottom:box.top>bounds.bottom?box.top-bounds.bottom:0;
-  if(current===undefined&&box.bottom>bounds.top+20)current=page.number;
+  if(current===undefined&&box.bottom>currentY)current=page.number;
   if(distance===0)visible.push(page);
   else if(distance<900)near.push(page);
   else if(distance>1800&&page.ready)clearRender(page);
@@ -222,20 +231,21 @@ async function renderPage(page){
   canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;
   canvas.setAttribute('aria-label','PDF page '+page.number);
   const transform=[width/viewport.width,0,0,height/viewport.height,0,0];
-  page.task=proxy.render({canvas,viewport,transform,annotationMode:pdfjs.AnnotationMode.ENABLE_FORMS});
+  page.task=proxy.render({canvas,viewport,transform,annotationMode:sourceMode?pdfjs.AnnotationMode.DISABLE:pdfjs.AnnotationMode.ENABLE_FORMS});
   await page.task.promise;
   if(stale())return;
-  const annotations=page.ready?null:await proxy.getAnnotations({intent:'display'});
+  const annotations=sourceMode||page.ready?null:await proxy.getAnnotations({intent:'display'});
   if(stale())return;
   // Preserve focus and in-flight review controls when only the raster changes.
   if(page.canvas){
    const previous=page.canvas;previous.replaceWith(canvas);previous.width=previous.height=0;
   }else{
    page.node.replaceChildren(canvas);
-   controlsFor(annotations,viewport,page.node);
+   if(!sourceMode)controlsFor(annotations,viewport,page.node);
   }
   page.canvas=canvas;page.paintScale=paintScale;page.paintDpr=dpr;
   page.ready=true;page.failedScale=null;
+  if(sourceTarget?.location?.page===page.number)revealSource();
  }catch(error){if(error?.name!=='RenderingCancelledException'&&!stale()){page.failedScale=paintScale;page.failedDpr=dpr;showFailure(error);}}
  finally{
   if(canvas&&canvas!==page.canvas)canvas.width=canvas.height=0;
@@ -289,7 +299,7 @@ function changeScale(next,mode=null,anchor=null,sizes=null){
 }
 // Fall back to measuring page boxes if the host could not supply geometry.
 async function fitReview(){
- if(!pdfReady)return;
+ if(!pdfReady||sourceMode)return;
  if(widest)return changeScale(fitScale(widest),'review');
  if(reviewFit.hasAttribute('aria-busy'))return;
  const generation=loadGeneration,doc=pdfDocument,sizes=[];
@@ -316,28 +326,77 @@ async function fitReview(){
   if(generation===loadGeneration)reviewFit.removeAttribute('aria-busy');
  }
 }
+// A source panel uses the same renderer and navigation, but never consumes a
+// review manifest or builds interactive annotation layers.
+function openSourceMode(){
+ sourceMode=true;
+ document.body.classList.add('source-pdf');
+ reviewFit.hidden=true;
+ document.getElementById('reload-pdf').textContent='Reload PDF';
+ pagesNode.setAttribute('aria-label','PDF pages');
+ const rail=document.querySelector('.change-scrollbar');
+ rail.setAttribute('aria-label','Scroll PDF');rail.title='Scroll PDF';
+}
+function setSourceTarget({location,notice}){
+ pagesNode.querySelector('.source-location')?.remove();
+ clearTimeout(noticeTimer);sourceNotice='';
+ // A second jump may arrive before PDF.js has parsed the first message.
+ sourceTarget={location,notice};
+ if(pdfReady)revealSource();
+}
+function revealSource(){
+ if(!sourceTarget)return;
+ const {location,notice}=sourceTarget;
+ const page=Number.isInteger(location?.page)?pages[location.page-1]:null;
+ const valid=page&&Number.isFinite(location.x)&&Number.isFinite(location.y);
+ if(valid&&!page.ready){goPage(page.number);return;}
+ sourceTarget=null;
+ const inside=valid&&location.x>=0&&location.x<=page.width&&location.y>=0&&location.y<=page.height;
+ sourceNotice=typeof notice==='string'&&notice?notice:inside?'':'Could not locate this line in the PDF. Check SyncTeX.';
+ updateStatus();
+ if(sourceNotice)noticeTimer=setTimeout(()=>{sourceNotice='';updateStatus();},6000);
+ if(!inside)return;
+ // SyncTeX positions use PDF points measured from the top left. Percentages
+ // follow the actual rounded page size and stay aligned across zoom changes.
+ document.getElementById('page-number').value=String(page.number);
+ const x=location.x/page.width,y=location.y/page.height;
+ const box=page.node.getBoundingClientRect(),bounds=pagesNode.getBoundingClientRect();
+ pagesNode.scrollBy(box.left+x*box.width-bounds.left-pagesNode.clientWidth/2,
+  box.top+y*box.height-bounds.top-pagesNode.clientHeight/2);
+ const marker=document.createElement('div');
+ marker.className='source-location';marker.setAttribute('aria-hidden','true');
+ marker.style.top=100*y+'%';marker.style.setProperty('--source-x',100*x+'%');
+ page.node.append(marker);setTimeout(()=>marker.remove(),3000);
+ schedule();
+}
 async function load(message){
  if(queue.length){reloadRequired=true;showFailure('The PDF changed while choices were being saved. Your unsaved choices are still shown. Reload saved PDF discards them and opens the saved version.');return;}
  if(typeof message.base64!=='string'||message.base64.length>71000000||typeof message.pdfHash!=='string'||!/^[a-f0-9]{64}$/.test(message.pdfHash)
-  ||!Array.isArray(message.manifest?.entries)||!message.manifest.entries.length||message.manifest.entries.length>10000)return showFailure('Invalid PDF review data.');
+  ||(sourceMode?typeof message.filename!=='string':!Array.isArray(message.manifest?.entries)||!message.manifest.entries.length||message.manifest.entries.length>10000))return showFailure(sourceMode?'Invalid PDF data.':'Invalid PDF review data.');
  const generation=++loadGeneration;pdfReady=false;lastError='';reloadRequired=false;closeMenu();explanation.hidden=true;
+ pdfHash=message.pdfHash;readOnly=sourceMode||message.readOnly===true;
+ if(sourceMode)setSourceTarget(message);
  clearTimeout(zoomTimer);zoomTimer=0;wheelZoom=null;widest=0;fitWarning.hidden=true;reviewFit.removeAttribute('aria-busy');
  for(const page of pages)page.task?.cancel();pages=[];rendering=0;pagesNode.replaceChildren();overview.load();updateStatus();
  try{
   await loadingTask?.destroy();if(generation!==loadGeneration)return;pdfDocument=null;
-  manifest=message.manifest;if(!decisionsValid(message.decisions))throw Error('Invalid PDF review decisions.');
-  entriesById=new Map(manifest.entries.map(entry=>[entry.id,entry]));
-  fields=new Map();more=new Map();
-  for(const {id} of manifest.entries){fields.set('RRDecision_'+manifest.exportId+'_'+id,id);more.set('RRMore_'+manifest.exportId+'_'+id,id);}
-  confirmed={...message.decisions};pdfHash=message.pdfHash;readOnly=message.readOnly===true;
-  document.getElementById('filename').textContent=manifest.path+'.rr.pdf';document.getElementById('filename').title=manifest.path+'.rr.pdf';
+  if(!sourceMode){
+   manifest=message.manifest;if(!decisionsValid(message.decisions))throw Error('Invalid PDF review decisions.');
+   entriesById=new Map(manifest.entries.map(entry=>[entry.id,entry]));
+   fields=new Map();more=new Map();
+   for(const {id} of manifest.entries){fields.set('RRDecision_'+manifest.exportId+'_'+id,id);more.set('RRMore_'+manifest.exportId+'_'+id,id);}
+   confirmed={...message.decisions};
+  }
+  const filename=sourceMode?message.filename:manifest.path+'.rr.pdf';
+  document.getElementById('filename').textContent=filename;document.getElementById('filename').title=filename;
+  if(sourceMode)document.title=filename;
   const worker=await prepareRenderer();if(generation!==loadGeneration)return;
   loadingTask=pdfjs.getDocument({worker,data:pdfBytes(message.base64),cMapUrl:assets+'cmaps/',cMapPacked:true,standardFontDataUrl:assets+'standard_fonts/',wasmUrl:assets+'wasm/',useWorkerFetch:false,disableAutoFetch:true,disableStream:true,enableXfa:false,isEvalSupported:false,disableWorkerRendering:true});
   const loaded=await loadingTask.promise;if(generation!==loadGeneration){await loaded.destroy();return;}pdfDocument=loaded;
   if(loaded.numPages>2000)throw Error('This PDF has too many pages to open in the review viewer.');
   const first=await loaded.getPage(1);if(generation!==loadGeneration)return;
   const base=pageSize(first);
-  const layout=message.overview?.pages?.length===loaded.numPages?message.overview:null;
+  const layout=!sourceMode&&message.overview?.pages?.length===loaded.numPages?message.overview:null;
   if(layout)widest=Math.max(...layout.pages.map(page=>page.width));
   if(fit){scale=fitScale(base.width);minScale=Math.min(.25,scale);}
   pagesNode.style.setProperty('--pdf-pixel',1/displayRatio()+'px');
@@ -354,11 +413,22 @@ async function load(message){
   overview.load(layout,pages,manifest);
   document.getElementById('page-number').max=String(loaded.numPages);document.getElementById('page-count').textContent='/ '+loaded.numPages;
   pdfReady=true;updateStatus();schedule();
+  if(sourceMode)revealSource();
   if(fit==='review')void fitReview();
  }catch(error){if(generation===loadGeneration)showFailure(error);}
 }
 window.addEventListener('message',event=>{
  const message=event.data;if(!message||typeof message!=='object')return;
+ if(message.type==='sourcePdf'){
+  if(!loadGeneration)openSourceMode();
+  if(sourceMode)void load(message);
+  return;
+ }
+ if(message.type==='pdfError'){showFailure(typeof message.error==='string'?message.error:'The PDF could not be opened.');return;}
+ if(sourceMode){
+  if(message.type==='sourceLocation'&&message.pdfHash===pdfHash)setSourceTarget(message);
+  return;
+ }
  if(message.type==='pdfState'){void load(message);return;}
  if(message.type==='pdfSaved'){
   if(!sending.delete(message.sequence))return;
@@ -369,7 +439,6 @@ window.addEventListener('message',event=>{
   if(!sending.delete(message.sequence))return;
   showFailure(lastError|| (typeof message.error==='string'?message.error:'The PDF choices could not be saved.'));return;
  }
- if(message.type==='pdfError'){showFailure(typeof message.error==='string'?message.error:'The PDF could not be opened.');return;}
  if(message.type==='flush'&&typeof message.requestId==='string'){flushes.push(message.requestId);settleFlushes();}
 });
 document.getElementById('retry-save').addEventListener('click',()=>{if(reloadRequired||sending.size)return;lastError='';queue.forEach((choice,index)=>submit(choice,queue[index-1]));updateStatus();});
@@ -381,7 +450,8 @@ function goPage(value){
  if(!pdfReady)return;
  const number=Math.min(pages.length,Math.max(1,Math.trunc(Number(value))||1));
  document.getElementById('page-number').value=String(number);
- pages[number-1].node.scrollIntoView({block:'start',inline:'nearest'});
+ const page=pages[number-1].node;
+ page.scrollIntoView({block:sourceMode&&page.offsetHeight<pagesNode.clientHeight?'center':'start',inline:'nearest'});
  schedule();
 }
 document.getElementById('previous-page').addEventListener('click',()=>goPage(Number(document.getElementById('page-number').value)-1));

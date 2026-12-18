@@ -16,7 +16,6 @@ const notebookNavigations = [];
 const sourceWrites = [];
 const sourceNavigations = [];
 const pdfCommands = [];
-let workshopAvailable = true, workshopActivate, pdfCommandHook;
 const settings = new Map([['autoDeleteCompleted', false], ['skipCompletedDeleteConfirmation', false]]);
 let sourceFault;
 class Uri {
@@ -28,7 +27,7 @@ class Uri {
 }
 const vscode = {
   RelativePattern: class {constructor(base, pattern) {this.base = base; this.pattern = pattern;}},
-  Uri, ViewColumn: {Active: -1}, TextEditorRevealType: {InCenter: 1},
+  Uri, ViewColumn: {Active: -1, Beside: -2, Nine: 9}, TextEditorRevealType: {InCenter: 1},
   RelativePattern: class {constructor(base, pattern) {this.base = base; this.pattern = pattern;}},
   Position: class {constructor(line, character) {this.line = line; this.character = character;}},
   Range: class {constructor(start, end) {this.start = start; this.end = end;}},
@@ -40,7 +39,6 @@ const vscode = {
     dispose() {this.listeners.clear();}
   },
   TabInputText: class {},
-  TabInputCustom: class {constructor(uri,viewType){this.uri=uri;this.viewType=viewType;}},
   TabInputWebview: class {constructor(viewType){this.viewType=viewType;}},
   workspace: {
     isTrusted: true,
@@ -81,29 +79,7 @@ const vscode = {
       delete: uri => fs.unlink(uri.fsPath)
     }
   },
-  extensions: {getExtension(id) {
-    assert.equal(id, 'James-Yu.latex-workshop');
-    return workshopAvailable ? {activate: async () => {await workshopActivate?.();}} : undefined;
-  }},
-  commands: {async executeCommand(command, ...args) {
-    pdfCommands.push({command, args, editor: vscode.window.activeTextEditor});
-    const source=vscode.window.activeTextEditor;
-    const handled=await pdfCommandHook?.(command,args);
-    if(command==='latex-workshop.view' && handled!=='handled' && source) {
-      const uri=Uri.file(source.document.uri.fsPath.replace(/\.[^.]+$/,'.pdf'));
-      const tab={input:new vscode.TabInputCustom(uri,'latex-workshop-pdf-hook'),isActive:true};
-      const group={viewColumn:source.viewColumn+1,tabs:[tab],activeTab:tab};
-      vscode.window.tabGroups.all=[group];
-    }
-    if(command==='vscode.openWith') {
-      const [uri,viewType,options]=args;
-      const group=vscode.window.tabGroups.all.find(group=>group.viewColumn===options.viewColumn);
-      const tab=group?.tabs.find(tab=>tab.input instanceof vscode.TabInputCustom&&tab.input.uri.toString()===uri.toString()&&tab.input.viewType===viewType);
-      if(!tab)throw Error('Wrong PDF tab');
-      group.activeTab=tab;for(const item of group.tabs)item.isActive=item===tab;
-      vscode.window.activeTextEditor=undefined;vscode.window.tabGroups.activeTabGroup=group;
-    }
-  }},
+  commands: {async executeCommand(command, ...args) {pdfCommands.push({command, args});}},
   window: {tabGroups: {all: [], close: async () => true}, showWarningMessage: (_message, _options, action) => action === 'Build PDF' ? action : undefined,
     async showNotebookDocument(document, options) {
       const editor = {notebook: document, options}; notebookNavigations.push(editor); return editor;
@@ -111,9 +87,7 @@ const vscode = {
     async showTextDocument(document, options) {
       const navigation = {document, options}; sourceNavigations.push(navigation);
       const editor = {document, viewColumn: options.viewColumn === -1 ? 2 : options.viewColumn, selection: options.selection, revealRange: (range, type) => {navigation.reveal = {range, type};}};
-      const group=vscode.window.tabGroups.all.find(group=>group.viewColumn===editor.viewColumn);
-      if(group){const input=new vscode.TabInputText();input.uri=document.uri;const tab={input,isActive:true};for(const t of group.tabs)t.isActive=false;group.tabs.push(tab);group.activeTab=tab;}
-      vscode.window.activeTextEditor = editor;
+      if (!options.preserveFocus) vscode.window.activeTextEditor = editor;
       return editor;
     }
   },
@@ -127,7 +101,7 @@ const {findDirtyFile, findRevisionRequests} = require('../src/workspaceFiles.ts'
 Module._load = load;
 function context() {
   const values = new Map();
-  return {globalStorageUri: Uri.file(path.join(scratch, '.codex-storage')), workspaceState: {get: (key, fallback) => values.has(key) ? structuredClone(values.get(key)) : fallback,
+  return {extensionUri: Uri.file(root), globalStorageUri: Uri.file(path.join(scratch, '.codex-storage')), workspaceState: {get: (key, fallback) => values.has(key) ? structuredClone(values.get(key)) : fallback,
     update: async (key, value) => {if (value === undefined) values.delete(key); else values.set(key, structuredClone(value));},
     keys: () => [...values.keys()]}};
 }
@@ -1341,8 +1315,8 @@ test('original-line navigation accounts only for earlier accepted edits includin
   assert.equal(navigation.document.uri.toString(),item.target.toString());
   assert.deepEqual([selection.start.line,selection.start.character,selection.end.line,selection.end.character],[6,0,6,0]);
   assert.equal(navigation.document.getText().split('\n')[selection.start.line],'focus');
-  assert.equal(navigation.options.preserveFocus,false);assert.equal(navigation.options.preview,false);
-  assert.equal(navigation.options.viewColumn,vscode.ViewColumn.Active);
+  assert.equal(navigation.options.preserveFocus,true);assert.equal(navigation.options.preview,false);
+  assert.equal(navigation.options.viewColumn,vscode.ViewColumn.Beside);
   assert.deepEqual(navigation.reveal,{range:selection,type:vscode.TextEditorRevealType.InCenter});
   assert.equal(await read(item.target),beforeSource);assert.equal(await read(item.request),beforeRequest);assert.equal(sourceWrites.length,writes);
 });
@@ -1956,54 +1930,79 @@ test('acceptThrough recovers an interrupted prefix status save without replaying
 });
 
 
-test('PDF navigation uses the mapped original cursor and awaits root discovery before SyncTeX without writing', async () => {
-  const item=await fixture('head\nold\ncontext\nfocus\n',[
-    {line:2,before:'old',after:'new\nextra',status:'pending'},
-    {line:4,before:'focus',after:'FOCUS',status:'pending'}],true,'tex');
-  const first=service();let state=await ready(first.api,item);
-  await first.api.decide(item.request,item.relative,state.files[0].hunks[0].id,'accepted',state.revision);
-  await fs.writeFile(item.target.fsPath,'manual header\n'+await read(item.target));
-  state=await ready(first.api,item);
-  const api=service(first.state).api;state=await ready(api,item);
-  const raw=await read(item.request),source=await read(item.target),writes=sourceWrites.length,start=pdfCommands.length,opens=sourceNavigations.length;
-  let activated=false;
-  workshopActivate=async()=>{activated=true;};
-  pdfCommandHook=async command=>{
-    assert.equal(activated,true);
-    const editor=vscode.window.activeTextEditor;
-    assert.equal(editor.document.uri.toString(),item.target.toString());
-    assert.equal(editor.selection.start.line,5);
-    assert.equal(editor.selection.start.character,0);
-    assert.equal(editor.document.getText().split('\n')[5],'focus');
-    if(command==='latex-workshop.view')vscode.window.activeTextEditor=undefined;
+test('PDF navigation sends the mapped original line to the adjacent viewer without opening TeX', async () => {
+  const item = await fixture('head\nold\ncontext\nfocus\n', [
+    {line: 2, before: 'old', after: 'new\nextra', status: 'pending'},
+    {line: 4, before: 'focus', after: 'FOCUS', status: 'pending'}], true, 'tex');
+  const first = service();
+  let state = await ready(first.api, item);
+  await first.api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision);
+  await fs.writeFile(item.target.fsPath, 'manual header\n' + await read(item.target));
+  await ready(first.api, item);
+  const {api} = service(first.state);
+  state = await ready(api, item);
+  const raw = await read(item.request), source = await read(item.target), writes = sourceWrites.length;
+  const commands = pdfCommands.length, opens = sourceNavigations.length, shown = [];
+  api.sourcePdfs.open = async (input, column, validate) => {
+    assert.equal(await validate(), true);
+    shown.push({input, column});
   };
-  try {await api.openTargetPdf(item.request,item.relative,state.files[0].hunks[1].id,state.revision);}
-  finally {workshopActivate=pdfCommandHook=undefined;}
-  assert.deepEqual(pdfCommands.slice(start).map(({command,args})=>({command,args})),[
-    {command:'latex-workshop.view',args:[]},{command:'latex-workshop.synctex',args:[]},
-    {command:'vscode.openWith',args:[Uri.file(item.target.fsPath.replace(/\.tex$/,'.pdf')),'latex-workshop-pdf-hook',{viewColumn:3,preserveFocus:false,preview:false}]}
-  ]);
-  assert.equal(vscode.window.activeTextEditor,undefined,'PDF, not TeX, has final focus');
-  assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab.input.viewType,'latex-workshop-pdf-hook');
-  assert.equal(sourceNavigations.length,opens+2,'Restore source focus after the PDF viewer opens');
-  assert.equal(sourceNavigations.at(-1).options.viewColumn,2,'Keep the original source editor group when PDF view changes focus');
-  assert.equal(sourceWrites.length,writes);assert.equal(await read(item.request),raw);assert.equal(await read(item.target),source);
+  const id = state.files[0].hunks[1].id;
+  await api.openTargetPdf(item.request, item.relative, id, state.revision);
+  assert.equal(shown.length, 1);
+  const {input, column} = shown[0];
+  assert.equal(column, vscode.ViewColumn.Beside);
+  assert.equal(input.workspaceRoot, scratch);
+  assert.equal(input.targetPath, item.target.fsPath);
+  assert.equal(input.source, source);
+  assert.equal(input.line, 6, 'SyncTeX uses a 1-based line after accepted and external edits');
+  assert.equal(source.split('\n')[input.line - 1], 'focus');
+  assert.equal(sourceNavigations.length, opens, 'even a temporary TeX tab would replace the preview');
+  assert.equal(pdfCommands.length, commands, 'no Workshop command, build or viewer switch');
+  await api.openTargetLine(item.request, item.relative, id, state.revision, 4);
+  assert.equal(sourceNavigations.length, opens + 1);
+  const {options} = sourceNavigations.at(-1);
+  assert.equal(options.selection.start.line, input.line - 1);
+  assert.equal(options.viewColumn, 4); assert.equal(options.preserveFocus, true); assert.equal(options.preview, false);
+  assert.equal(shown.length, 1, 'TeX navigation never opens the PDF viewer');
+  assert.equal(sourceWrites.length, writes);
+  assert.equal(await read(item.request), raw); assert.equal(await read(item.target), source);
 });
 
-test('PDF navigation requires LaTeX Workshop and a trusted LaTeX target, and reports activation failures', async () => {
-  for(const kind of ['missing-workshop','untrusted','not-tex','activation','language']) {
-    const item=await fixture(undefined,undefined,true,kind==='not-tex'?'py':'tex'),{api}=service(),state=await ready(api,item);
-    const raw=await read(item.request),source=await read(item.target),start=pdfCommands.length,opens=sourceNavigations.length;
-    workshopAvailable=kind!=='missing-workshop';vscode.workspace.isTrusted=kind!=='untrusted';
-    if(kind==='activation')workshopActivate=async()=>{throw Error('disabled extension');};
-    if(kind==='language')(await vscode.workspace.openTextDocument(item.target)).languageId='plaintext';
+test('PDF navigation still waiting for SyncTeX cannot replace a later TeX selection', async () => {
+  const item = await fixture(undefined, undefined, true, 'tex'), {api} = service(), state = await ready(api, item);
+  const [first, second] = state.files[0].hunks;
+  const started = pdfProgressGate(), release = pdfProgressGate(), opens = sourceNavigations.length;
+  let showPdf;
+  api.sourcePdfs.open = async (_input, _column, validate) => {
+    started.resolve();
+    await release.promise;
+    showPdf = await validate();
+  };
+  const pending = api.openTargetPdf(item.request, item.relative, first.id, state.revision, 3);
+  try {
+    await Promise.race([started.promise, pending.then(() => assert.fail('Viewer was never reached'))]);
+    await api.openTargetLine(item.request, item.relative, second.id, state.revision, 3);
+  } finally {release.resolve(); await pending;}
+  assert.equal(showPdf, false);
+  assert.equal(sourceNavigations.length, opens + 1);
+  assert.equal(sourceNavigations.at(-1).options.selection.start.line, 2);
+});
+
+test('PDF navigation requires a trusted LaTeX target before resolving a PDF', async () => {
+  for (const kind of ['untrusted', 'not-tex', 'language']) {
+    const item = await fixture(undefined, undefined, true, kind === 'not-tex' ? 'py' : 'tex');
+    const {api} = service(), state = await ready(api, item);
+    const raw = await read(item.request), source = await read(item.target), start = pdfCommands.length, opens = sourceNavigations.length;
+    api.sourcePdfs.open = async () => assert.fail('Invalid navigation reached the PDF viewer');
+    vscode.workspace.isTrusted = kind !== 'untrusted';
+    if (kind === 'language') (await vscode.workspace.openTextDocument(item.target)).languageId = 'plaintext';
     try {
-      await assert.rejects(api.openTargetPdf(item.request,item.relative,state.files[0].hunks[0].id,state.revision),
-        /Install or enable LaTeX Workshop|Trust this workspace|LaTeX source files only|Could not activate LaTeX Workshop: disabled extension|LaTeX language mode/);
-    } finally {workshopAvailable=true;vscode.workspace.isTrusted=true;workshopActivate=undefined;}
-    assert.equal(pdfCommands.length,start);
-    assert.equal(sourceNavigations.length,opens+(kind==='language'?1:0));
-    assert.equal(await read(item.request),raw);assert.equal(await read(item.target),source);
+      await assert.rejects(api.openTargetPdf(item.request, item.relative, state.files[0].hunks[0].id, state.revision),
+        /Trust this workspace|LaTeX source files only|LaTeX language mode/);
+    } finally {vscode.workspace.isTrusted = true;}
+    assert.equal(pdfCommands.length, start); assert.equal(sourceNavigations.length, opens);
+    assert.equal(await read(item.request), raw); assert.equal(await read(item.target), source);
   }
 });
 
@@ -2016,6 +2015,7 @@ test('PDF navigation shares original-line guards and never dispatches commands f
     if(kind==='stale-model') {dirty=await vscode.workspace.openTextDocument(item.target);dirty.staleText='outdated model';}
     if(kind==='resolved') {await api.decide(item.request,item.relative,hunkId,'ignored',state.revision);state=await ready(api,item);}
     const raw=await read(item.request),source=await read(item.target),start=pdfCommands.length,opens=sourceNavigations.length;
+    api.sourcePdfs.open = async () => assert.fail('Invalid navigation reached the PDF viewer');
     try {
       await assert.rejects(api.openTargetPdf(item.request,kind==='unknown-file'?'../outside.tex':item.relative,
         kind==='unknown-hunk'?'missing':hunkId,kind==='revision'?'obsolete':state.revision),
@@ -2026,36 +2026,54 @@ test('PDF navigation shares original-line guards and never dispatches commands f
   }
 });
 
-test('PDF navigation rechecks source and request after awaiting the viewer and propagates command errors', async () => {
-  for(const kind of ['source','request','dirty','view-error','synctex-error']) {
-    const item=await fixture(undefined,undefined,true,'tex'),{api}=service(),state=await ready(api,item);
-    const start=pdfCommands.length,writes=sourceWrites.length;
-    pdfCommandHook=async command=>{
-      if(command==='latex-workshop.view') {
-        if(kind==='source')await fs.writeFile(item.target.fsPath,'external\n'+item.before);
-        if(kind==='request'){const raw=JSON.parse(await read(item.request));raw.request[0].after='changed';await fs.writeFile(item.request.fsPath,JSON.stringify(raw));}
-        if(kind==='dirty')(await vscode.workspace.openTextDocument(item.target)).isDirty=true;
-        if(kind==='view-error')throw Error('PDF unavailable');
+test('PDF navigation rechecks the source, request and trust before displaying the result without a TeX fallback', async () => {
+  for (const kind of ['source', 'request', 'dirty', 'untrusted', 'view-error', 'synctex-error']) {
+    const item = await fixture(undefined, undefined, true, 'tex'), {api} = service(), state = await ready(api, item);
+    const start = pdfCommands.length, writes = sourceWrites.length, opens = sourceNavigations.length;
+    let shown = false;
+    api.sourcePdfs.open = async (_input, _column, validate) => {
+      if (kind === 'source') await fs.writeFile(item.target.fsPath, 'external\n' + item.before);
+      if (kind === 'request') {
+        const raw = JSON.parse(await read(item.request));
+        raw.request[0].after = 'changed';
+        await fs.writeFile(item.request.fsPath, JSON.stringify(raw));
       }
-      if(command==='latex-workshop.synctex'&&kind==='synctex-error')throw Error('SyncTeX unavailable');
+      if (kind === 'dirty') (await vscode.workspace.openTextDocument(item.target)).isDirty = true;
+      if (kind === 'untrusted') vscode.workspace.isTrusted = false;
+      if (kind === 'view-error') throw Error('PDF unavailable');
+      if (kind === 'synctex-error') throw Error('SyncTeX unavailable');
+      await validate();
+      shown = true;
     };
     try {
-      await assert.rejects(api.openTargetPdf(item.request,item.relative,state.files[0].hunks[0].id,state.revision),
-        /request changed|unsaved|PDF unavailable|SyncTeX unavailable/i);
-    } finally {pdfCommandHook=undefined;const document=documents.get(item.target.toString());if(document)document.isDirty=false;}
-    assert.deepEqual(pdfCommands.slice(start).map(item=>item.command),kind==='synctex-error'?['latex-workshop.view','latex-workshop.synctex']:['latex-workshop.view']);
-    assert.equal(sourceWrites.length,writes);
+      await assert.rejects(api.openTargetPdf(item.request, item.relative, state.files[0].hunks[0].id, state.revision),
+        /request changed|original (?:has )?changed|unsaved|trust|PDF unavailable|SyncTeX unavailable/i);
+    } finally {
+      vscode.workspace.isTrusted = true;
+      const document = documents.get(item.target.toString());
+      if (document) document.isDirty = false;
+    }
+    assert.equal(shown, false); assert.equal(pdfCommands.length, start);
+    assert.equal(sourceNavigations.length, opens); assert.equal(sourceWrites.length, writes);
   }
 });
-
 
 // Host tests exercise real source/RR/sidecar files; compiler/form internals have
 // their own artifact tests and are injected here to make transaction faults exact.
 function fakePdfTools(hooks = {}) {
   const calls = {compile: [], read: 0};
   const tools = {
-    async compile(input, onProgress) {calls.compile.push(input); await hooks.compile?.(input, onProgress); return {pdf: Buffer.from('compiled'), anchors: input.entries.map((entry, index) => ({entryId: entry.id, page: 0, x: 1, y: 100 - index})), warnings: ['Host test compiler']};},
-    async create(_pdf, manifest, anchors) {assert.deepEqual(anchors.map(item => item.entryId), manifest.entries.map(item => item.id)); return Buffer.from(JSON.stringify({manifest, decisions: Object.fromEntries(manifest.entries.map(entry => [entry.id, 'pending']))}));},
+    async compile(input, onProgress, signal, onLog) {
+      calls.compile.push(input);
+      await hooks.compile?.(input, onProgress, signal, onLog);
+      const anchors = input.entries.map((entry, index) => ({entryId: entry.id, page: 0, x: 1, y: 100 - index}));
+      return {pdf: Buffer.from('compiled'), anchors, warnings: ['Host test compiler']};
+    },
+    async create(_pdf, manifest, anchors, _padding, signal) {
+      await hooks.create?.(signal);
+      assert.deepEqual(anchors.map(item => item.entryId), manifest.entries.map(item => item.id));
+      return Buffer.from(JSON.stringify({manifest, decisions: Object.fromEntries(manifest.entries.map(entry => [entry.id, 'pending']))}));
+    },
     async read(bytes) {calls.read++; await hooks.read?.(); const value = JSON.parse(Buffer.from(bytes).toString('utf8')); return {...value, pdfHash: require('node:crypto').createHash('sha256').update(bytes).digest('hex')};}
   };
   return {tools, calls};
@@ -2695,78 +2713,20 @@ test('Pending all source-write failure leaves every decision intact', async () =
 });
 
 
-test('PDF navigation finishes on the actual output PDF in the same group, a split group, or an already visible viewer', async () => {
-  for (const mode of ['current','right','left','existing','moved']) {
-    const item=await fixture(undefined,undefined,true,'tex'),{api}=service(),state=await ready(api,item);
-    const original=await read(item.target),request=await read(item.request),start=pdfCommands.length;
-    const output=Uri.file(path.join(path.dirname(item.target.fsPath),'output','master-output.pdf'));
-    const destination=mode==='left'?1:mode==='current'?2:3;
-    const target={input:new vscode.TabInputCustom(output,'latex-workshop-pdf-hook'),isActive:mode==='existing'};
-    const other={input:new vscode.TabInputCustom(Uri.file(path.join(scratch,'unrelated.rr.pdf')),'latex-workshop-pdf-hook'),isActive:true};
-    const group={viewColumn:destination,tabs:[target],activeTab:target};
-    vscode.window.tabGroups.all=[{viewColumn:4,tabs:[other],activeTab:other},...(mode==='existing'?[group]:[])];
-    settings.set('view.pdf.tab.editorGroup',mode==='left'?'left':mode==='current'?'current':'right');
-    let sawSourceAfterView=false;
-    pdfCommandHook=async command=>{
-      if(command==='latex-workshop.view'){
-        target.isActive=true;
-        if(mode!=='existing')vscode.window.tabGroups.all.push(group);
-        return 'handled';
-      }
-      if(command==='latex-workshop.synctex'){
-        assert.equal(vscode.window.activeTextEditor.document.uri.toString(),item.target.toString());
-        sawSourceAfterView=true;
-        if(mode==='current')assert.notEqual(group.activeTab,target,'Returning to TeX really hides same-group PDF');
-        if(mode==='moved')group.viewColumn=5;
-      }
-    };
-    try {
-      await api.openTargetPdf(item.request,item.relative,state.files[0].hunks[0].id,state.revision);
-      assert.ok(sawSourceAfterView);
-      const last=pdfCommands.at(-1);
-      assert.equal(last.command,'vscode.openWith');assert.equal(last.args[0].toString(),output.toString());
-      assert.deepEqual(last.args.slice(1),['latex-workshop-pdf-hook',{viewColumn:group.viewColumn,preserveFocus:false,preview:false}]);
-      assert.equal(vscode.window.tabGroups.activeTabGroup.activeTab,target);
-      assert.equal(vscode.window.activeTextEditor,undefined);
-      assert.equal(pdfCommands.slice(start).some(item=>item.command.includes('build')),false);
-      assert.equal(await read(item.target),original);assert.equal(await read(item.request),request);
-    } finally {
-      pdfCommandHook=undefined;settings.delete('view.pdf.tab.editorGroup');vscode.window.tabGroups.all=[];
-    }
-  }
-});
-
-test('PDF navigation does not guess among unrelated PDFs or reopen a viewer closed during forwarding', async () => {
-  for(const kind of ['ambiguous','missing','closed']){
-    const item=await fixture(undefined,undefined,true,'tex'),{api}=service(),state=await ready(api,item),start=pdfCommands.length;
-    const tabs=[1,4].map(n=>{const tab={input:new vscode.TabInputCustom(Uri.file(path.join(scratch,'unrelated-'+n+'.pdf')),'latex-workshop-pdf-hook'),isActive:true};return {viewColumn:n,tabs:[tab],activeTab:tab};});
-    vscode.window.tabGroups.all=kind==='missing'?[]:[...tabs];settings.set('view.pdf.tab.editorGroup','right');
-    pdfCommandHook=async command=>{
-      if(command==='latex-workshop.view'){
-        if(kind==='closed'){
-          const tab={input:new vscode.TabInputCustom(Uri.file(path.join(scratch,'original-output.pdf')),'latex-workshop-pdf-hook'),isActive:true};
-          vscode.window.tabGroups.all.push({viewColumn:3,tabs:[tab],activeTab:tab});
-        }
-        return 'handled';
-      }
-      if(command==='latex-workshop.synctex'&&kind==='closed')vscode.window.tabGroups.all=tabs;
-    };
-    try{
-      await assert.rejects(api.openTargetPdf(item.request,item.relative,state.files[0].hunks[0].id,state.revision),/Could not identify|tab changed or closed/);
-      assert.equal(pdfCommands.slice(start).some(item=>item.command==='vscode.openWith'),false);
-    }finally{pdfCommandHook=undefined;settings.delete('view.pdf.tab.editorGroup');vscode.window.tabGroups.all=[];}
-  }
-});
-
-test('PDF navigation preserves browser and external viewer preferences without switching an unrelated VS Code PDF', async () => {
-  for(const mode of ['browser','external']){
-    const item=await fixture(undefined,undefined,true,'tex'),{api}=service(),state=await ready(api,item),start=pdfCommands.length;
-    settings.set('view.pdf.viewer',mode);pdfCommandHook=async()=> 'handled';
-    try{
-      await api.openTargetPdf(item.request,item.relative,state.files[0].hunks[0].id,state.revision);
-      assert.deepEqual(pdfCommands.slice(start).map(item=>item.command),['latex-workshop.view','latex-workshop.synctex']);
-    }finally{settings.delete('view.pdf.viewer');pdfCommandHook=undefined;vscode.window.tabGroups.all=[];}
-  }
+test('PDF navigation forwards project output settings to the requested group, independent of Workshop viewer preference', async () => {
+  const item = await fixture(undefined, undefined, true, 'tex'), {api} = service(), state = await ready(api, item);
+  const opens = sourceNavigations.length, start = pdfCommands.length, shown = [];
+  const config = {'latex.outDir': '%DIR%/out', 'latex.auxDir': 'auxiliary', 'latex.jobname': 'article', 'view.pdf.viewer': 'external'};
+  for (const [key, value] of Object.entries(config)) settings.set(key, value);
+  api.sourcePdfs.open = async (input, column, validate) => {
+    assert.equal(await validate(), true);
+    shown.push([input.targetPath, input.line, input.outDir, input.auxDir, input.jobname, column]);
+  };
+  try {
+    for (const hunk of state.files[0].hunks) await api.openTargetPdf(item.request, item.relative, hunk.id, state.revision, 5);
+  } finally {for (const key of Object.keys(config)) settings.delete(key);}
+  assert.deepEqual(shown, [1, 3].map(line => [item.target.fsPath, line, '%DIR%/out', 'auxiliary', 'article', 5]));
+  assert.equal(sourceNavigations.length, opens); assert.equal(pdfCommands.length, start);
 });
 
 function pdfProgressGate() {
@@ -2795,6 +2755,8 @@ test('PDF progress spans confirmation and deferred compiler passes with one stab
     await prompted.promise;
     const first = api.getPdfGenerationProgress(item.request);
     assert.equal(first.stage, 'confirming'); assert.equal(api.busy, true);
+    assert.equal(first.cancellable, false); assert.ok(first.buildId);
+    assert.equal(api.cancelReviewPdf(item.request, first.buildId), false);
     assert.ok(Number.isFinite(first.startedAt)); assert.ok(first.startedAt <= Date.now());
     assert.equal(api.getPdfGenerationProgress(Uri.file(item.request.fsPath + '.other')), undefined);
     first.message = 'mutated copy';
@@ -2804,6 +2766,7 @@ test('PDF progress spans confirmation and deferred compiler passes with one stab
     assert.equal(api.isPdfGenerationActive(), true);
     const compilingState = api.getPdfGenerationProgress(item.request), previousRefreshes = refreshes;
     assert.match(compilingState.message, /pass 1/); assert.equal(compilingState.startedAt, first.startedAt);
+    assert.equal(compilingState.cancellable, true); assert.equal(compilingState.buildId, first.buildId);
     compilerReport({stage: 'compiling', message: 'Compiling PDF — pass 2 of 3…'});
     assert.match(api.getPdfGenerationProgress(item.request).message, /pass 2/);
     assert.equal(refreshes, previousRefreshes, 'compiler stages do not trigger full review refreshes');
@@ -2814,8 +2777,89 @@ test('PDF progress spans confirmation and deferred compiler passes with one stab
     assert.deepEqual(events.filter(event => event.progress).slice(-2).map(event => event.progress.stage), ['annotating', 'saving']);
     assert.equal(events.at(-2).progress, null); assert.equal(events.at(-1).outcome, 'created');
     assert.deepEqual(events.at(-1).warnings, ['Host test compiler']);
+    assert.equal(events.find(event => event.progress?.stage === 'saving').progress.cancellable, false, 'the final save transaction cannot be cancelled');
     assert.equal(await read(item.target), item.before);
   } finally {consent.resolve('Build PDF'); finishCompile.resolve(); vscode.window.showWarningMessage = warning;}
+});
+
+for (const stage of ['diffing', 'annotating']) test('PDF cancellation during ' + stage + ' keeps the saved review and releases the next build', async () => {
+  const hooks = {}, item = await pdfFixture(hooks);
+  const {api, request, state: {workspaceState}} = item;
+  await setPdfDecisions(item, ['accepted', 'ignored']);
+  const {revision} = await ready(api, item), filename = request.fsPath + '.pdf';
+  const pdf = await fs.readFile(filename), raw = await read(request);
+  const key = workspaceState.keys().find(key => key.endsWith('pdf-export'));
+  const metadata = workspaceState.get(key);
+  assert.ok(metadata);
+  const started = pdfProgressGate(), release = pdfProgressGate(), results = [];
+  api.onDidFinishPdfGeneration(result => results.push(result));
+  hooks.compile = async (_input, report, signal) => {
+    report({stage: 'diffing', message: 'Comparing LaTeX'});
+    if (stage === 'diffing') {
+      started.resolve(signal); await release.promise;
+      signal.throwIfAborted();
+    }
+  };
+  hooks.create = async signal => {
+    started.resolve(signal); await release.promise;
+    // Simulate a worker that returned bytes as cancellation arrived.
+  };
+  const pending = api.generateReviewPdf(request, revision);
+  let buildId;
+  try {
+    const signal = await Promise.race([started.promise, pending.then(() => assert.fail('Build ended before ' + stage))]);
+    const active = api.getPdfGenerationProgress(request);
+    buildId = active.buildId;
+    assert.ok(buildId); assert.equal(active.stage, stage); assert.equal(active.cancellable, true);
+    assert.equal(api.cancelReviewPdf(Uri.file(request.fsPath + '.other'), buildId), false);
+    assert.equal(api.cancelReviewPdf(request, buildId + '-stale'), false);
+    assert.equal(signal.aborted, false);
+    assert.equal(api.cancelReviewPdf(request, buildId), true);
+    assert.equal(signal.aborted, true);
+    assert.equal(api.getPdfGenerationProgress(request).stage, 'cancelling');
+    assert.equal(api.cancelReviewPdf(request, buildId), false);
+    assert.equal(api.busy, true, 'keep the transaction locked until cleanup');
+  } finally {release.resolve(); await pending;}
+  assert.equal(api.busy, false); assert.equal(api.getPdfGenerationProgress(request), undefined);
+  assert.deepEqual(results.map(result => result.outcome), ['cancelled']);
+  assert.equal(results[0].buildId, buildId); assert.equal(results[0].error, undefined);
+  assert.equal(await read(item.target), item.before); assert.equal(await read(request), raw);
+  assert.deepEqual(await fs.readFile(filename), pdf); assert.deepEqual(workspaceState.get(key), metadata);
+  await assert.rejects(fs.access(item.calls.compile.at(-1).outputDirectory), {code: 'ENOENT'});
+  assert.equal((await ready(api, item)).pdfReview.canApply, true);
+  hooks.compile = (_input, _report, signal) => {
+    assert.notEqual(api.getPdfGenerationProgress(request).buildId, buildId);
+    assert.equal(api.cancelReviewPdf(request, buildId), false);
+    assert.equal(signal.aborted, false);
+  };
+  await api.generateReviewPdf(request, revision);
+  assert.equal(results.at(-1).outcome, 'created');
+  assert.notDeepEqual(await fs.readFile(filename), pdf);
+});
+
+test('PDF compiler failure keeps diagnostic output tied to the failed build', async () => {
+  const item = await fixture(undefined, undefined, true, 'tex');
+  const fake = fakePdfTools({compile: (_input, report, _signal, log) => {
+    report({stage: 'compiling', message: 'Compiling PDF pass 1'});
+    log('Oldest output ' + 'x'.repeat(128 * 1024));
+    log('pdflatex: ! Undefined control sequence.\n');
+    log('l.42 \\missingMacro');
+    throw Error('Compiler failed at review.tex:42');
+  }});
+  const {api} = service(undefined, undefined, fake.tools), {revision} = await ready(api, item);
+  const events = [];
+  api.onDidFinishPdfGeneration(event => events.push(event));
+  await assert.rejects(api.generateReviewPdf(item.request, revision), /Compiler failed at review.tex:42/);
+  assert.equal(events.length, 1);
+  const [result] = events;
+  assert.equal(result.outcome, 'failed'); assert.ok(result.buildId);
+  assert.equal(result.stage, 'compiling');
+  assert.ok(result.log.length < 70 * 1024);
+  assert.match(result.log, /earlier build output omitted/i);
+  assert.doesNotMatch(result.log, /Oldest output/);
+  assert.match(result.error, /review\.tex:42/);
+  assert.match(result.log, /Undefined control sequence\.[\s\S]*l\.42 \\missingMacro/);
+  assert.match(result.log, /Compiler failed at review\.tex:42/);
 });
 
 for (const outcome of ['cancelled', 'compile failure', 'stale request']) test('PDF progress clears after ' + outcome, async () => {

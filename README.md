@@ -69,7 +69,7 @@ This creates `paper/section.tex.rr`. Run `npm run request -- --help` for more op
 ## Other functions
 
 - Click a scrollbar marker to jump to a change. Drag the divider to resize the columns.
-- Use **Source** or **TeX** to open the original. **PDF** locates a LaTeX change through LaTeX Workshop and SyncTeX.
+- **Source** or **TeX** opens the original line to the right of the preview. **PDF** opens the compiled PDF there and uses SyncTeX to highlight the line.
 - You can [edit the original during review](docs/REVIEW_ACTIONS.md#edit-the-original-during-review). Save your work before accepting a change.
 
 ## Settings

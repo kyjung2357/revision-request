@@ -46,6 +46,7 @@ const originalLoad = Module._load;
 Module._load = function(name, parent, main) {return name === 'vscode' ? vscode : originalLoad.call(this, name, parent, main);};
 require('tsx/cjs');
 const {ReviewPdfEditor, PDF_REVIEW_VIEW} = require('../src/reviewPdfEditor.ts');
+const {SourcePdfViewer} = require('../src/latexNavigation.ts');
 Module._load = originalLoad;
 const deferred = () => {let resolve, reject; const promise = new Promise((yes, no) => {resolve = yes; reject = no;}); return {promise, resolve, reject};};
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -87,6 +88,53 @@ async function setup(t, options = {}) {
   const choice = (overrides = {}) => ({type: 'saveDecision', sequence: 1, expectedPdfHash: store.state.review.pdfHash, entryId: 'change-0', decision: 'accepted', ...overrides});
   return {editor, store, panel, uri, document, changed, folder, workspace, messages, choice};
 }
+
+test('a source PDF opens beside Preview, reuses its renderer and never accepts a review decision', async t => {
+  const {workspace, store} = await setup(t);
+  const pdfPath = path.join(workspace, 'paper.pdf');
+  fs.writeFileSync(pdfPath, '%PDF-first');
+  const panel = new Panel(), reveals = [], opens = [], reads = [];
+  panel.reveal = (...args) => reveals.push(args);
+  const previous = vscode.window.createWebviewPanel;
+  vscode.window.createWebviewPanel = (...args) => {opens.push(args); return panel;};
+  const source = new SourcePdfViewer(Uri.file(root), async file => {
+    reads.push(file); return fs.promises.readFile(file);
+  }, async input => ({pdfPath, location: {page: input.line, x: 81, y: 202}}));
+  t.after(() => {source.dispose(); vscode.window.createWebviewPanel = previous;});
+  const open = (line, validate = async () => true) => source.open({line}, 2, validate);
+  await open(1, async () => false);
+  assert.equal(opens.length, 0);
+  await open(2);
+  await open(3);
+  assert.equal(opens.length, 1);
+  assert.deepEqual(opens[0].slice(0, 3), ['revisionRequest.sourcePdf', 'paper.pdf', {viewColumn: 2, preserveFocus: true}]);
+  assert.equal(panel.webview.messages.length, 0);
+  await panel.send({type: 'ready', path: 'other.pdf'});
+  const first = panel.webview.messages.at(-1);
+  assert.equal(first.type, 'sourcePdf');
+  assert.equal(first.location.page, 3);
+  assert.equal(Buffer.from(first.base64, 'base64').toString(), '%PDF-first');
+  const before = reads.length;
+  await open(4);
+  assert.deepEqual(reveals.at(-1), [2, true]);
+  const next = panel.webview.messages.at(-1);
+  assert.equal(next.type, 'sourceLocation');
+  assert.equal(next.pdfHash, first.pdfHash);
+  assert.equal(next.base64, undefined);
+  assert.equal(next.location.page, 4);
+  assert.equal(reads.length, before);
+  await panel.send({type: 'saveDecision', entryId: 'change-0', decision: 'accepted'});
+  assert.equal(store.saves.length, 0);
+  fs.writeFileSync(pdfPath, '%PDF-rebuilt');
+  await open(5);
+  const changed = panel.webview.messages.at(-1);
+  assert.equal(changed.type, 'sourcePdf');
+  assert.notEqual(changed.pdfHash, first.pdfHash);
+  assert.ok(reads.every(file => file === pdfPath));
+  fs.writeFileSync(pdfPath, '%PDF-third');
+  await open(6, async () => { panel.dispose(); return true; });
+  assert.equal(opens.length, 1, 'a closed PDF stays closed after an asynchronous lookup');
+});
 
 test('ready loads the document bytes, verified manifest and existing choices into a local-only webview', async t => {
   const {panel, store, uri, messages} = await setup(t);

@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 export function getReviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri, requestUri?: vscode.Uri): string {
   const nonce = randomBytes(24).toString('base64');
   const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'review.css'));
+  const findUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'review-find.js'));
   const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'review.js'));
   const highlightUri = webview.asWebviewUri(vscode.Uri.joinPath(vscode.Uri.file(__dirname), 'review-highlight.js'));
   const escapes: Record<string, string> = { '&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;' };
@@ -35,6 +36,7 @@ export function getReviewHtml(webview: vscode.Webview, extensionUri: vscode.Uri,
   <script nonce="${nonce}" src="${attr(highlightUri.toString())}"></script>${notebook ? `
   <script nonce="${nonce}" src="${notebookAsset(vscode.Uri.file(__dirname), 'notebook-markdown.js')}"></script>
   <script nonce="${nonce}" src="${notebookAsset(media, 'notebook-review.js')}"></script>` : ''}
+  <script nonce="${nonce}" src="${attr(findUri.toString())}"></script>
   <script nonce="${nonce}" src="${attr(scriptUri.toString())}"></script>
 </body>
 </html>`;

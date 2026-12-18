@@ -348,6 +348,15 @@ export function ensureRequestTime(text: string, time: string): string {
 /** Edit one displayed block, keeping other entries and the target unchanged. */
 export function editPendingRequest(text: string, baseline: string, hunkId: string, draft: string): {text: string; request: RevisionRequest; review: ResolvedRequest; changed: boolean} {
   const request = parseRequestDocument(text), review = resolveRequest(request, baseline, baseline);
+  return editResolvedPendingRequest({savedText: text, resolved: {request, review}}, hunkId, draft);
+}
+
+/** Use the request and baseline already verified for this revision. */
+export function editResolvedPendingRequest(
+  snapshot: {savedText: string; resolved: {request: RevisionRequest; review: ResolvedRequest}}, hunkId: string, draft: string,
+) {
+  const {savedText: text, resolved: {request, review}} = snapshot;
+  const {baseline} = review;
   const hunk = review.hunks.find(item => item.id === hunkId);
   if (!hunk) throw new Error('This change no longer exists. Review the refreshed request.');
   const index = review.entryIndexByHunkId[hunkId]!, entry = request.request[index]!;

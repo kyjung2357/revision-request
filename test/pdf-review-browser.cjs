@@ -13,7 +13,7 @@ const {createReviewPdfViewHtml}=require('../src/reviewPdfView.ts'),{ReviewPdfEdi
 const root=path.resolve(__dirname,'..'),runDir=path.join(root,'.codex-pdf-viewer',new Date().toISOString().replace(/[:.]/g,'-'));
 const filename=path.join(runDir,'sample.tex.rr.pdf'),store=new ReviewPdfDocumentStore(),pause=ms=>new Promise(r=>setTimeout(r,ms));
 let browser,server,cdp,origin,log='',saveMessages=[],results=[],failSave=false,readOnly=false;
-let receive,externalOverwrite;
+let receive,externalOverwrite,sourceState;
 const replies=new Map();
 let releaseFirstState,workerRequested=false;
 const firstStateGate=new Promise(resolve=>{releaseFirstState=resolve;});
@@ -58,6 +58,7 @@ async function setupEditor(){
  await provider.resolveCustomEditor(await provider.openCustomDocument(uri),panel);
 }
 async function message(m){
+ if(m.type==='ready'&&sourceState)return sourceState;
  if(m.type==='ready')await firstStateGate;
  await receive(m);
  const key=m.sequence??m.type,result=replies.get(key);replies.delete(key);
@@ -73,7 +74,9 @@ async function startServer(){
    const html=createReviewPdfViewHtml({cspSource:origin,asWebviewUri:uri=>uri},{toString:()=>origin,fsPath:root});
    const nonce=html.match(/nonce="([^"]+)"/)[1];
    const boot="window.__messages=[];window.__xss=0;window.acquireVsCodeApi=()=>({postMessage:m=>{window.__messages.push(m);fetch('/message',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(m)}).then(r=>r.json()).then(v=>{if(v)window.dispatchEvent(new MessageEvent('message',{data:v}));}).catch(e=>{window.__bridgeError=e.message;});}});";
-   body=html.replace('<script nonce=', '<script nonce="'+nonce+'">'+boot+'</script><script nonce=');type='text/html';
+   // VS Code passes a non-auto scrollbar color down to the PDF scroller.
+   const hostStyle='<style>@layer vscode-default{html{scrollbar-color:#777 #222}::-webkit-scrollbar{width:10px;height:10px}}</style>';
+   body=html.replace('<head>','<head>'+hostStyle).replace('<script nonce=', '<script nonce="'+nonce+'">'+boot+'</script><script nonce=');type='text/html';
   }else{
    const sub=decodeURIComponent(url.pathname).slice(1);if(sub.split('/').includes('..'))throw Error('Traversal');
    let file=path.join(root,sub);
@@ -194,6 +197,39 @@ async function checkMarker(id,classes){
  await poll('!!document.querySelector('+JSON.stringify(marker(id))+')');
  const actual=await cdp.eval('document.querySelector('+JSON.stringify(marker(id))+').className');
  assert.equal(actual,'change-scrollbar-marker '+classes);
+}
+async function checkScrollbar(){
+ const pages='document.getElementById("pages")';
+ const sizing=await cdp.eval('('+(()=>{
+  const scroll=document.getElementById('pages');
+  return {vertical:scroll.offsetWidth-scroll.clientWidth,horizontal:scroll.offsetHeight-scroll.clientHeight,
+   wide:scroll.scrollWidth>scroll.clientWidth,tall:scroll.scrollHeight>scroll.clientHeight};
+ }).toString()+')()');
+ assert.deepEqual(sizing,{vertical:0,horizontal:12,wide:true,tall:true},'Only the horizontal native scrollbar remains in the VS Code webview');
+ assert.ok(await cdp.eval('('+(()=>{
+  const up=document.getElementById('scroll-up').getBoundingClientRect(),down=document.getElementById('scroll-down').getBoundingClientRect();
+  const track=document.querySelector('.change-scrollbar').getBoundingClientRect();
+  const scroll=document.getElementById('pages').getBoundingClientRect();
+  return up.top===scroll.top && up.bottom===track.top && down.top===track.bottom && down.bottom===scroll.bottom &&
+   up.height>0 && down.height>0 && up.left===track.left && down.left===track.left && track.right===innerWidth-1;
+ }).toString()+')()'),'The arrows flank the track on the right without covering markers');
+ await click('#scroll-down');
+ assert.equal(await cdp.eval(pages+'.scrollTop'),22);
+ await poll('!document.getElementById("scroll-up").disabled');
+ await click('#scroll-up');
+ assert.equal(await cdp.eval(pages+'.scrollTop'),0);
+ const point=await cdp.eval('(()=>{const r=document.getElementById("scroll-down").getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()');
+ await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+ await poll(pages+'.scrollTop>44',3000);
+ await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,x:point.x-60,y:point.y});
+ const stopped=await cdp.eval(pages+'.scrollTop');
+ await pause(150);
+ assert.equal(await cdp.eval(pages+'.scrollTop'),stopped,'Releasing outside the arrow stops repetition');
+ await cdp.eval(pages+'.scrollTop='+pages+'.scrollHeight');
+ await poll('document.getElementById("scroll-down").disabled && !document.getElementById("scroll-up").disabled');
+ await cdp.eval(pages+'.scrollTop=0');
+ await poll('document.getElementById("scroll-up").disabled && !document.getElementById("scroll-down").disabled');
+ results.push('One vertical review scrollbar with working arrow clicks and held scrolling. Wide pages keep horizontal scrolling.');
 }
 async function checkOverview(){
  await checkMarker('entry0','removed added');
@@ -320,11 +356,74 @@ async function checkWheelZoom(){
  await click('#zoom-fit');await poll('document.getElementById("zoom-fit").getAttribute("aria-pressed")==="true"');
  results.push('Ctrl+wheel zooms the PDF under the pointer, preserves review controls and coalesces wheel bursts within 25–400%; Shift/Alt combinations pass through.');
 }
+async function checkSourcePdf(){
+ const pdf=await PDFDocument.create(),roman=await pdf.embedFont(StandardFonts.TimesRoman);
+ const bold=await pdf.embedFont(StandardFonts.TimesRomanBold),italic=await pdf.embedFont(StandardFonts.TimesRomanItalic);
+ for(let i=1;i<=9;i++){
+  const page=pdf.addPage(i===8?[700,880]:i===3?[612,864]:[612,792]);
+  const line=(text,y,x=84,font=roman,size=13)=>page.drawText(text,{x,y:page.getHeight()-y,font,size});
+  line('DIFFERENTIATION',65,84,roman,10);line(String(i),65,518,roman,11);
+  if(i!==4)continue;
+  line('3    The mean value theorem',116,84,bold,21);
+  line('The derivative at a single point can recover the average rate of change over',154);
+  line('an interval. The following theorem makes this statement precise.',173);
+  line('Theorem 3.1',215,84,bold);line('Suppose that f is continuous on [a, b] and differentiable on (a, b).',215,165,italic);
+  line('Then there is a point c in (a, b) such that',234,84,italic);
+  line("f(b) - f(a) = f'(c) (b - a).",266,231,italic,15);
+  line('Proof.',310,84,italic);line('Subtract the line through the endpoints of the graph. Define',310,125);
+  line('g(x) = f(x) - f(a) - (x - a) (f(b) - f(a)) / (b - a).',348,165,italic,14);
+  line("Since g(a) = g(b) = 0, Rolle's theorem gives a point c in (a, b) with g'(c) = 0.",387);
+  line('Rearranging the derivative of g at this point gives the claimed identity.',406);
+  line('Corollary 3.2',458,84,bold);line('If the derivative vanishes throughout an interval, then the function',458,167,italic);
+  line('is constant on that interval.',477,84,italic);
+  line('Proof.',518,84,italic);line('Apply Theorem 3.1 to any two distinct points of the interval.',518,125);
+ }
+ pdf.addJavaScript('inert','window.__xss=8');
+ const bytes=await pdf.save(),pdfHash=createHash('sha256').update(bytes).digest('hex');
+ sourceState={type:'sourcePdf',base64:Buffer.from(bytes).toString('base64'),pdfHash,filename:'estimates.pdf',location:{page:4,x:215,y:266}};
+ const send=data=>cdp.eval('window.dispatchEvent(new MessageEvent("message",{data:'+JSON.stringify(data)+'}))');
+ const atPage=n=>'!!document.querySelector(\'[data-page-number="'+n+'"] .source-location\')&&document.getElementById("page-number").value==="'+n+'"';
+ const position=()=>cdp.eval('('+(()=>{
+  const mark=document.querySelector('.source-location'),page=mark.parentElement.getBoundingClientRect();
+  const view=document.getElementById('pages'),bounds=view.getBoundingClientRect();
+  return {centered:Math.abs(mark.getBoundingClientRect().top-bounds.top-view.clientHeight/2)<1.5,
+   x:parseFloat(mark.style.getPropertyValue('--source-x'))/100,y:(mark.getBoundingClientRect().top-page.top)/page.height};
+ }).toString()+')()');
+ await setScreen(740);await cdp.send('Page.reload',{ignoreCache:true});
+ await poll(atPage(4));await poll('!!document.querySelector(\'[data-page-number="3"] canvas\')');
+ assert.ok(await cdp.eval('document.title==="estimates.pdf"&&document.getElementById("filename").textContent==="estimates.pdf"'));
+ assert.ok(await cdp.eval('document.getElementById("zoom-review").hidden && document.getElementById("save-status").hidden && !document.querySelector(".pdf-controls,.change-scrollbar-marker")'));
+ assert.equal(await cdp.eval('window.__xss'),0);
+ const first=await position();
+ assert.ok(first.centered&&Math.abs(first.x-215/612)<.001&&Math.abs(first.y-266/792)<.001);
+ await capture('source-pdf');
+ await click('#zoom-in');
+ await cdp.eval('window.__firstSheet=document.querySelector(".pdf-page");window.__zoom=document.getElementById("zoom-value").textContent');
+ await send({type:'sourceLocation',pdfHash:'0'.repeat(64),location:{page:2,x:16,y:238}});
+ assert.ok(await cdp.eval(atPage(4)));
+ await send({type:'sourceLocation',pdfHash,location:{page:8,x:350,y:92}});await poll(atPage(8));
+ assert.ok(await cdp.eval('document.querySelector(".pdf-page")===window.__firstSheet && document.getElementById("zoom-value").textContent===window.__zoom'));
+ const second=await position();
+ assert.ok(second.centered&&Math.abs(second.x-.5)<.001&&Math.abs(second.y-92/880)<.001);
+ await poll('!document.querySelector(".source-location")',5000);
+ await click('#zoom-fit');await click('#previous-page');await poll('document.getElementById("page-number").value==="7"');
+ assert.ok(await cdp.eval('!document.querySelector(".change-scrollbar-thumb").hidden&&document.querySelector(".change-scrollbar").getAttribute("aria-label")==="Scroll PDF"'));
+ await send({type:'sourceLocation',pdfHash,notice:'SyncTeX data missing. <img src=x onerror=window.__xss=2>'});
+ assert.ok(await cdp.eval('document.getElementById("save-status").textContent.includes("SyncTeX") && !document.querySelector("#save-status img,.source-location")'));
+ await send({...sourceState,location:undefined,notice:'SyncTeX data missing.'});
+ await poll('!!document.querySelector(".pdf-page canvas") && document.getElementById("save-status").textContent==="SyncTeX data missing."');
+ await send(sourceState);await send({type:'sourceLocation',pdfHash,location:{page:3,x:112,y:434}});
+ await poll(atPage(3));
+ await send({type:'flush',requestId:'not-a-review'});
+ assert.deepEqual(await cdp.eval('window.__messages'),[{type:'ready'}]);
+ results.push('Read-only source PDF centers SyncTeX positions, follows the latest jump, preserves zoom on reuse, and works without SyncTeX or interactive annotations.');
+}
 async function main(){
  await fs.mkdir(runDir,{recursive:true});await fs.writeFile(filename,await fixture());await startServer();await setupEditor();await startBrowser();
  assert.equal(await cdp.eval('typeof window.RRReviewMenu'),'undefined');assert.equal(await cdp.eval('window.__xss'),0);
  await capture('initial');results.push('Production PDF.js renders PDF pages and bounded RR controls without executing embedded scripts.');
  await poll(idle);
+ await checkScrollbar();
  await checkOverview();
  await checkRasterDensity();
  await checkWheelZoom();
@@ -380,6 +479,7 @@ async function main(){
  assert.ok(Math.abs(ratio-300/750)<0.01);
  results.push('Jumping and zooming render later pages at their own paper size.');
  readOnly=true;await cdp.send('Page.reload',{ignoreCache:true});await poll('document.querySelectorAll(".pdf-control[data-decision]").length===6');assert.equal(await cdp.eval('[...document.querySelectorAll(".pdf-control[data-decision]")].every(n=>n.disabled)'),true);results.push('Untrusted-workspace view disables PDF decision mutation.');
+ await checkSourcePdf();
  console.log(JSON.stringify({passed:true,runDir,results},null,2));
 }
 (async()=>{try{await main();}catch(error){console.error(error.stack);try{console.error(await cdp?.eval('({body:document.body.innerText,bridge:window.__bridgeError})'));if(cdp)await capture('failure');}catch{}process.exitCode=1;}finally{if(cdp){try{await cdp.send('Browser.close');}catch{}cdp.socket.close();}if(browser&&browser.exitCode===null)browser.kill();if(server)server.close();await fs.writeFile(path.join(runDir,'results.json'),JSON.stringify({results,log},null,2)).catch(()=>{});}})();

@@ -7,6 +7,19 @@ import {createPortableReviewPdf, readPortableReviewPdf, readPortableReviewAnchor
 import {proposalIdentity, type RevisionRequest} from '../src/request';
 import type {PdfReviewManifest, PdfReviewAnchor} from '../src/pdfReviewTypes';
 
+test('cancelling an active and a queued build worker leaves unrelated PDF work usable',async()=>{
+  const bytes=await sourceFixture(), manifest=fixtureManifest();
+  const active=new AbortController(), queued=new AbortController();
+  const running=createPortableReviewPdf(bytes,manifest,fixtureAnchors,undefined,active.signal);
+  const pending=readPortableReviewAnchors(bytes,['first'],queued.signal);
+  const independent=createPortableReviewPdf(bytes,manifest,fixtureAnchors);
+  queued.abort(new Error('Queued build cancelled'));
+  active.abort(new Error('Active build cancelled'));
+  await Promise.all([assert.rejects(running,/Active build cancelled/),assert.rejects(pending,/Queued build cancelled/)]);
+  await assert.rejects(readPortableReviewAnchors(bytes,[],queued.signal),/Queued build cancelled/);
+  assert.ok((await independent).length>bytes.length);
+});
+
 const name=PDFName.of;
 const hash=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
 const field=(id:string)=>'RRDecision_export-test-1_'+id;

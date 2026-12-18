@@ -94,12 +94,12 @@ function mockScript() {
 
 function profileReviewScript(script) {
   if (!process.env.RR_UI_PROFILE) return script;
-  let source=script.toString();const start=source.indexOf('  function render() {'),end=source.indexOf("  window.addEventListener('message'",start);
+  let source=script.toString();const start=source.indexOf('  function render(restoreFocus = true) {'),end=source.indexOf("  window.addEventListener('message'",start);
   let render=source.slice(start,end);
   render=render.replace('    if (!state) return;','    if (!state) return; const phases = {}; let phaseStart = performance.now(); const mark = name => {phases[name] = performance.now() - phaseStart; phaseStart = performance.now();};');
   for(const [statement,name] of [
     ['    captureViewport();','capture'],
-    ['      const documentView = renderDocument(file, busy);','document'],
+    ['      const documentView = notebook ? renderNotebook(file, busy, closed) : renderDocument(file, busy);','document'],
     ['    reconcileChildren(app, appChildren);','reconcile'],
     ['    viewRows = Array.from(root.querySelectorAll(\'[data-row-key]\'));','overview'],
     ['    updateLayout(); restoreViewport();','layout'],
@@ -110,9 +110,10 @@ function profileReviewScript(script) {
 }
 
 async function startServer() {
-  const [css,js,createCss,createJs,highlightJs,notebookCss,notebookJs,notebookMarkdownJs] = await Promise.all([
+  const [css,js,findJs,createCss,createJs,highlightJs,notebookCss,notebookJs,notebookMarkdownJs] = await Promise.all([
     fs.readFile(process.env.RR_UI_BASELINE_STYLESHEET || path.join(root,'media','review.css')),
     fs.readFile(process.env.RR_UI_BASELINE_SCRIPT || path.join(root,'media','review.js')),
+    fs.readFile(path.join(root,'media','review-find.js')),
     ...['create-request.css','create-request.js'].map(name=>fs.readFile(path.join(root,'media',name))),
     fs.readFile(path.join(runDir,'review-highlight.js')),
     fs.readFile(path.join(root,'media','notebook-review.css')),
@@ -124,10 +125,11 @@ async function startServer() {
   const nonce = createHtml.match(/<script nonce="([^"]+)"/)[1];
   createHtml = createHtml.replace('</head>','<link rel="stylesheet" href="/create-theme.css"></head>').replace('<script nonce=', '<script nonce="'+nonce+'" src="/create-mock.js"></script><script nonce=');
   const createMock = "window.__createMessages=[];window.__xss=0;window.__setCreate=state=>{window.__createState=structuredClone(state);window.dispatchEvent(new MessageEvent('message',{data:state}));};window.acquireVsCodeApi=()=>({postMessage:message=>window.__createMessages.push(structuredClone(message)),getState:()=>({}),setState:()=>{}});";
-  const html = Buffer.from('<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Revision Request layout fixture</title><link rel="stylesheet" href="/review.css"><link rel="stylesheet" href="/notebook-review.css"></head><body><div id="app"></div><script src="/mock.js"></script><script src="/review-highlight.js"></script><script src="/notebook-markdown.js"></script><script src="/notebook-review.js"></script><script src="/review.js"></script></body></html>');
+  const html = Buffer.from('<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Revision Request layout fixture</title><link rel="stylesheet" href="/review.css"><link rel="stylesheet" href="/notebook-review.css"></head><body><div id="app"></div><script src="/mock.js"></script><script src="/review-highlight.js"></script><script src="/notebook-markdown.js"></script><script src="/notebook-review.js"></script><script src="/review-find.js"></script><script src="/review.js"></script></body></html>');
   const routes = new Map([
     ['/', ['text/html; charset=utf-8', html]],
     ['/review.css', ['text/css; charset=utf-8', css]],
+    ['/review-find.js', ['text/javascript; charset=utf-8', findJs]],
     ['/review.js', ['text/javascript; charset=utf-8', profileReviewScript(js)]],
     ['/review-highlight.js', ['text/javascript; charset=utf-8', highlightJs]],
     ['/notebook-review.css', ['text/css; charset=utf-8', notebookCss]],
@@ -472,8 +474,8 @@ function assertSeamlessInput(snapshot) {
   }
 }
 async function nativeEditorKey(key, modifiers = 0) {
-  const keys = {Home:36,End:35,ArrowRight:39,ArrowLeft:37,ArrowUp:38,ArrowDown:40,PageUp:33,PageDown:34};
-  const event = {key,code:key,windowsVirtualKeyCode:keys[key],nativeVirtualKeyCode:keys[key],modifiers};
+  const keys = {Home:36,End:35,ArrowRight:39,ArrowLeft:37,ArrowUp:38,ArrowDown:40,PageUp:33,PageDown:34,f:70,F3:114,Backspace:8,Escape:27,Enter:13};
+  const event = {key,code:key==='f'?'KeyF':key,windowsVirtualKeyCode:keys[key],nativeVirtualKeyCode:keys[key],modifiers};
   await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',...event});
   await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',...event});
   await settle();
@@ -802,11 +804,15 @@ async function clipboardEvent(kind, value = '', selector = '.pending-editor text
   await settle();return result;
 }
 async function dragOriginal(firstRow = 0, start = 0, lastRow = 0, end = null) {
-  const points = await cdp.evaluate('('+function(firstRow,start,lastRow,end) {
-    const codes=[...document.querySelectorAll('.code-side.left.removed .code-text')];
+  return dragCode('.code-side.left.removed .code-text',firstRow,start,lastRow,end);
+}
+async function dragCode(selector,firstRow,start,lastRow,end,reverse=false,overshoot=0) {
+  const points = await cdp.evaluate('('+function(selector,firstRow,start,lastRow,end) {
+    const codes=[...document.querySelectorAll(selector)];
     const first=codes[firstRow],last=codes[lastRow];
-    if(!first||!last)throw Error('Missing original rows for drag');
-    first.scrollIntoView({block:'start'});
+    if(!first||!last)throw Error('Missing source rows for drag: '+selector);
+    // Keep both endpoints clear of Chromium's auto-scroll zone on reverse drags.
+    first.scrollIntoView({block:'center'});
     const point=(code,offset)=>{
       const walker=document.createTreeWalker(code,NodeFilter.SHOW_TEXT);let remaining=offset,lastNode;
       while(walker.nextNode()){lastNode=walker.currentNode;if(remaining<=lastNode.length)break;remaining-=lastNode.length;}
@@ -817,11 +823,68 @@ async function dragOriginal(firstRow = 0, start = 0, lastRow = 0, end = null) {
       return {x:x+.15,y:rect.y+rect.height/2};
     };
     return {start:point(first,start),end:point(last,end===null?last.textContent.length:end)};
-  }.toString()+')('+firstRow+','+start+','+lastRow+','+end+')');
+  }.toString()+')('+JSON.stringify(selector)+','+firstRow+','+start+','+lastRow+','+end+')');
+  if(reverse)[points.start,points.end]=[points.end,points.start];
+  points.end.y+=overshoot;
   await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...points.start});
   for(let step=1;step<=8;step++)await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,x:points.start.x+(points.end.x-points.start.x)*step/8,y:points.start.y+(points.end.y-points.start.y)*step/8});
+  await settle();
+  const during=await cdp.evaluate('window.getSelection().toString()');
   await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...points.end});
   await settle();
+  return {during,after:await cdp.evaluate('window.getSelection().toString()')};
+}
+async function runProposalDragTests() {
+  const before=['ORIGINAL assumptions.','ORIGINAL equation.','ORIGINAL value.','ORIGINAL proof.','ORIGINAL conclusion.'].join('\n')+'\n';
+  const lines=['Let $X$ and $Y$ be normed spaces. For $t$ sufficiently close to $s$, consider the following difference quotient on the open set $U$.',
+    '\\begin{displaymath}','  Q(t) = \\frac{f(t)}{g(t)}','\\end{displaymath}','The limit exists.'];
+  const draft=lines.join('\n');
+  for(const width of [620,1200])for(const mode of ['unified','sideBySide']){
+    const label=width+'px '+mode;
+    const begin=async()=>{
+      const next=singleLineFixture(before,draft+'\n','analysis/estimates.tex');
+      Object.assign(next.files[0].hunks[0],{oldLines:lines.length,newLines:lines.length});
+      await freshOpeningFixture(width,mode==='unified',next);await revealOpeningChange();
+    };
+    const unchanged=async()=>assert.equal(await cdp.evaluate('window.__messages.some(m=>["editPending","editAndAccept","decide","ignoreEdited","decideFile"].includes(m.type))'),false);
+    await runTest(label+': drag a wrapped proposal across its action row in either direction without selecting controls or adjacent source',async()=>{
+      const selector='.code-side.right.added .code-text';
+      await begin();
+      for(const reverse of [false,true]){
+        // Switch sides on the same document before dragging back up the proposal.
+        if(reverse){
+          const original=await dragOriginal(0,0,1);
+          for(const value of [original.during,original.after]){
+            assert.match(value,/ORIGINAL assumptions\./);
+            assert.doesNotMatch(value,/Let |Accept|Ignore|TeX|PDF|[⋯…]/);
+          }
+          assert.deepEqual(await clipboardEvent('copy','','body'),{text:'ORIGINAL assumptions.\nORIGINAL equation.',prevented:true});
+        }
+        const selection=await dragCode(selector,0,0,lines.length-1,null,reverse);
+        if(!reverse)await screenshot('proposal-selection-'+mode+'-'+width);
+        for(const value of [selection.during,selection.after]){
+          assert.doesNotMatch(value,/Accept|Ignore|TeX|PDF|ORIGINAL|Unchanged|[⋯…0-9+−-]/);
+          assert.ok(value.includes('\\begin{displaymath}')&&value.includes('\\end{displaymath}'));
+        }
+        assert.equal(await editSnapshot(),null);
+        assert.deepEqual(await clipboardEvent('copy','','body'),{text:draft,prevented:true});
+        await unchanged();
+      }
+      await clickReviewSurface('button[data-hunk="direct"].button-accept');
+      assert.ok(await cdp.evaluate('window.__messages.some(m=>m.type==="decide"&&m.hunkId==="direct"&&m.decision==="accepted")'));
+    });
+    await runTest(label+': native editor drag stays in its own block and the selected text is editable',async()=>{
+      await begin();await openEdit('direct');
+      await dragCode('.pending-editor .code-text',0,4,0,draft.length,false,32);
+      const editor=await editSnapshot();
+      assert.equal(editor.draft,draft);
+      assert.deepEqual(editor.selection,[4,draft.length]);
+      assert.deepEqual(await clipboardEvent('copy'),{text:draft.slice(4),prevented:true});
+      await cdp.send('Input.insertText',{text:'$X$ be a normed space.'});await settle();
+      assert.equal((await editSnapshot()).draft,'Let $X$ be a normed space.');
+      await unchanged();await editorKey('Escape');
+    });
+  }
 }
 async function runClipboardTests(width) {
   const begin=async(mode,before='Old first.\nOld second.\n',after='New first.\nNew second.\n')=>{
@@ -1128,7 +1191,10 @@ async function runEditorTests(width) {
     await resetFixture(width);
   });
   await runTest(width + 'px: inline Accept correlates acknowledgements, keeps failed drafts, and applies the edited block', async () => {
+    await cdp.evaluate('window.__otherAccept=document.querySelector(\'button[data-hunk="delete"].button-accept\');void 0');
     await openEdit('grow');
+    assert.ok(await cdp.evaluate('window.__otherAccept.isConnected && window.__otherAccept.disabled'),
+      'Opening a multiline draft keeps unrelated controls in place and locks them');
     const draft = 'Edited proposal <svg onload="window.__xss=92">literal</svg>.\nA second revised line.\n';
     await writeDraft(draft);
     await editorKey('Enter',{ctrlKey:true});
@@ -1143,6 +1209,8 @@ async function runEditorTests(width) {
     await cdp.evaluate("window.__setReview({...window.__review,busy:false})"); await settle();
     const error = 'Accept failed <img src=x onerror="window.__xss=93">.';
     await editAck(message,{success:false,error});
+    assert.ok(await cdp.evaluate('window.__otherAccept.isConnected && window.__otherAccept.disabled'),
+      'A failed save keeps unrelated controls in place and locked during the retry');
     let editor = await editSnapshot();
     assert.equal(editor.draft,draft); assert.equal(editor.error,error); assert.equal(editor.readOnly,false); assert.equal(editor.acceptDisabled,false); assert.equal(editor.focused,'edit:draft');
     assert.equal(await cdp.evaluate('window.__review.files[0].hunks[0].after'),fixture.files[0].hunks[0].after,'Failed acceptance retains original proposal');
@@ -1158,6 +1226,10 @@ async function runEditorTests(width) {
     await editAck(retry,{success:true,revision:'browser-edited-v2',changed:true});
     assert.equal(await editSnapshot(),null,'Only matching successful acknowledgement closes the editor');
     assert.equal(await cdp.evaluate('document.activeElement.dataset.editHunk'),'delete','Focus advances to the next pending block');
+    // The accepted text changed the following line numbers, so the control may have been replaced.
+    assert.ok(await cdp.evaluate('document.querySelector(\'button[data-hunk="delete"].button-accept:enabled\')!==null'),
+      'The next change is enabled after the edited Accept');
+    await cdp.evaluate('delete window.__otherAccept');
     assert.equal(await cdp.evaluate('window.__savedState.editing'),null);
     assert.equal(await cdp.evaluate('window.__review.files[0].hunks[0].decision'),'accepted');
     assert.ok((await originalProjection()).includes(draft.trimEnd()),'The accepted edited text appears in the original projection');
@@ -1193,35 +1265,154 @@ async function clickProposalColumn(id,row,column) {
   await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
 }
 async function runFindTests(width) {
-  const findTwice = text => cdp.evaluate('(' + function(query) {
-    // Start at the top of the preview even when the draft has keyboard focus.
-    const heading = document.querySelector('.pane-filename');
-    heading.tabIndex = -1;
-    heading.focus();
-    const selection = window.getSelection();
-    selection.collapse(document.body, 0);
-    return [window.find(query, false, false, false), window.find(query, false, false, false)];
-  }.toString() + ')(' + JSON.stringify(text) + ')');
-  for (const mode of ['sideBySide', 'unified']) {
-    await runTest(width + 'px ' + mode + ': find matches each proposal and live draft only once', async () => {
+  const input='document.getElementById("rr-find-input")';
+  const active='[...(CSS.highlights.get("rr-current") || [])]';
+  async function expectCount(expected) {
+    const value=()=>cdp.evaluate('document.getElementById("rr-find-count").textContent.trim()');
+    const deadline=Date.now()+3000;
+    while (await value()!==expected && Date.now()<deadline) await settle();
+    assert.equal(await value(),expected);
+  }
+  async function search(text,expected) {
+    await cdp.evaluate(input+'.focus();'+input+'.select()');
+    await cdp.send('Input.insertText',{text});
+    await expectCount(expected);
+  }
+  async function captureBar(name) {
+    const clip=await cdp.evaluate('('+(()=>{
+      const box=document.querySelector('.rr-find').getBoundingClientRect();
+      const x=Math.max(0,Math.floor(box.left)-16),y=Math.max(0,Math.floor(box.top)-16);
+      return {x,y,width:Math.min(innerWidth,Math.ceil(box.right)+16)-x,
+        height:Math.min(innerHeight,Math.ceil(box.bottom)+6)-y,scale:1};
+    }).toString()+')()');
+    await screenshot(name);
+    const image=await cdp.send('Page.captureScreenshot',{format:'png',clip,captureBeyondViewport:false});
+    await fs.writeFile(path.join(runDir,name+'-bar.png'),Buffer.from(image.data,'base64'));
+  }
+  for (const mode of ['sideBySide','unified']) {
+    const label=width+'px '+mode;
+    await runTest(label+': Find navigates visible source, crosses inline highlights and supports match options',async()=>{
       await resetFixture(width);
-      if ((await unifiedSnapshot()).unified !== (mode === 'unified')) await toggleLayout();
-      const single = singleLineFixture('Old sentence.\n', 'One searchneedle.\n');
-      await cdp.evaluate('window.__setReview(' + JSON.stringify(single) + ')');
-      await settle();
-      assert.deepEqual(await findTwice('searchneedle'), [true, false], 'One hit on an editable single-line proposal');
-
+      if ((await unifiedSnapshot()).unified !== (mode==='unified')) await toggleLayout();
+      const paper=liveHighlightFixture('We compare gradient bounds.\n','We compare gradient and subgradient bounds.\n',
+        'analysis/estimates.tex','\\section{Local estimates}\n\nLet $U$ be a convex open set.\n\n',
+        '\nThe main estimate follows by integration.\n\\begin{equation}\n  f(y)-f(x) = \\int_0^1 Df(x+t(y-x))(y-x)\\,dt.\n\\end{equation}\n');
+      for (const side of ['before','after']) paper.files[0][side]=paper.files[0][side].split('# Unchanged context')[0];
+      await cdp.evaluate('window.__setReview('+JSON.stringify(paper)+')');await settle();
+      await nativeEditorKey('f',2);
+      assert.ok(await cdp.evaluate('!document.querySelector(".rr-find").hidden && document.activeElement==='+input));
+      assert.ok(await cdp.evaluate('[...document.querySelectorAll(".rr-find button,#rr-find-input")].every(node=>{const b=node.getBoundingClientRect();return b.width>0&&b.left>=0&&b.right<=innerWidth&&b.top>=0&&b.bottom<=innerHeight})'));
+      if (mode==='unified' && width===1200) {
+        await nativeEditorKey('Backspace');await expectCount('');
+        await captureBar('find-empty');
+      }
+      assert.ok(await cdp.evaluate('('+(()=>{
+        // Model VS Code's forwarding listener. Workbench commands must bubble.
+        const forwarded=[];
+        function record(event) { forwarded.push(event.key); }
+        window.addEventListener('keydown',record);
+        for (const key of ['c','p']) document.activeElement.dispatchEvent(
+          new KeyboardEvent('keydown',{key,ctrlKey:true,bubbles:true,cancelable:true}));
+        window.removeEventListener('keydown',record);
+        return forwarded.join('')==='p';
+      }).toString()+')()'));
+      await search('gradient','1 of 3');
+      await nativeEditorKey('Enter');await expectCount('2 of 3');
+      if (mode==='unified') {
+        await captureBar('find-'+width);
+        if (width===1200) {
+          const light={'editor-background':'#fff','editor-foreground':'#24292f','sideBar-background':'#f6f8fa',
+            'editorWidget-background':'#f6f8fa','editorWidget-border':'#ccd1d8','input-background':'#fff','input-foreground':'#24292f',
+            'panel-border':'#ccd1d8','descriptionForeground':'#57606a','foreground':'#24292f','focusBorder':'#0078d4'};
+          const theme=(enable)=>cdp.evaluate('('+function(colors,active) {
+            document.body.classList.toggle('vscode-light',active);
+            for (const [key,color] of Object.entries(colors)) document.documentElement.style.setProperty('--vscode-'+key,active?color:'');
+          }.toString()+')('+JSON.stringify(light)+','+enable+')');
+          try {await theme(true);await settle();await captureBar('find-light-'+width);}
+          finally {await theme(false);await settle();}
+        }
+      }
+      if (width===620) {
+        for (const size of [845,700,360,310,width]) {
+          await cdp.send('Emulation.setDeviceMetricsOverride',{width:size,height:850,deviceScaleFactor:1,mobile:false});
+          await settle();
+          const fits=await cdp.evaluate('('+(()=>{
+            const bar=document.querySelector('.rr-find').getBoundingClientRect();
+            const field=document.getElementById('rr-find-input').getBoundingClientRect();
+            return field.width>50 && bar.left>=0 && bar.right<=innerWidth &&
+              [...document.querySelectorAll('.rr-find button')].every(node=>node.getBoundingClientRect().right<=bar.right) &&
+              [...document.querySelectorAll('.comparison-header button')].every(node=>{
+                const rect=node.getBoundingClientRect();
+                return rect.right<=bar.left || rect.top>=bar.bottom;
+              });
+          }).toString()+')()');
+          if (!fits || size===360 || size===700) await captureBar('find-'+mode+'-'+size);
+          assert.ok(fits,'Find and header actions fit at '+size+'px');
+        }
+      }
+      await nativeEditorKey('Enter',8);await expectCount('1 of 3');
+      await nativeEditorKey('F3',8);await expectCount('3 of 3');
+      await nativeEditorKey('F3');await expectCount('1 of 3');
+      await clickReviewSurface('#rr-find-prev');await expectCount('3 of 3');
+      await clickReviewSurface('#rr-find-next');await expectCount('1 of 3');
+      await clickReviewSurface('#rr-find-word');await expectCount('1 of 2');
+      assert.equal(await cdp.evaluate('document.getElementById("rr-find-word").getAttribute("aria-pressed")'),'true');
+      await search('Gradient','1 of 2');
+      await clickReviewSurface('#rr-find-case');await expectCount('No results');
+      if (mode==='unified' && width===1200) await captureBar('find-missing');
+      assert.equal(await cdp.evaluate('document.getElementById("rr-find-case").getAttribute("aria-pressed")'),'true');
+      assert.equal(await cdp.evaluate(active+'.length'),0);
+      assert.ok(await cdp.evaluate('document.getElementById("rr-find-prev").disabled && document.getElementById("rr-find-next").disabled'));
+      await clickReviewSurface('#rr-find-case');await expectCount('1 of 2');
+      await clickReviewSurface('#rr-find-word');await expectCount('1 of 3');
+      await search('gradient and','1 of 1');
+      assert.deepEqual(await cdp.evaluate(active+'.map(r=>[r.toString(),r.startContainer!==r.endContainer])'),[['gradient and',true]]);
+      await search('main estimate',mode==='unified'?'1 of 1':'1 of 2');
+      await clickReviewSurface('#rr-find-close');
+      assert.ok(await cdp.evaluate('document.querySelector(".rr-find").hidden'));
+      assert.equal(await cdp.evaluate(active+'.length'),0);
+    });
+    await runTest(label+': Cmd+F searches an unsaved multiline draft exactly once and Escape preserves its selection',async()=>{
       await resetFixture(width);
-      if ((await unifiedSnapshot()).unified !== (mode === 'unified')) await toggleLayout();
+      if ((await unifiedSnapshot()).unified !== (mode==='unified')) await toggleLayout();
       await openEdit('grow');
-      await writeDraft('Line one.\nDraft searchneedle.');
-      assert.deepEqual(await findTwice('searchneedle'), [true, false], 'One hit on the current multiline draft');
-      assert.equal((await editSnapshot()).draft, 'Line one.\nDraft searchneedle.');
-      assert.equal(await cdp.evaluate('window.__messages.some(message => message.type === "editPending")'), false);
-      await cdp.evaluate('document.querySelector(".pending-editor textarea").focus()');
-      await editorKey('Escape');
+      const draft='Line one.\nDraft searchneedle.';
+      await writeDraft(draft);
+      await cdp.evaluate('document.querySelector(".pending-editor textarea").setSelectionRange(1,5)');
+      await nativeEditorKey('f',4);
+      assert.ok(await cdp.evaluate('document.activeElement==='+input));
+      assert.equal(await cdp.evaluate(input+'.value'),draft.slice(1,5));
+      await search('searchneedle','1 of 1');
+      assert.ok(await cdp.evaluate(active+'[0].startContainer.parentElement.closest(".pending-editor")!==null'));
+      await nativeEditorKey('Escape');
+      assert.ok(await cdp.evaluate('document.querySelector(".rr-find").hidden'));
+      const editor=await editSnapshot();
+      assert.equal(editor.draft,draft);assert.deepEqual(editor.selection,[1,5]);
+      assert.equal(editor.focused,'edit:draft');
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>["editPending","editAndAccept","ignoreEdited","decide"].includes(m.type))'),false);
+      await nativeEditorKey('Escape');
     });
   }
+  if (width===1200) await runTest('Find via title action reaches distant results and updates after a new render',async()=>{
+    await resetFixture(width);
+    if (!(await unifiedSnapshot()).unified) await toggleLayout();
+    const paper=liveHighlightFixture('start\n','end\n','analysis/find.tex','', '일치 \\sum{x}\n'.repeat(1700));
+    await cdp.evaluate('window.__setReview('+JSON.stringify(paper)+')');await settle();
+    await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:{type:"showFind"}}))');
+    assert.ok(await cdp.evaluate('document.activeElement==='+input));
+    await search('일치 \\sum{x}','1 of 1700');
+    await nativeEditorKey('F3',8);await expectCount('1700 of 1700');
+    assert.ok(await cdp.evaluate('('+(()=>{
+      const rect=[...CSS.highlights.get('rr-current')][0].getBoundingClientRect();
+      const area=document.querySelector('[data-scroll-area]').getBoundingClientRect();
+      return rect.top>=area.top && rect.bottom<=area.bottom;
+    }).toString()+')()'));
+    const next=liveHighlightFixture('start\n','end\n','analysis/find.tex','','일치 \\sum{x}\n');
+    await cdp.evaluate('window.__setReview('+JSON.stringify(next)+')');await settle();
+    await expectCount('1 of 1');
+    assert.equal(await cdp.evaluate(active+'[0].toString()'),'일치 \\sum{x}');
+    await nativeEditorKey('Escape');
+  });
 }
 
 async function runEditorExitTests(width) {
@@ -3836,7 +4027,35 @@ async function runDecisionPerformanceTests() {
     await openEdit('perf-2','click');
     assert.equal((await editSnapshot())?.draft,live.expected,'Cached input opens the current pending proposal with a real click');
     assert.equal(live.message.type,'openTargetLine');assert.equal(live.message.revision,live.revision,'Cached navigation sends the latest revision');
-    await editorKey('Escape');
+    const edit=await cdp.evaluate('('+(()=>{
+      const area=document.querySelector('.pending-editor textarea');
+      const blocks=[...document.querySelectorAll('[data-overview-hunk]')];
+      const start=performance.now();
+      document.querySelector('.pending-editor-actions .button-accept').click();
+      const posted=performance.now(), message=window.__messages.at(-1);
+      const locked=area.isConnected && area.readOnly && document.querySelector('.pending-editor-actions .button-accept').disabled;
+      const revision=window.__review.revision+'-edited';
+      const ackStart=performance.now();
+      window.dispatchEvent(new MessageEvent('message',{data:{...message,type:'editResult',success:true,changed:true,revision}}));
+      const ackMs=performance.now()-ackStart, awaiting=area.isConnected && area.readOnly;
+      const next=structuredClone(window.__review),file=next.files[0],changed=file.hunks[2];
+      const oldEnd=changed.end, delta=changed.after.length-changed.before.length;
+      file.before=file.before.slice(0,changed.start)+changed.after+file.before.slice(oldEnd);
+      changed.before=changed.after;changed.end+=delta;changed.decision='accepted';
+      for(const h of file.hunks) if(h!==changed && h.start>=oldEnd){h.start+=delta;h.end+=delta;}
+      next.revision=revision;next.rawRevision=revision;
+      const stateStart=performance.now();window.__setReview(next);
+      return {decision:message.type,clickToPostMs:posted-start,ackMs,stateRenderMs:performance.now()-stateStart,
+        locked,awaiting,retainedHunks:blocks.filter(n=>n.isConnected).length,
+        pending:document.querySelectorAll('.hunk-pending .button-accept:enabled').length};
+    }).toString()+')()');
+    assert.equal(edit.decision,'editAndAccept');
+    assert.equal(edit.pending,197);
+    if (!process.env.RR_UI_BASELINE_SCRIPT) {
+      assert.ok(edit.locked && edit.awaiting,'Keep the submitted editor locked until its confirmed state arrives');
+      assert.equal(edit.retainedHunks,199,'Edited Accept preserves unrelated blocks');
+    }
+    measures.push({layout:mode,...edit});
     return measures.filter(x=>x.layout===mode);
   });
   await fs.writeFile(path.join(runDir,'decision-performance.json'),JSON.stringify(measures,null,2));
@@ -3849,8 +4068,14 @@ async function runPdfReviewTests(width) {
   const event = async (message, reuseStart=false) => {await cdp.evaluate('(() => {const m='+JSON.stringify(message)+';'+(reuseStart?'m.progress.startedAt=window.__pdfStarted;':'')+'window.dispatchEvent(new MessageEvent("message",{data:m}));})()');await settle();};
   const set = async (review, extra={}) => {await event({type:'pdfGenerationProgress',progress:null});await cdp.evaluate('window.__setReview({...structuredClone(window.__fixture),...'+JSON.stringify(extra)+',pdfReview:'+JSON.stringify(review)+'})');await settle();};
   const click = async selector => {await cdp.evaluate('document.querySelector('+JSON.stringify(selector)+')?.click()');await settle();};
-  const sent = () => cdp.evaluate('window.__messages.filter(message=>/^(generateReviewPdf|importPdfReview|regenerateReviewPdf|applyPdfReview|openPdfReview)$/.test(message.type))');
+  const sent = () => cdp.evaluate('window.__messages.filter(message=>/^(generateReviewPdf|cancelReviewPdf|copyPdfBuildLog|importPdfReview|regenerateReviewPdf|applyPdfReview|openPdfReview)$/.test(message.type))');
   const labels = () => cdp.evaluate('[...document.querySelectorAll(".pdf-review-generate,.pdf-review-import")].map(node=>node.textContent)');
+  async function capturePdfBar(name) {
+    const box=await cdp.evaluate('document.querySelector(".pdf-review-bar").getBoundingClientRect().toJSON()');
+    const clip={x:0,y:Math.floor(box.top),width,height:Math.ceil(box.height),scale:1};
+    const image=await cdp.send('Page.captureScreenshot',{format:'png',clip,captureBeyondViewport:false});
+    await fs.writeFile(path.join(runDir,name+'.png'),Buffer.from(image.data,'base64'));
+  }
   for (const mode of ['unified','sideBySide']) {
     await resetFixture(width);if((await unifiedSnapshot()).unified!==(mode==='unified'))await toggleLayout();
     await runTest(width+'px '+mode+': separate PDF buttons generate without applying proposals or offering a missing-file import',async()=>{
@@ -3906,6 +4131,121 @@ async function runPdfReviewTests(width) {
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-generate").disabled'),false);
       assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'importPdfReview',revision:fixture.revision}]);
     });
+    await runTest(width+'px '+mode+': only the current cancellable PDF build accepts a stop request, even while busy',async()=>{
+      const cancel='document.querySelector(".pdf-review-cancel")';
+      const progress={stage:'diffing',buildId:'build-1',cancellable:true,startedAt:Date.now()-181000,message:'Generating the marked-up LaTeX comparison…'};
+      await set(pdf);await cdp.evaluate('window.__messages=[]');
+      await click('.pdf-review-generate');
+      assert.ok(await cdp.evaluate(cancel+'.hidden'),'Build confirmation has no running job to stop');
+      await event({type:'pdfGenerationProgress',progress});
+      await event({type:'busy',busy:true});
+      assert.ok(await cdp.evaluate('!'+cancel+'.disabled && !'+cancel+'.hidden'));
+      assert.ok(await cdp.evaluate('[...document.querySelectorAll(".pdf-review-controls button:not(.pdf-review-cancel),.file-actions button")].every(b=>b.disabled)'));
+      await screenshot('pdf-cancel-'+mode+'-'+width);
+      if (mode==='unified' && width===620) await capturePdfBar('pdf-cancel-bar');
+      await cdp.evaluate('window.__setReview({...window.__review,busy:true})');await settle();
+      assert.ok(await cdp.evaluate('!'+cancel+'.disabled'));
+      if (mode==='unified') {
+        await cdp.evaluate(cancel+'.focus()');
+        await nativeEditorKey('Enter');
+      } else await clickReviewSurface('.pdf-review-cancel');
+      await event({type:'pdfGenerationProgress',progress});
+      await click('.pdf-review-cancel');
+      assert.ok(await cdp.evaluate(cancel+'.disabled && '+cancel+'.textContent==="Cancelling…"'));
+      assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'cancelReviewPdf',buildId:progress.buildId}]);
+      await event({type:'pdfGenerationProgress',progress:{...progress,stage:'cancelling',cancellable:false,message:'Cancelling PDF generation…'}});
+      assert.ok(await cdp.evaluate(cancel+'.disabled && !'+cancel+'.hidden'));
+      await event({type:'pdfGenerationResult',outcome:'cancelled'});
+      await set({...pdf,available:true});
+      assert.ok(await cdp.evaluate(cancel+'.hidden && document.activeElement===document.querySelector(".pdf-review-generate")'));
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status").textContent'),'PDF generation cancelled.');
+      await click('.pdf-review-generate');
+      await event({type:'pdfGenerationProgress',progress:{...progress,buildId:'build-2',stage:'compiling'}});
+      assert.ok(await cdp.evaluate('!'+cancel+'.disabled && !'+cancel+'.hidden'));
+      await event({type:'pdfGenerationProgress',progress:{...progress,buildId:'build-2',stage:'saving',cancellable:false}});
+      await click('.pdf-review-cancel');
+      assert.ok(await cdp.evaluate(cancel+'.hidden && '+cancel+'.disabled'));
+      assert.equal((await sent()).filter(m=>m.type==='cancelReviewPdf').length,1);
+      await event({type:'pdfGenerationResult',outcome:'created'});
+    });
+    const logHidden=()=>cdp.evaluate('[...document.querySelectorAll(".pdf-log-toggle,.pdf-log-copy,.pdf-log-output")].every(n=>!n.getClientRects().length)');
+    await runTest(width+'px '+mode+': only a failed compilation can expose the PDF log controls',async()=>{
+      await set({...pdf,available:true});await click('.pdf-review-generate');
+      assert.ok(await logHidden());
+      await event({type:'pdfGenerationProgress',progress:{stage:'compiling',startedAt:Date.now(),message:'Compiling…',buildId:'running',cancellable:true}});
+      assert.ok(await logHidden());
+      for(const stage of ['confirming','preparing','diffing','annotating','saving','cancelling','generic',undefined,'compiling']){
+        const outcomes=stage==='compiling'?['cancelled','created']:['failed'];
+        for(const outcome of outcomes){
+          await event({type:'pdfGenerationResult',outcome,stage,buildId:'other',error:'Build message',log:'Diagnostic text'});
+          assert.ok(await logHidden(),outcome+' during '+stage+' exposes no log controls');
+        }
+      }
+    });
+    await runTest(width+'px '+mode+': compilation failure shows a selectable log and scoped copy feedback until retry',async()=>{
+      const error='pdflatex could not build the review PDF. review.tex:42: Undefined control sequence.';
+      const buildId='failed-3', log='[0.0s] Checking request and source…\n<img src=x onerror=window.__xss=99>\n'+
+        '[0.1s] Copying LaTeX sources and dependencies…\n[0.2s] Generating the marked-up LaTeX comparison…\n'+
+        '[0.8s] Checking the LaTeX compiler…\n[0.9s] Compiling PDF — pass 1…\n'+
+        '[0.9s] pdflatex -interaction=nonstopmode review.tex\nThis is pdfTeX, Version 3.141592653-2.6-1.40.26\n'+
+        'entering extended mode\n(./review.tex\nLaTeX2e <2024-11-01>\nDocument Class: article\n'+
+        'review.tex:42: Undefined control sequence.\nl.42 \\unknowncommand\n\n'+
+        'review.tex:42: Fatal error occurred, no output PDF file produced!\nTranscript written on review.log.\n'+
+        '[1.4s] Build failed during compiling. '+error;
+      await set({...pdf,available:true});await cdp.evaluate('window.__messages=[]');
+      await click('.pdf-review-generate');
+      await event({type:'pdfGenerationResult',outcome:'failed',stage:'compiling',buildId,error,log});
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status strong").textContent'),'LaTeX compilation failed');
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-build-error").textContent'),error);
+      await set({...pdf,available:true,error:'Existing PDF is no longer valid.'});
+      assert.ok(await cdp.evaluate('!document.querySelector(".pdf-review-error").hidden && !document.querySelector(".pdf-generation-status").hidden'));
+      await set({...pdf,available:true,error});
+      assert.ok(await cdp.evaluate('document.querySelector(".pdf-review-error").hidden && !document.querySelector(".pdf-generation-status").hidden'));
+      const copyVisible=()=>cdp.evaluate('!!document.querySelector(".pdf-log-copy")?.getClientRects().length');
+      assert.ok(await cdp.evaluate('('+(()=>{
+        const button=document.querySelector('.pdf-review-import + .pdf-log-toggle');
+        if (!button || button.disabled || button.textContent.trim()!=='Show log' || button.getAttribute('aria-expanded')!=='false') return false;
+        const left=button.previousElementSibling.getBoundingClientRect(),right=button.getBoundingClientRect();
+        return right.width>0 && right.left>=left.right && right.right<=innerWidth &&
+          Math.abs(left.top+left.height/2-right.top-right.height/2)<1 &&
+          !document.querySelector('.pdf-log-output')?.getClientRects().length;
+      }).toString()+')()'),'Show log immediately follows Import on the same toolbar row');
+      assert.equal(await copyVisible(),false);
+      if (mode==='unified' && width===620) await capturePdfBar('pdf-log-collapsed-bar');
+      await screenshot('pdf-log-collapsed-'+mode+'-'+width);
+      await clickReviewSurface('.pdf-log-toggle');
+      assert.ok(await copyVisible());
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-log-output").textContent'),log);
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-log-output img")'),null);
+      assert.ok(await cdp.evaluate('(()=>{const p=document.querySelector(".pdf-log-output");return Math.abs(p.scrollHeight-p.clientHeight-p.scrollTop)<=1;})()'));
+      if (mode==='unified' && width===620) await capturePdfBar('pdf-log-bar');
+      await cdp.evaluate('document.querySelector(".pdf-log-output").scrollTop=27');await settle();
+      await click('.pdf-log-toggle');await click('.pdf-log-toggle');
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-log-output").scrollTop'),27);
+      await set({...pdf,available:true});
+      assert.ok(await cdp.evaluate('document.querySelector(".pdf-log-toggle").getAttribute("aria-expanded")==="true"'));
+      assert.equal(await cdp.evaluate('document.querySelector(".pdf-log-output").scrollTop'),27);
+      assert.ok(await cdp.evaluate('(()=>{const p=document.querySelector(".pdf-log-output"),b=p.getBoundingClientRect();return p.scrollHeight>p.clientHeight&&b.left>=0&&b.right<=innerWidth&&b.bottom<=document.querySelector("[data-scroll-area]").getBoundingClientRect().top;})()'));
+      await screenshot('pdf-log-expanded-'+mode+'-'+width);
+      await cdp.evaluate('document.querySelector(".pdf-log-output").focus()');
+      assert.deepEqual(await clipboardShortcut('a','ctrlKey','.pdf-log-output'),{forwarded:false,prevented:true});
+      assert.deepEqual(await clipboardShortcut('c','metaKey','.pdf-log-output'),{forwarded:false,prevented:false});
+      assert.deepEqual(await clipboardEvent('copy','','.pdf-log-output'),{text:log,prevented:true});
+      await click('.pdf-log-copy');await click('.pdf-log-copy');
+      assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'copyPdfBuildLog',buildId}]);
+      const feedback=()=>cdp.evaluate('document.querySelector(".pdf-log-feedback").textContent');
+      await event({type:'pdfBuildLogCopied',buildId:'stale',ok:true});assert.equal(await feedback(),'Copying…');
+      await event({type:'pdfBuildLogCopied',buildId,ok:false});assert.match(await feedback(),/Copy failed/);
+      await click('.pdf-log-copy');
+      await event({type:'pdfBuildLogCopied',buildId,ok:true});assert.equal(await feedback(),'Copied');
+      await click('.pdf-log-toggle');assert.ok(await cdp.evaluate('!document.querySelector(".pdf-log-output")?.getClientRects().length'));
+      assert.equal(await copyVisible(),false);
+      await click('.pdf-review-generate');assert.ok(await logHidden(),'Retry clears the prior log');
+      await event({type:'pdfGenerationResult',outcome:'failed',stage:'compiling',buildId:'failed-4',error});
+      await click('.pdf-log-toggle');assert.equal(await cdp.evaluate('document.querySelector(".pdf-log-output").textContent'),error);
+      await set(pdf);await click('.pdf-review-generate');
+      await event({type:'pdfGenerationResult',outcome:'cancelled'});
+    });
     await runTest(width+'px '+mode+': cancellation and build failures stop the spinner and allow retry without losing the existing PDF',async()=>{
       for(const outcome of ['cancelled','failed']){
         await set({...pdf,available:true});await cdp.evaluate('window.__messages=[]');
@@ -3916,7 +4256,7 @@ async function runPdfReviewTests(width) {
         await set({...pdf,available:true,...(outcome==='failed'?{error:'Compiler failed. <img src=x onerror=window.__xss=99>'}:{})});
         assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-spinner").hidden'),true);
         if (outcome === 'failed') {
-          assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status").hidden'),true);
+          assert.equal(await cdp.evaluate('document.querySelector(".pdf-build-error").textContent'),'Compiler failed.');
           assert.match(await cdp.evaluate('document.querySelector(".pdf-review-error").textContent'),/Compiler failed/);
           assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-summary")'),null);
         } else {
@@ -4459,6 +4799,7 @@ async function main() {
   console.log('Browser: ' + executable); console.log('Artifacts: ' + runDir);
   await startBrowser(executable, url);
   if (process.env.RR_UI_TEST_GROUP === 'clipboard') {
+    await runProposalDragTests();
     for (const width of [1200,620]) await runClipboardTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'overview') {
     for (const width of [1200,620]) {await resetFixture(width);if((await unifiedSnapshot()).unified)await toggleLayout();await runNavigationTests(width);await runCoveredOverviewTests(width);}
@@ -4505,6 +4846,7 @@ async function main() {
   } else if (process.env.RR_UI_TEST_GROUP === 'multicursor') {
     for (const width of [1600, 620]) {await runMulticursorTests(width);await runEditorDecisionTests(width);}
   } else {
+    await runProposalDragTests();
     for (const width of [1200,620]) await runClipboardTests(width);
     for (const width of [1200,620]) {await runRetainedLayoutTests(width);await runCoveredOverviewTests(width);}
     for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}

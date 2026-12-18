@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import {
   computeHunks,
   computeInlineChanges,
+  computeFileInlineChanges,
+  type TexInlineCache,
   validateRequestFile,
   renderAccepted,
   requestFingerprint,
@@ -322,6 +324,49 @@ test('intraline work limits fall back to whole changed text without losing conte
   ]);
 });
 
+
+test('TeX previews reuse exact pending pairs after Accept and invalidate changed display text', () => {
+  const file = make('old term\ncontext\nf(x) = y\n', 'new term\nextra\ncontext\nf(x) = z\n');
+  const cache: TexInlineCache = new Map();
+  const hunks = computeHunks(file), first = hunks[0]!, second = hunks[1]!;
+  const initial = computeFileInlineChanges(file, hunks, {}, 1000, cache);
+  const accepted = computeFileInlineChanges(file, hunks, {[first.id]: 'accepted'}, 1000, cache);
+  assert.equal(accepted.has(first.id), false);
+  assert.equal(cache.has(first.id), false);
+  assert.strictEqual(accepted.get(second.id), initial.get(second.id));
+  const undo = computeFileInlineChanges(file, hunks, {}, 1000, cache);
+  assert.deepEqual(undo, initial);
+  const edited = {...second, before: 'f(x) = t\n'};
+  const refreshed = computeFileInlineChanges(file, [edited], {}, 1000, cache);
+  assert.deepEqual(refreshed, computeFileInlineChanges(file, [edited], {}, 1000));
+  const displayed = {...edited, displayAfter: 'f(x) = w'};
+  const changed = computeFileInlineChanges(file, [displayed], {}, 1000, cache);
+  assert.deepEqual(changed, computeFileInlineChanges(file, [displayed], {}, 1000));
+});
+
+test('TeX preview cache retries whole-line fallbacks and skips stateful languages', () => {
+  const file = make('f(x) = y\n', 'f(x) = z\n'), hunks = computeHunks(file);
+  const cache: TexInlineCache = new Map();
+  const fallback = computeFileInlineChanges(file, hunks, {}, 0, cache);
+  assert.equal(cache.size, 0);
+  const retry = computeFileInlineChanges(file, hunks, {}, 1000, cache);
+  assert.notDeepEqual(retry, fallback);
+  assert.equal(cache.size, 1);
+  const python = {...file, path: 'sample.py'};
+  assert.deepEqual(computeFileInlineChanges(python, hunks, {}, 1000, cache),
+    computeFileInlineChanges(python, hunks, {}, 1000));
+  assert.equal(cache.size, 0);
+});
+
+test('oversized TeX blocks retain their full preview without occupying the cache', () => {
+  const cache: TexInlineCache = new Map();
+  for (const after of ['x'.repeat(300_000), '\n'.repeat(5000)]) {
+    const file = make('', after), hunks = computeHunks(file);
+    const rows = computeFileInlineChanges(file, hunks, {}, 1000, cache);
+    assert.equal(rows.get(hunks[0]!.id)!.length, hunks[0]!.newLines);
+    assert.equal(cache.size, 0);
+  }
+});
 
 function texHighlights(before: string, after: string, oldChanged: string[], newChanged: string[], targetPath = 'paper.tex') {
   const input = {before, after}, snapshot = {...input};

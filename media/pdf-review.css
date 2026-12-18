@@ -64,16 +64,31 @@ button:hover:not(:disabled){filter:brightness(1.12)}button:disabled{opacity:.5;c
 @media(forced-colors:active){.fit-nav button[aria-pressed="true"]{outline:2px solid Highlight}}
 .error-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 12px;flex:0 0 auto;background:var(--vscode-inputValidation-errorBackground,#4b2525);color:var(--vscode-errorForeground,#f48771)}#error-message{flex:1;min-width:180px;overflow-wrap:anywhere}
 .pdf-workspace{display:flex;flex:1;min-height:0}
-#pages{position:relative;flex:1;min-width:0;overflow:auto;padding:16px;overflow-anchor:none}
-/* Only the vertical axis is replaced. Wide pages still scroll horizontally. */
+#pages{
+ position:relative;flex:1;min-width:0;overflow:auto;padding:16px;overflow-anchor:none;
+ /* VS Code's inherited scrollbar color overrides Chromium's per-axis sizing. */
+ scrollbar-color:auto;scrollbar-width:auto
+}
 #pages::-webkit-scrollbar{width:0;height:12px}
 #pages::-webkit-scrollbar-thumb:horizontal{background:var(--vscode-scrollbarSlider-background,#79797966)}
 #pages::-webkit-scrollbar-thumb:horizontal:hover{background:var(--vscode-scrollbarSlider-hoverBackground,#aaa8)}
+.pdf-scrollbar{
+ display:flex;flex-direction:column;flex:0 0 15px;user-select:none;touch-action:none;
+ background:color-mix(in srgb,var(--muted) 10%,var(--bg));border-inline:1px solid var(--border)
+}
+.pdf-scrollbar button{
+ display:grid;place-items:center;flex:0 0 15px;padding:0;border:none;border-radius:0;
+ color:var(--muted);background:transparent
+}
+.pdf-scrollbar button::before{content:"";border-inline:4px solid transparent;border-bottom:5px solid currentColor}
+#scroll-down::before{transform:rotate(180deg)}
+.pdf-scrollbar button:hover:enabled{color:var(--fg);background:var(--vscode-toolbar-hoverBackground,#8883)}
+.pdf-scrollbar button:active:enabled{background:var(--vscode-toolbar-activeBackground,#8885)}
+.pdf-scrollbar button:focus-visible{outline-offset:-2px}
 .change-scrollbar{
  --added:var(--vscode-gitDecoration-addedResourceForeground,#73c991);
  --removed:var(--vscode-gitDecoration-deletedResourceForeground,#f48771);
- position:relative;flex:0 0 15px;overflow:hidden;user-select:none;touch-action:none;
- background:color-mix(in srgb,var(--muted) 10%,var(--bg));border-inline:1px solid var(--border)
+ position:relative;flex:1;min-height:0;overflow:hidden
 }
 .change-scrollbar:focus-visible{outline:1px solid var(--vscode-focusBorder,#3794ff);outline-offset:-1px}
 .change-scrollbar-thumb{position:absolute;top:0;width:100%;background:var(--vscode-scrollbarSlider-background,#79797966);border:1px solid var(--vscode-scrollbarSlider-hoverBackground,#aaa8);border-radius:2px;cursor:grab}
@@ -91,6 +106,25 @@ button:hover:not(:disabled){filter:brightness(1.12)}button:disabled{opacity:.5;c
  width:round(nearest,calc(var(--pdf-scale)*var(--page-w)),var(--pdf-pixel));
  height:round(nearest,calc(var(--pdf-scale)*var(--page-h)),var(--pdf-pixel));
 }
+.source-pdf #zoom-fit{border-radius:4px}
+.source-pdf #save-status{
+ position:fixed;z-index:10;bottom:22px;left:50%;transform:translateX(-50%);
+ width:max-content;max-width:calc(100vw - 58px);padding:7px 12px;border-radius:6px;
+ background:var(--surface);color:var(--fg);border:1px solid var(--line);box-shadow:0 2px 10px #0003;
+ pointer-events:none;overflow-wrap:anywhere
+}
+.source-pdf .pdf-page{overflow:hidden}
+.source-location{position:absolute;left:0;right:0;pointer-events:none}
+.source-location::before{
+ content:"";position:absolute;left:0;right:0;height:max(12px,calc(15px * var(--pdf-scale)));
+ transform:translateY(-75%);background:#ffcd3a4d;border-left:3px solid #e5a506
+}
+.source-location::after{
+ content:"";position:absolute;left:var(--source-x);transform:translate(-50%,-50%);
+ width:12px;height:12px;border:2px solid #db8b00;border-radius:50%;box-shadow:0 0 0 3px #ffba2644
+}
+@media(prefers-reduced-motion:no-preference){.source-location{animation:source-fade 3s ease-out forwards}}
+@keyframes source-fade{0%,70%{opacity:1}100%{opacity:0}}
 .pdf-page>canvas{display:block;width:100%;height:100%}.pdf-controls{position:absolute;inset:0;pointer-events:none}
 .pdf-control{position:absolute;pointer-events:auto;display:flex;align-items:center;justify-content:center;margin:0;padding:0;border:1px solid #a6b0ba;border-radius:0;color:#2b3847;background:#f5f7fa;font-family:Arial,sans-serif;line-height:1;overflow:hidden;white-space:nowrap}
 .pdf-control:disabled{opacity:1;color:#88919c}.pdf-control.is-selected:disabled{color:#fff}.pdf-control.accepted.is-selected{background:#1f6bb8;border-color:#1f6bb8;color:#fff}.pdf-control.ignored.is-selected{background:#61666e;border-color:#61666e;color:#fff}.pdf-control.is-unsaved{outline:1px dashed #9b7612;outline-offset:1px}

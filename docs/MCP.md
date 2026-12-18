@@ -1,6 +1,6 @@
 # Connect an agent through MCP
 
-Revision Request 1.0.3 runs a local MCP adapter over stdio. The adapter talks to the extension in an open, trusted VS Code window. An agent can read saved text and create or amend a `.rr` proposal. The original stays unchanged until a reviewer applies a change. Agent decision tools are disabled by default.
+Revision Request 1.0.6 runs a local MCP adapter over stdio. The adapter talks to the extension in an open, trusted VS Code window. An agent can read saved text and create or amend a `.rr` proposal. The original stays unchanged until a reviewer applies a change. Agent decision tools are disabled by default.
 
 ## Start here
 

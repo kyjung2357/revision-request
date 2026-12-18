@@ -79,12 +79,13 @@ function checkProposalCode(value:string):void {
 }
 
 /** Read a regular file through one handle with a hard allocation bound. */
-async function readBounded(file:string,maximum:number,description:string):Promise<Buffer> {
+async function readBounded(file:string,maximum:number,description:string,signal?:AbortSignal):Promise<Buffer> {
+  signal?.throwIfAborted();
   const handle=await fs.open(file,constants.O_RDONLY|(process.platform==='win32'?0:constants.O_NOFOLLOW));
   try {
     const stat=await handle.stat();if(!stat.isFile()||stat.size>maximum)throw new Error(description+' exceeds the PDF review size limit or is not a regular file.');
     const chunks:Buffer[]=[];let total=0;
-    while(true){const chunk=Buffer.allocUnsafe(Math.min(64*1024,maximum-total+1));const {bytesRead}=await handle.read(chunk,0,chunk.length,null);if(!bytesRead)break;total+=bytesRead;if(total>maximum)throw new Error(description+' exceeds the PDF review size limit.');chunks.push(chunk.subarray(0,bytesRead));}
+    while(true){signal?.throwIfAborted();const chunk=Buffer.allocUnsafe(Math.min(64*1024,maximum-total+1));const {bytesRead}=await handle.read(chunk,0,chunk.length,null);if(!bytesRead)break;total+=bytesRead;if(total>maximum)throw new Error(description+' exceeds the PDF review size limit.');chunks.push(chunk.subarray(0,bytesRead));}
     return Buffer.concat(chunks,total);
   } finally {await handle.close();}
 }
@@ -165,11 +166,60 @@ export function prepareReviewSources(source: string, entries: PdfReviewSourceEnt
   return {before:before+source.slice(position),after:after+source.slice(position)};
 }
 
-async function run(command: string,args: string[],cwd: string,timeout=120000,env=toolEnvironment()):Promise<{stdout:string;stderr:string}> {
-  return new Promise((resolve,reject)=>{
+type BuildContext = {signal?: AbortSignal; report: PdfCompilationProgressReporter; onLog?: (text: string) => void};
+const LOG_TAIL = 16 * 1024;
+function logTail(text: string) {
+  if (Buffer.byteLength(text) <= LOG_TAIL) return text.trimEnd();
+  return '[earlier output omitted]\n' + Buffer.from(text.slice(-LOG_TAIL)).subarray(-LOG_TAIL).toString('utf8').trimEnd();
+}
+
+// A TeX log can be arbitrarily large. Read only the end of a regular file in
+// the disposable output directory, never a symlink or a hard-linked input.
+async function logCompilerFailure(cwd: string, onLog: (text: string) => void) {
+  try {
+    const file = path.join(cwd, 'review.log');
+    const info = await fs.lstat(file);
+    if (!info.isFile() || info.nlink !== 1 || !info.size) return;
+    const handle = await fs.open(file, constants.O_RDONLY | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW));
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== info.dev || stat.ino !== info.ino) return;
+      const buffer = Buffer.alloc(Math.min(LOG_TAIL, stat.size));
+      const {bytesRead} = await handle.read(buffer, 0, buffer.length, stat.size - buffer.length);
+      onLog('[review.log]' + (stat.size > LOG_TAIL ? ' [earlier output omitted]' : '') + '\n' + buffer.toString('utf8', 0, bytesRead).trimEnd());
+    } finally { await handle.close(); }
+  } catch { /* A missing or unreadable log must not obscure the compiler error. */ }
+}
+
+async function run(command:string,args:string[],cwd:string,build:BuildContext,timeout=120000,env=toolEnvironment()):Promise<{stdout:string;stderr:string}> {
+  const {signal, onLog} = build;
+  signal?.throwIfAborted();
+  const tool = path.basename(command);
+  // Do not log snapshot paths or the comparison's stdout, which is a complete manuscript.
+  const comparison = /^latexdiff(?:-fast)?(?:\.exe)?$/i.test(tool);
+  const title = [tool, ...args.filter(arg => arg === '--version' || arg.startsWith('--math-markup='))].join(' ');
+  const started = Date.now();
+  onLog?.('[' + title + '] Started');
+  signal?.throwIfAborted();
+  return new Promise<{stdout:string;stderr:string}>((resolve,reject)=>{
     const child=spawn(command,args,{cwd,windowsHide:true,shell:false,detached:process.platform!=='win32',env,stdio:['ignore','pipe','pipe']});
     let stdout='',stderr='',size=0,settled=false,stopping:Error|undefined;
-    const finish=(error?:Error)=>{if(settled)return;settled=true;clearTimeout(timer);error?reject(error):resolve({stdout,stderr});};
+    const finish=(error?:Error)=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (onLog) {
+        const status = signal?.aborted ? 'Cancelled' : stopping?.message ??
+          (child.exitCode !== null ? 'Exit ' + child.exitCode : child.signalCode ?? error?.message ?? 'Finished');
+        onLog('[' + title + '] ' + status + ' after ' + ((Date.now()-started)/1000).toFixed(2) + ' s');
+        if (!comparison && stdout) onLog('[stdout]\n' + logTail(stdout));
+        if (stderr) onLog('[stderr]\n' + logTail(stderr));
+      }
+      if (signal?.aborted) reject(signal.reason);
+      else if (error) reject(error);
+      else resolve({stdout,stderr});
+    };
     const stop=(error:Error)=>{
       if(stopping||settled)return;stopping=error;
       if(!child.pid){finish(error);return;}
@@ -184,21 +234,41 @@ async function run(command: string,args: string[],cwd: string,timeout=120000,env
       // Resolve only on child close, after handles/pipes are closed, so the
       // caller cannot remove the snapshot while its compiler is still alive.
     };
-    const timer=setTimeout(()=>stop(new Error(command+' timed out while building the review PDF.')),timeout);
-    for(const [stream,name] of [[child.stdout,'stdout'],[child.stderr,'stderr']] as const)stream?.on('data',(chunk:Buffer)=>{if(stopping)return;size+=chunk.length;if(size>MAX_OUTPUT){stop(new Error(command+' produced too much output.'));return;}if(name==='stdout')stdout+=chunk.toString('utf8');else stderr+=chunk.toString('utf8');});
-    child.on('error',error=>finish(new Error((error as NodeJS.ErrnoException).code==='ENOENT'?'PDF review requires '+command+' on PATH. Install a LaTeX distribution with latexdiff.':command+': '+error.message)));
-    child.on('close',code=>{if(stopping)finish(stopping);else if(code===0)finish();else{const lines=(stdout+'\n'+stderr).split(/\r?\n/);const useful=lines.filter(line=>/^!|Error|error|Undefined|Missing|Fatal|not found|\.tex:\d+/.test(line));finish(new Error(command+' could not build the review PDF. '+(useful.length?useful.slice(-8):lines.slice(-10)).join('\n')));}});
+    const timer=setTimeout(()=>stop(new Error(tool+' timed out while building the review PDF.')),timeout);
+    // Like a timeout, cancellation must stop the whole process tree (including
+    // Perl/diff) and wait for close before the snapshot can be removed.
+    const abort=()=>stop(new Error('PDF generation cancelled.'));
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort',abort,{once:true});
+    for(const [stream,name] of [[child.stdout,'stdout'],[child.stderr,'stderr']] as const)stream?.on('data',(chunk:Buffer)=>{if(stopping)return;size+=chunk.length;if(size>MAX_OUTPUT){stop(new Error(tool+' produced too much output.'));return;}if(name==='stdout')stdout+=chunk.toString('utf8');else stderr+=chunk.toString('utf8');});
+    let processError: Error | undefined;
+    child.on('error', error => {
+      processError = new Error((error as NodeJS.ErrnoException).code === 'ENOENT'
+        ? 'PDF review requires '+tool+' on PATH. Install a LaTeX distribution with latexdiff.'
+        : tool+': '+error.message);
+    });
+    child.on('close', code => {
+      if (stopping || processError) return finish(stopping ?? processError);
+      if (code === 0) return finish();
+      const lines = (comparison ? stderr : stdout+'\n'+stderr).split(/\r?\n/);
+      const useful = lines.filter(line=>/^!|Error|error|Undefined|Missing|Fatal|not found|\.tex:\d+/.test(line));
+      const detail = logTail((useful.length ? useful.slice(-8) : lines.slice(-10)).join('\n')).trim();
+      finish(new Error(tool+' could not build the review PDF. '+(detail || 'Exit '+(code ?? child.signalCode))));
+    });
+  }).catch(async error => {
+    if (onLog && !signal?.aborted && args.includes('review.tex')) await logCompilerFailure(cwd, onLog);
+    throw error;
   });
 }
 async function exists(file:string){try{return (await fs.stat(file)).isFile();}catch{return false;}}
-async function resolveLiteral(raw:string,from:string,rootDir:string,extensions:string[],graphicDirs:string[]=[]):Promise<string|undefined>{
+async function resolveLiteral(raw:string,from:string,rootDir:string,extensions:string[],graphicDirs:string[],signal?:AbortSignal):Promise<string|undefined>{
   if(!raw||/[\\#{}\0]/.test(raw.replace(/\\/g,process.platform==='win32'?'/':'\\'))||raw.startsWith('|'))return undefined;
   const roots=path.isAbsolute(raw)?['']:[rootDir,path.dirname(from),...graphicDirs];
-  for(const base of roots){const stem=path.resolve(base,raw);for(const extension of ['',...extensions]){const item=stem+extension;if(await exists(item))return fs.realpath(item);}}
+  for(const base of roots){const stem=path.resolve(base,raw);for(const extension of ['',...extensions]){signal?.throwIfAborted();const item=stem+extension;if(await exists(item))return fs.realpath(item);}}
   return undefined;
 }
 interface Reference {start:number;end:number;target:string;kind:'text'|'asset'}
-async function references(source:string,from:string,rootDir:string,graphicDirs:string[]):Promise<Reference[]> {
+async function references(source:string,from:string,rootDir:string,graphicDirs:string[],signal?:AbortSignal):Promise<Reference[]> {
   const result:Reference[]=[];
   const clean=maskNonCode(source);
   for(const match of clean.matchAll(/\\graphicspath\s*\{((?:\s*\{[^}]*\})+)\s*\}/g))for(const item of match[1]!.matchAll(/\{([^}]*)\}/g))graphicDirs.push(path.resolve(rootDir,item[1]!));
@@ -207,29 +277,31 @@ async function references(source:string,from:string,rootDir:string,graphicDirs:s
     const command=match[1]!,raw=match[2]!,start=match.index!+match[0].lastIndexOf('{')+1;
     const extensions=command==='includegraphics'?['.pdf','.png','.jpg','.jpeg','.eps']:command==='bibliography'||command==='addbibresource'?['.bib']:command==='bibliographystyle'?['.bst']:command==='documentclass'?['.cls']:command==='usepackage'||command==='RequirePackage'?['.sty']:['.tex'];
     const items=(command==='bibliography'||command==='usepackage'||command==='RequirePackage')?raw.split(','):[raw];let cursor=0;
-    for(const value of items){const trimmed=value.trim(),offset=value.indexOf(trimmed);const target=await resolveLiteral(trimmed,from,rootDir,extensions,graphicDirs);if(target)result.push({start:start+cursor+offset,end:start+cursor+offset+trimmed.length,target,kind:/\.(tex|txt)$/i.test(target)?'text':'asset'});cursor+=value.length+1;}
+    for(const value of items){const trimmed=value.trim(),offset=value.indexOf(trimmed);const target=await resolveLiteral(trimmed,from,rootDir,extensions,graphicDirs,signal);if(target)result.push({start:start+cursor+offset,end:start+cursor+offset+trimmed.length,target,kind:/\.(tex|txt)$/i.test(target)?'text':'asset'});cursor+=value.length+1;}
   }
   // \input filename (without braces), used by older manuscripts.
-  for(const match of clean.matchAll(/\\input[ \t]+([^\s{}%]+)/g)){const raw=match[1]!,target=await resolveLiteral(raw,from,rootDir,['.tex']);if(target)result.push({start:match.index!+match[0].lastIndexOf(raw),end:match.index!+match[0].length,target,kind:'text'});}
+  for(const match of clean.matchAll(/\\input[ \t]+([^\s{}%]+)/g)){const raw=match[1]!,target=await resolveLiteral(raw,from,rootDir,['.tex'],[],signal);if(target)result.push({start:match.index!+match[0].lastIndexOf(raw),end:match.index!+match[0].length,target,kind:'text'});}
   return result;
 }
 
-async function findRoot(input:LatexReviewPdfInput):Promise<string>{
-  if(hasDocument(input.source))return input.targetPath;
+export async function findLatexRoot(input:Pick<LatexReviewPdfInput,'workspaceRoot'|'targetPath'|'source'> & {workspaceOnly?:boolean},signal?:AbortSignal):Promise<string>{
+  signal?.throwIfAborted();
   const directive=input.source.split(/\r?\n/).slice(0,30).map(line=>/^\s*%\s*!TEX\s+root\s*=\s*(.+?)\s*$/i.exec(line)).find(Boolean);
-  if(directive){const candidate=path.resolve(path.dirname(input.targetPath),directive[1]!);if(!inside(input.workspaceRoot,candidate)||!(await exists(candidate)))throw new Error('The LaTeX root directive must point to an existing file inside this workspace.');const resolved=await fs.realpath(candidate);if(!inside(input.workspaceRoot,resolved))throw new Error('The LaTeX root directive must not escape the workspace through a symbolic link.');return resolved;}
+  // A subfiles document can have both its own document class and an explicit parent for preview.
+  if((!input.workspaceOnly || !directive) && hasDocument(input.source))return input.targetPath;
+  if(directive){const candidate=path.resolve(path.dirname(input.targetPath),directive[1]!.replace(/^"(.*)"$/, '$1'));if(!inside(input.workspaceRoot,candidate)||!(await exists(candidate)))throw new Error('The LaTeX root directive must point to an existing file inside this workspace.');const resolved=await fs.realpath(candidate);if(!inside(input.workspaceRoot,resolved))throw new Error('The LaTeX root directive must not escape the workspace through a symbolic link.');return resolved;}
   const candidates:string[]=[];let dir=path.dirname(input.targetPath);
   while(inside(input.workspaceRoot,dir)){
-    for(const item of await fs.readdir(dir,{withFileTypes:true})){if(!item.isFile()||!/\.(tex|ltx|latex)$/i.test(item.name))continue;const candidate=path.join(dir,item.name);if(candidate===input.targetPath)continue;const value=(await readBounded(candidate,MAX_TEXT,'LaTeX root')).toString('utf8');if(hasDocument(value))candidates.push(candidate);if(candidates.length>MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');}
+    for(const item of await fs.readdir(dir,{withFileTypes:true})){if(!item.isFile()||!/\.(tex|ltx|latex)$/i.test(item.name))continue;const candidate=path.join(dir,item.name);if(candidate===input.targetPath)continue;const value=(await readBounded(candidate,MAX_TEXT,'LaTeX root',signal)).toString('utf8');if(hasDocument(value))candidates.push(candidate);if(candidates.length>MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');}
     if(dir===input.workspaceRoot)break;dir=path.dirname(dir);
   }
   const matches:string[]=[];
-  for(const candidate of candidates){const queue=[candidate],seen=new Set<string>();while(queue.length&&seen.size<MAX_FILES){const file=queue.shift()!;if(seen.has(file))continue;seen.add(file);if(file===input.targetPath){matches.push(candidate);break;}const value=(await readBounded(file,MAX_TEXT,'LaTeX dependency')).toString('utf8');for(const ref of await references(value,file,path.dirname(candidate),[]))if(ref.kind==='text')queue.push(ref.target);}}
+  for(const candidate of candidates){const queue=[candidate],seen=new Set<string>();while(queue.length&&seen.size<MAX_FILES){const file=queue.shift()!;if(seen.has(file))continue;seen.add(file);if(file===input.targetPath){matches.push(candidate);break;}const value=(await readBounded(file,MAX_TEXT,'LaTeX dependency',signal)).toString('utf8');for(const ref of await references(value,file,path.dirname(candidate),[],signal))if(ref.kind==='text'&&(!input.workspaceOnly||inside(input.workspaceRoot,ref.target)))queue.push(ref.target);}}
   if(matches.length!==1)throw new Error('Choose one LaTeX root with a % !TEX root = ... directive before generating this subfile review.');
   return matches[0]!;
 }
 
-async function readEpsConversion(file:string,eps:Buffer,maximum:number):Promise<{file:string;bytes:Buffer}> {
+async function readEpsConversion(file:string,eps:Buffer,maximum:number,signal?:AbortSignal):Promise<{file:string;bytes:Buffer}> {
   const converted=file.replace(/\.eps$/i,'-eps-converted-to.pdf');
   const hint='EPS figure "'+path.basename(file)+'" needs a current "'+path.basename(converted)+'". Compile the original document to convert the figure, then generate the review PDF again.';
   let epsStat, pdfStat;
@@ -237,11 +309,11 @@ async function readEpsConversion(file:string,eps:Buffer,maximum:number):Promise<
   catch(error) {if((error as NodeJS.ErrnoException).code==='ENOENT')throw new Error(hint);throw error;}
   if(!pdfStat.isFile()||pdfStat.isSymbolicLink())throw new Error('The EPS conversion must be a regular, non-symbolic-link PDF: '+path.basename(converted));
   if(pdfStat.mtimeMs<epsStat.mtimeMs)throw new Error(hint);
-  const bytes=await readBounded(converted,Math.min(MAX_PDF,maximum),'EPS conversion PDF');
+  const bytes=await readBounded(converted,Math.min(MAX_PDF,maximum),'EPS conversion PDF',signal);
   if(bytes.subarray(0,5).toString('ascii')!=='%PDF-')throw new Error('Invalid EPS conversion PDF. '+hint);
   // An image editor may save while the two snapshots are prepared. Do not pair
   // a PDF with EPS bytes from a different revision or a partially written PDF.
-  const [currentEps,currentPdfStat]=await Promise.all([readBounded(file,eps.length,'EPS figure'),fs.lstat(converted)]);
+  const [currentEps,currentPdfStat]=await Promise.all([readBounded(file,eps.length,'EPS figure',signal),fs.lstat(converted)]);
   if(!currentEps.equals(eps)||currentPdfStat.isSymbolicLink()||!currentPdfStat.isFile()||
       currentPdfStat.dev!==pdfStat.dev||currentPdfStat.ino!==pdfStat.ino||currentPdfStat.size!==pdfStat.size||
       currentPdfStat.mtimeMs!==pdfStat.mtimeMs||currentPdfStat.ctimeMs!==pdfStat.ctimeMs) {
@@ -250,11 +322,11 @@ async function readEpsConversion(file:string,eps:Buffer,maximum:number):Promise<
   return {file:converted,bytes};
 }
 
-async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,snapshot:string,assets:string,frozenInputs:Map<string,Buffer>,epsConversions:Map<string,Buffer>,allowedInputs?:ReadonlySet<string>):Promise<string>{
+async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,snapshot:string,assets:string,frozenInputs:Map<string,Buffer>,epsConversions:Map<string,Buffer>,signal?:AbortSignal,allowedInputs?:ReadonlySet<string>):Promise<string>{
   const queue=[root],done=new Map<string,string>(),graphicDirs:string[]=[];let total=0;
   const assetPath=(file:string)=>path.join(assets,createHash('sha256').update(file).digest('hex').slice(0,16),path.basename(file).replace(/\.eps$/i,'-eps-converted-to.pdf'));
   const localPath=(file:string)=>path.join(snapshot,inside(input.workspaceRoot,file)?path.relative(input.workspaceRoot,file):path.join('_external',createHash('sha256').update(file).digest('hex').slice(0,16),path.basename(file)));
-  while(queue.length){const file=queue.shift()!;if(done.has(file))continue;if(allowedInputs&&!allowedInputs.has(file))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');if(done.size+epsConversions.size>=MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');
+  while(queue.length){signal?.throwIfAborted();const file=queue.shift()!;if(done.has(file))continue;if(allowedInputs&&!allowedInputs.has(file))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');if(done.size+epsConversions.size>=MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');
     // Share exact dependency bytes across both sides, even if the user edits a
     // root, macro, or asset while the disposable snapshots are being prepared.
     let raw:Buffer;
@@ -263,7 +335,7 @@ async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,
       const frozen=frozenInputs.get(file);
       if(frozen)raw=frozen;
       else {
-        raw=await readBounded(file,Math.min(/\.(tex|ltx|latex|sty|cls|txt)$/i.test(file)?MAX_TEXT:MAX_PROJECT,MAX_PROJECT-total),'LaTeX dependency');frozenInputs.set(file,raw);
+        raw=await readBounded(file,Math.min(/\.(tex|ltx|latex|sty|cls|txt)$/i.test(file)?MAX_TEXT:MAX_PROJECT,MAX_PROJECT-total),'LaTeX dependency',signal);frozenInputs.set(file,raw);
       }
     }
     total+=raw.length;if(total>MAX_PROJECT)throw new Error('The LaTeX project exceeds the PDF review size limit.');
@@ -275,7 +347,7 @@ async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,
       let pdf=epsConversions.get(file);
       if(!pdf) {
         if(done.size+epsConversions.size>=MAX_FILES)throw new Error('The LaTeX project exceeds the PDF review dependency limit.');
-        const converted=await readEpsConversion(file,raw,MAX_PROJECT-total);
+        const converted=await readEpsConversion(file,raw,MAX_PROJECT-total,signal);
         const key=await fs.realpath(converted.file),previous=frozenInputs.get(key);
         if(previous&&!previous.equals(converted.bytes))throw new Error('The EPS conversion changed after it was copied for this review. Try again after saving.');
         pdf=converted.bytes;epsConversions.set(file,pdf);frozenInputs.set(key,pdf);
@@ -283,16 +355,16 @@ async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,
       total+=pdf.length;if(total>MAX_PROJECT)throw new Error('The LaTeX project exceeds the PDF review size limit.');
       content=pdf;
     }
-    if(textFile){let text=raw.toString('utf8');const refs=await references(text,file,path.dirname(root),graphicDirs);for(const ref of refs.sort((a,b)=>b.start-a.start)){if(allowedInputs&&!allowedInputs.has(ref.target))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');queue.push(ref.target);const target=/\.(tex|ltx|latex|sty|cls|txt)$/i.test(ref.target)?localPath(ref.target):assetPath(ref.target);let replacement=texPath(path.relative(/\.(tex|ltx|latex|txt)$/i.test(ref.target)&&!/\.(sty|cls)$/i.test(file)?path.dirname(localPath(root)):path.dirname(assets),target));if(/\.(sty|cls|bst)$/i.test(ref.target))replacement=replacement.replace(/\.(sty|cls|bst)$/i,'');text=text.slice(0,ref.start)+replacement+text.slice(ref.end);}content=Buffer.from(text,'utf8');}
-    await fs.mkdir(path.dirname(destination),{recursive:true});await fs.writeFile(destination,content);
+    if(textFile){let text=raw.toString('utf8');const refs=await references(text,file,path.dirname(root),graphicDirs,signal);for(const ref of refs.sort((a,b)=>b.start-a.start)){if(allowedInputs&&!allowedInputs.has(ref.target))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');queue.push(ref.target);const target=/\.(tex|ltx|latex|sty|cls|txt)$/i.test(ref.target)?localPath(ref.target):assetPath(ref.target);let replacement=texPath(path.relative(/\.(tex|ltx|latex|txt)$/i.test(ref.target)&&!/\.(sty|cls)$/i.test(file)?path.dirname(localPath(root)):path.dirname(assets),target));if(/\.(sty|cls|bst)$/i.test(ref.target))replacement=replacement.replace(/\.(sty|cls|bst)$/i,'');text=text.slice(0,ref.start)+replacement+text.slice(ref.end);}content=Buffer.from(text,'utf8');}
+    await fs.mkdir(path.dirname(destination),{recursive:true});await fs.writeFile(destination,content,{signal});
   }
   if(!done.has(input.targetPath))throw new Error('The selected LaTeX root does not include the request target.');
   return done.get(root)!;
 }
 
 /** Read stable destinations, not text matching or approximate line heights. */
-export async function readReviewAnchors(bytes:Uint8Array,ids:string[]):Promise<PdfReviewAnchor[]> {
-  return readPortableReviewAnchors(bytes,ids);
+export async function readReviewAnchors(bytes:Uint8Array,ids:string[],signal?:AbortSignal):Promise<PdfReviewAnchor[]> {
+  return readPortableReviewAnchors(bytes,ids,signal);
 }
 
 function misplacedReviewBoundary(body: string, entries: PdfReviewSourceEntry[]): PdfReviewSourceEntry | undefined {
@@ -599,11 +671,53 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
   return [first, second, labels] as const;
 }
 
+// A large braced paragraph can make latexdiff spend minutes matching a
+// single unchanged argument. Only isolate complete, standalone body groups.
+// Keep dependencies visible to the snapshot builder and to --flatten.
+function largeContextGroups(source: string) {
+  const minimum = 8 * 1024;
+  const groups: {at: number; original: string; boundary: number}[] = [];
+  if (source.length < minimum) return groups;
+  const code = maskNonCode(source);
+  const document = /\\begin\s*\{document\}/.exec(code);
+  const start = document ? document.index + document[0].length : 0;
+  let depth = 0, at = -1, boundary = 0;
+  const syntax = /\\RRpdf(?:anchor|end)\{[\w-]+\}|\\[\s\S]|[{}]/g;
+  syntax.lastIndex = start;
+  for (const match of code.matchAll(syntax)) {
+    const token = match[0];
+    if (token.startsWith('\\RRpdf')) {
+      boundary++;
+      at = -1;
+    } else if (token === '{') {
+      if (depth++ === 0 && boundary % 2 === 0) at = match.index;
+    } else if (token === '}' && depth > 0 && --depth === 0 && at >= 0) {
+      const end = match.index + 1;
+      if (end - at < minimum || !standaloneGroup(source, at, end)) continue;
+      const original = source.slice(at, end);
+      if (original.includes('\\RRpdf') || original.includes('^^') || restrictedProposalCommand.test(original) ||
+          /\\(?:begin|end)\s*\{document\}/.test(original)) continue;
+      groups.push({at, original, boundary});
+    }
+  }
+  return groups;
+}
+
+function standaloneGroup(source: string, at: number, end: number) {
+  const line = source.lastIndexOf('\n', at - 1) + 1;
+  // Require a paragraph break before the group so it cannot be the next
+  // argument of a command on the preceding line.
+  return /^[ \t]*$/.test(source.slice(line, at)) &&
+    (!line || /^(?:\\RRpdfend\{[\w-]+\})?[ \t\r]*$/.test(source.slice(source.lastIndexOf('\n', line - 2) + 1, line - 1))) &&
+    /^[ \t]*(?:\r?\n|$)/.test(source.slice(end));
+}
+
 function markComparison(source: string, tokens: ComparisonToken[]): string {
   if (!tokens.length) return source;
   const parts: string[] = [];
   let start = 0;
   for (const token of tokens) {
+    if (token.at < start) throw new Error('The LaTeX comparison contains overlapping review boundaries.');
     parts.push(source.slice(start, token.at), token.marked);
     start = token.at + token.original.length;
   }
@@ -618,6 +732,10 @@ function restoreComparison(body: string, tokens: ComparisonToken[]): {text: stri
   for (const token of tokens) {
     const at = body.indexOf('\\RRpdfguard', start) - token.marked.indexOf('\\RRpdfguard');
     if (at < start || !active.startsWith(token.marked, at)) return {text: body, invalid: token.entry};
+    // Never expand a shared paragraph inside a deletion, insertion or other macro.
+    if (token.marked.startsWith('\\RRpdfguard{context') &&
+        (!/^[ \t]*$/.test(body.slice(body.lastIndexOf('\n', at - 1) + 1, at)) ||
+         !/^[ \t]*(?:\r?\n|$)/.test(body.slice(at + token.marked.length)))) return {text: body, invalid: token.entry};
     parts.push(body.slice(start, at), token.rendered ?? token.original);
     start = at + token.marked.length;
   }
@@ -633,7 +751,8 @@ export function prepareLatexdiffComparison(marked: {before: string; after: strin
   const {text: after, args: newArgs} = positionMathMarkers(prepare(marked.after));
   // Compact request fragments may omit delimiters on the same physical line.
   const hasMath = /\$|\\[()\[\]]|\\begin\s*\{(?:equation|align|gather|multline|displaymath|math|eqnarray|flalign)/;
-  const protect = oldArgs.size || newArgs.size || hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
+  const groups = largeContextGroups(before);
+  const protect = groups.length || oldArgs.size || newArgs.size || hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
     entries.some(entry => [entry.before, entry.after].some(side => /^\s*(?:\\begin\s*\{|[\[{])/.test(side)));
   const left = protect ? comparisonTokens(before, entries.length) : [];
   const right = protect ? comparisonTokens(after, entries.length) : [];
@@ -643,6 +762,23 @@ export function prepareLatexdiffComparison(marked: {before: string; after: strin
   const labelEntries = new Map<number, LabelRename>();
   if (matched) guardMathArguments(before, after, left, right, oldArgs, newArgs);
   const [from, to, labels] = matched ? isolateBlocks(before, after, left, right, labelEntries) : [[], [], undefined];
+  // Pair by occurrence and by review boundary, including repeated passages.
+  // Reuse the ordered guard checks for loss, duplication and commented tokens.
+  if (matched && groups.length) {
+    const other = largeContextGroups(after);
+    if (groups.length === other.length) {
+      for (const [i, a] of groups.entries()) {
+        const b = other[i]!;
+        if (a.boundary !== b.boundary || a.original !== b.original) continue;
+        const marked = '\\RRpdfguard{context' + i + '}';
+        const entry = Math.min(a.boundary / 2, entries.length - 1);
+        from.push({at: a.at, original: a.original, marked, entry});
+        to.push({at: b.at, original: b.original, marked, entry});
+      }
+      from.sort((a, b) => a.at - b.at);
+      to.sort((a, b) => a.at - b.at);
+    }
+  }
   return {
     labelEntries,
     aliases: reviewLabelAliases(before, after, labelEntries),
@@ -706,7 +842,7 @@ function splitFractionAt(body: string): number | undefined {
 
 // latexdiff-fast delegates its long sequences to the native diff tool. Use the
 // variant from the same TeX installation, and keep its PATH local to this child.
-export async function findFastLatexdiff(env: NodeJS.ProcessEnv): Promise<{command: string; env: NodeJS.ProcessEnv} | undefined> {
+export async function findFastLatexdiff(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<{command: string; env: NodeJS.ProcessEnv} | undefined> {
   const windows = process.platform === 'win32';
   const key = Object.keys(env).find(name => windows ? name.toLowerCase() === 'path' : name === 'PATH');
   if (!key) return;
@@ -714,6 +850,7 @@ export async function findFastLatexdiff(env: NodeJS.ProcessEnv): Promise<{comman
   const suffix = windows ? '.exe' : '';
   async function locate(name: string, locations: string[]) {
     for (const dir of locations) {
+      signal?.throwIfAborted();
       const candidate = path.join(dir, name + suffix);
       try {
         await fs.access(candidate, constants.X_OK);
@@ -736,12 +873,12 @@ export async function findFastLatexdiff(env: NodeJS.ProcessEnv): Promise<{comman
 }
 
 async function reviewComparison(before: string, after: string, output: string, preamble: string,
-  input: LatexReviewPdfInput, onProgress: PdfCompilationProgressReporter | undefined,
+  input: LatexReviewPdfInput, build: BuildContext,
   command: string, env: NodeJS.ProcessEnv, restore: RestoreComparison): Promise<string> {
   // Fine markup can match fragments of separate deleted and retained displays.
   // Coarse markup compares each display as a unit before diffing its contents.
   for (const mode of ['fine', 'coarse']) {
-    onProgress?.({stage: 'diffing', message: mode === 'fine' ? 'Generating the marked-up LaTeX comparison…' :
+    build.report({stage: 'diffing', message: mode === 'fine' ? 'Generating the marked-up LaTeX comparison…' :
       'Comparing equations separately to preserve their structure and review positions…'});
     const {stdout} = await run(command, ['--encoding=utf8', '--no-label', '--flatten', '--math-markup=' + mode,
       '--graphics-markup=both', '--exclude-safecmd=RRpdfanchor,RRpdfend', '--append-context2cmd=RRpdfanchor,RRpdfend',
@@ -752,7 +889,7 @@ async function reviewComparison(before: string, after: string, output: string, p
       // including any paired delimiters in its arguments.
       '--append-safecmd=(?:cite|citep|citet|citealt|citealp|citenum|citeauthor|citefullauthor|citeyear|citeyearpar|citetalias|citepalias|Citep|Citet|Citealt|Citealp|Citeauthor)\\*?,(?:ref|pageref|autoref)\\*' +
         ',widehat,widetilde,hat,vec,tilde,bar,dot,ddot,dddot,ddddot,frac,dfrac,tfrac',
-      '--config=MINWORDSBLOCK=0', before, after], output, 120000, env);
+      '--config=MINWORDSBLOCK=0', before, after], output, build, 120000, env);
     const code = maskNonCode(stdout);
     const bodyStart = code.search(/\\begin\s*\{document\}/);
     if (bodyStart < 0) throw new Error('latexdiff did not produce a complete LaTeX document.');
@@ -782,16 +919,19 @@ async function reviewComparison(before: string, after: string, output: string, p
 }
 
 async function writeReviewComparison(before: string, after: string, output: string, preamble: string,
-  input: LatexReviewPdfInput, restore: RestoreComparison, onProgress?: PdfCompilationProgressReporter): Promise<string> {
+  input: LatexReviewPdfInput, restore: RestoreComparison, build: BuildContext): Promise<string> {
   const env = toolEnvironment();
-  const fast = await findFastLatexdiff(env);
+  const fast = await findFastLatexdiff(env, build.signal);
   let tex: string | undefined;
   if (fast) {
-    try { tex = await reviewComparison(before, after, output, preamble, input, onProgress, fast.command, fast.env, restore); }
-    catch { /* Older fast variants and incompatible system diff tools can fail. Retry the standard comparison. */ }
+    try { tex = await reviewComparison(before, after, output, preamble, input, build, fast.command, fast.env, restore); }
+    catch {
+      build.signal?.throwIfAborted();
+      build.onLog?.('Fast comparison failed. Retrying with latexdiff.');
+    }
   }
-  tex ??= await reviewComparison(before, after, output, preamble, input, onProgress, 'latexdiff', env, restore);
-  await fs.writeFile(path.join(output, 'review.tex'), tex, 'utf8');
+  tex ??= await reviewComparison(before, after, output, preamble, input, build, 'latexdiff', env, restore);
+  await fs.writeFile(path.join(output, 'review.tex'), tex, {encoding: 'utf8', signal: build.signal});
   return tex;
 }
 
@@ -820,9 +960,9 @@ export function displayRightPadding(tex: string, log: string, anchors: PdfReview
 
 // Compare the files TeX writes for later passes, including package-defined
 // extensions. An unavailable or oversized recorder falls back to all three passes.
-async function feedbackDigest(output: string): Promise<string | undefined> {
+async function feedbackDigest(output: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
-    const records = (await readBounded(path.join(output, 'review.fls'), MAX_OUTPUT, 'LaTeX recorder')).toString('utf8');
+    const records = (await readBounded(path.join(output, 'review.fls'), MAX_OUTPUT, 'LaTeX recorder',signal)).toString('utf8');
     const files = new Set<string>();
     let recordedOutput = false;
     for (const match of records.matchAll(/^OUTPUT (.+)$/gm)) {
@@ -840,12 +980,12 @@ async function feedbackDigest(output: string): Promise<string | undefined> {
     for (const filename of [...files].sort()) {
       const info = await fs.lstat(filename);
       if (!info.isFile() || info.nlink !== 1 || info.size > remaining) return undefined;
-      const bytes = await readBounded(filename, remaining, 'LaTeX auxiliary file');
+      const bytes = await readBounded(filename, remaining, 'LaTeX auxiliary file',signal);
       remaining -= bytes.length;
       digest.update(path.basename(filename) + '\0' + bytes.length + '\0').update(bytes);
     }
     return digest.digest('hex');
-  } catch { return undefined; }
+  } catch { signal?.throwIfAborted(); return undefined; }
 }
 
 function untouchedLabels(source: string): Map<string, number> {
@@ -891,24 +1031,36 @@ function existingDuplicateLabels(log: string, aux: string, marked: {before: stri
 }
 
 /** Build a disposable project. Never write to the target, request, or their dependencies. */
-export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgress?:PdfCompilationProgressReporter):Promise<CompiledReviewPdf>{
-  onProgress?.({stage: 'preparing', message: 'Copying LaTeX sources and dependencies…'});
+export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgress?:PdfCompilationProgressReporter,
+  signal?:AbortSignal,onLog?:(text:string)=>void):Promise<CompiledReviewPdf>{
+  const build: BuildContext = {
+    signal,
+    report(progress) {
+      signal?.throwIfAborted();
+      onProgress?.(progress);
+      signal?.throwIfAborted();
+    },
+    onLog: onLog && (text => {
+      try { onLog(text); } catch { /* Logging must not interfere with the build. */ }
+    })
+  };
+  build.report({stage: 'preparing', message: 'Copying LaTeX sources and dependencies…'});
   const rootDir=await fs.realpath(input.workspaceRoot),target=await fs.realpath(input.targetPath);
   if(!inside(rootDir,target)||!/\.(tex|ltx|latex)$/i.test(target))throw new Error('PDF review requires a LaTeX target inside the workspace.');
   const output=path.resolve(input.outputDirectory);if(/[{}%#\r\n]/.test(output+target))throw new Error('This project path contains characters that cannot be represented safely in a review TeX file.');if(inside(output,target)||output===rootDir||!output.split(path.sep).some(part=>part.startsWith('.codex-')))throw new Error('PDF review output must use a separate .codex- temporary directory.');
   await fs.mkdir(output,{recursive:true});if((await fs.readdir(output)).length)throw new Error('PDF review needs a fresh temporary output directory.');
   const normalized={...input,workspaceRoot:rootDir,targetPath:target};
-  const marked=prepareReviewSources(input.source,input.entries),root=await findRoot(normalized);
-  const rootBytes=root===target?Buffer.from(input.source,'utf8'):await readBounded(root,MAX_TEXT,'LaTeX root');
+  const marked=prepareReviewSources(input.source,input.entries),root=await findLatexRoot(normalized,signal);
+  const rootBytes=root===target?Buffer.from(input.source,'utf8'):await readBounded(root,MAX_TEXT,'LaTeX root',signal);
   const frozenInputs=new Map<string,Buffer>([[root,rootBytes]]),epsConversions=new Map<string,Buffer>();
   const rootText=rootBytes.toString('utf8');
   if(/\\(?:newcommand|renewcommand|providecommand)\s*\{?\\DIF(?:add|del)/.test(rootText))throw new Error('An existing latexdiff document cannot be used as a fresh review source.');
   const comparison = prepareLatexdiffComparison(marked, input.entries);
-  const before=await makeSnapshot(root,normalized,comparison.before,path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions);
-  const after=await makeSnapshot(root,normalized,comparison.after,path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,new Set([target,...frozenInputs.keys()]));
+  const before=await makeSnapshot(root,normalized,comparison.before,path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions,signal);
+  const after=await makeSnapshot(root,normalized,comparison.after,path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,signal,new Set([target,...frozenInputs.keys()]));
   const preamble=(await Promise.all(['review-preamble.tex', 'review-markup.tex'].map(file=>
     fs.readFile(path.join(__dirname,'..','media',file),'utf8')))).join('\n');
-  const reviewTex = await writeReviewComparison(before, after, output, preamble + '\n' + comparison.aliases.preamble, input, comparison.restore, onProgress);
+  const reviewTex = await writeReviewComparison(before, after, output, preamble + '\n' + comparison.aliases.preamble, input, comparison.restore, build);
   const program=/^\s*%\s*!TEX\s+(?:program|TS-program)\s*=\s*([\w-]+)/im.exec(rootText)?.[1]?.toLowerCase()??'pdflatex';
   const engine=program==='xelatex'||program==='lualatex'?program:program==='pdflatex'||program==='latexmk'?'pdflatex':undefined;
   if(!engine)throw new Error('PDF review supports pdflatex, xelatex, or lualatex root directives.');
@@ -918,26 +1070,26 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const hasDatabase = [...frozenInputs.keys()].some(file => /\.bib$/i.test(file));
   const useExistingBibliography = !hasDatabase && await exists(bbl);
   if (useExistingBibliography) {
-    await fs.writeFile(path.join(output, 'review.bbl'), await readBounded(bbl, MAX_TEXT, 'Bibliography'));
+    await fs.writeFile(path.join(output, 'review.bbl'), await readBounded(bbl, MAX_TEXT, 'Bibliography',signal));
   }
-  onProgress?.({stage: 'compiling', message: 'Checking the LaTeX compiler…'});
-  const version=await run(engine,['--version'],output,15000);
+  build.report({stage: 'compiling', message: 'Checking the LaTeX compiler…'});
+  const version=await run(engine,['--version'],output,build,15000);
   const options=[...(/MiKTeX/i.test(version.stdout+version.stderr)?['-disable-installer']:[]),'-no-shell-escape','-recorder','-interaction=nonstopmode','-halt-on-error','-file-line-error','-synctex=0','review.tex'];
   let log = '', previousFeedback: string | undefined;
   for (let pass = 1; pass <= 3; pass++) {
-    onProgress?.({stage: 'compiling', message: 'Compiling PDF — pass '+pass+'…'});
-    const built=await run(engine,options,output);log=built.stdout+'\n'+built.stderr;
+    build.report({stage: 'compiling', message: 'Compiling PDF — pass '+pass+'…'});
+    const built=await run(engine,options,output,build);log=built.stdout+'\n'+built.stderr;
     if(pass===1 && !useExistingBibliography){
       const aux = path.join(output, 'review.aux');
       const bibliography = await exists(path.join(output, 'review.bcf')) ? 'biber' :
-        await exists(aux) && /^\\bibdata\{/m.test((await readBounded(aux,MAX_OUTPUT,'LaTeX bibliography metadata')).toString('utf8')) ? 'bibtex' : undefined;
+        await exists(aux) && /^\\bibdata\{/m.test((await readBounded(aux,MAX_OUTPUT,'LaTeX bibliography metadata',signal)).toString('utf8')) ? 'bibtex' : undefined;
       if(bibliography){
-        onProgress?.({stage: 'compiling', message: 'Building the bibliography…'});
-        await run(bibliography,['review'],output);
+        build.report({stage: 'compiling', message: 'Building the bibliography…'});
+        await run(bibliography,['review'],output,build);
       }
     }
     if (pass < 3) {
-      const feedback = await feedbackDigest(output);
+      const feedback = await feedbackDigest(output,signal);
       // TeX wraps package paths mid-word, including "rerunfilecheck.sty".
       const rerunRequested = /(?:\bre-?run|\(re\)run)[ \t]+(?:to\b|for\b|(?:\(La\)|(?:pdf|xe|lua)?la)?tex\b)|\brun (?:La)?TeX again\b|undefined (?:references|citations)\b/i.test(log);
       if (feedback !== undefined && feedback === previousFeedback && !rerunRequested) break;
@@ -945,11 +1097,12 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
     }
   }
   const duplicates = /(?:Label.*multiply defined|There were multiply-defined labels)/.test(log)
-    ? existingDuplicateLabels(log, (await readBounded(path.join(output,'review.aux'), MAX_OUTPUT, 'LaTeX labels')).toString('utf8'), marked)
+    ? existingDuplicateLabels(log, (await readBounded(path.join(output,'review.aux'), MAX_OUTPUT, 'LaTeX labels',signal)).toString('utf8'), marked)
     : [];
-  const pdf=new Uint8Array(await readBounded(path.join(output,'review.pdf'),MAX_PDF,'Generated PDF'));
-  onProgress?.({stage: 'annotating', message: 'Locating changes in the compiled PDF…'});
-  const anchors=await readReviewAnchors(pdf,input.entries.map(entry=>entry.id));
+  const pdf=new Uint8Array(await readBounded(path.join(output,'review.pdf'),MAX_PDF,'Generated PDF',signal));
+  build.report({stage: 'annotating', message: 'Locating changes in the compiled PDF…'});
+  const anchors=await readReviewAnchors(pdf,input.entries.map(entry=>entry.id),signal);
+  signal?.throwIfAborted();
   for (const index of comparison.labelEntries.keys()) anchors[index].structureOnly = true;
   const warnings=[...new Set(log.split(/\r?\n/).filter(line=>/(?:LaTeX|Package).*Warning:|Overfull \\hbox/.test(line)
     && !(duplicates.length && /LaTeX Warning: (?:Label \x60|There were multiply-defined labels)/.test(line))))].slice(0,30);

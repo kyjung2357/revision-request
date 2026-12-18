@@ -247,6 +247,57 @@ async function checkCompiledFixture(source: string, entries: PdfReviewSourceEntr
   return outputDirectory;
 }
 
+const longGroup = '{\\color{red} Shared material. % } ignored\n' +
+  'Common text with \\emph{nested {words}} and escaped \\{braces\\}.\\par\n'.repeat(415) +
+  '\\begin{center}End of shared material.\\end{center}}';
+const longSource = ['\\documentclass{article}', '\\usepackage{xcolor}', '\\begin{document}',
+  'Old introduction.', '', longGroup, '', 'Old conclusion.', '\\end{document}', ''].join('\n');
+const longEdits = [entry(longSource, 'Old introduction.', 'A new introduction.', 'intro'),
+  {...entry(longSource, 'Old conclusion.', 'New conclusion.', 'last'), index: 1}];
+
+test('large unchanged groups round-trip between edits with exact ordered guards', () => {
+  const source = longSource.replace(longGroup, longGroup + '\n\n' + longGroup);
+  const edits = [longEdits[0]!, {...entry(source, 'Old conclusion.', 'New conclusion.', 'last'), index: 1}];
+  const marked = prepareReviewSources(source, edits);
+  const comparison = prepareLatexdiffComparison(marked, edits);
+  for (const side of ['before', 'after'] as const) {
+    const text = comparison[side];
+    assert.doesNotMatch(text, /Common text/);
+    assert.equal(comparison.restore(text).text, marked[side].replaceAll('\\color{red}', '\\relax{}'));
+    const token = '\\RRpdfguard{context0}';
+    assert.ok(text.includes(token));
+    for (const replacement of ['', token + token, '%' + token, '\\DIFdel{' + token + '}', '\\RRpdfguard{context1}']) {
+      assert.ok(comparison.restore(text.replace(token, replacement)).misplaced);
+    }
+  }
+});
+
+test('large groups stay visible to comparison when changed, marked, incomplete or needed for dependencies', () => {
+  const marked = prepareReviewSources(longSource, longEdits);
+  const changed = prepareLatexdiffComparison({...marked, after: marked.after.replace('Common text', 'Different')}, longEdits);
+  assert.match(changed.after, /Different/);
+  assert.doesNotMatch(changed.before, /RRpdfguard\{context/);
+  for (const [source, edits] of [
+    [longSource, [entry(longSource, 'Common text', 'Changed text')]],
+    [longSource, [entry(longSource, longGroup, longGroup.replace('Common text', 'New text'))]],
+    ...['\\input{chapter}', '\\includegraphics{plot}', '\\graphicspath{{images/}}', 'unclosed {'].map(prefix =>
+      [longSource.replace('Shared material.', prefix), [longEdits[0]!]] as const),
+  ] as const) {
+    const entries = [...edits];
+    const result = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+    assert.match(result.before, /Common text/);
+    assert.doesNotMatch(result.before + result.after, /RRpdfguard\{context/);
+  }
+});
+
+test('real latexdiff restores a long unchanged color group before typesetting both changes',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const output = await checkCompiledFixture(longSource, longEdits);
+    const tex = await fs.readFile(path.join(output, 'review.tex'), 'utf8');
+    assert.equal(tex.split(longGroup.replace('\\color{red}', '\\relax{}')).length, 2);
+    assert.doesNotMatch(tex, /\\RRpdfguard/);
+  });
+
 // Review destinations must not introduce hyperref after the source has loaded
 // cleveref, including when the package is hidden inside a separate preamble.
 // Other engines need a working runtime under the generator's file restrictions:
@@ -1247,6 +1298,105 @@ test('TeX stops after stable feedback but reads a changing custom auxiliary file
     assert.match(await fs.readFile(path.join(outputDirectory, 'review.toc'), 'utf8'), /Result/);
     if (changing) assert.match(await fs.readFile(path.join(outputDirectory, 'review.log'), 'utf8'), /RR feedback: 2/);
   }
+});
+
+async function temporaryBuild(t: import('node:test').TestContext) {
+  const base=path.resolve('.codex-test-latex-review');
+  await fs.mkdir(base,{recursive:true});
+  const workspaceRoot=await fs.mkdtemp(path.join(base,'cancel-'));
+  const targetPath=path.join(workspaceRoot,'paper.tex');
+  await fs.writeFile(targetPath,article);
+  // Exercise the fast variant deterministically without requiring a TeX installation.
+  const suffix=process.platform==='win32'?'.exe':'';
+  for (const name of ['latexdiff','latexdiff-fast','diff']) {
+    await fs.writeFile(path.join(workspaceRoot,name+suffix),'',{mode:0o755});
+  }
+  const previous=process.env.PATH;
+  t.after(()=>{if(previous===undefined)delete process.env.PATH;else process.env.PATH=previous;});
+  process.env.PATH=workspaceRoot;
+  return {workspaceRoot,targetPath,source:article,entries:[entry(article,'Old paragraph','New paragraph')],
+    outputDirectory:path.join(workspaceRoot,'.codex-output')};
+}
+
+test('an aborted preparation does not launch tools or copy the second project snapshot',async t=>{
+  const input=await temporaryBuild(t);
+  const signal=AbortSignal.abort();
+  await assert.rejects(generateLatexReviewPdf(input,undefined,signal),{name:'AbortError'});
+  await assert.rejects(fs.access(input.outputDirectory),{code:'ENOENT'});
+
+  const io=require('node:fs/promises') as typeof fs, write=io.writeFile;
+  const controller=new AbortController();
+  t.mock.method(io,'writeFile',async(...args:Parameters<typeof fs.writeFile>)=>{
+    await write(...args);
+    controller.abort();
+  });
+  const tools=t.mock.method(require('node:child_process'),'spawn',()=>{throw Error('Unexpected tool');});
+  await assert.rejects(generateLatexReviewPdf(input,undefined,controller.signal),{name:'AbortError'});
+  assert.equal(tools.mock.callCount(),0);
+  await assert.rejects(fs.access(path.join(input.outputDirectory,'after')),{code:'ENOENT'});
+  assert.equal(await fs.readFile(input.targetPath,'utf8'),article);
+});
+
+test('cancelling an active comparison stops its entire process tree and prevents fallback',async t=>{
+  const input=await temporaryBuild(t);
+  const controller=new AbortController(), reason=new Error('Cancelled from the review preview');
+  const proc=require('node:child_process') as typeof import('node:child_process'), spawn=proc.spawn;
+  const commands:string[]=[],log:string[]=[];
+  let grandchild=0,closed=false;
+  t.mock.method(proc,'spawn',((command:string,args:string[],options:import('node:child_process').SpawnOptions)=>{
+    if (path.basename(command)==='taskkill.exe') return spawn(command,args,options);
+    commands.push(path.basename(command));
+    assert.match(command,/latexdiff-fast(?:\.exe)?$/);
+    // Bound the lifetime of the synthetic process even if cancellation breaks.
+    const child=spawn(process.execPath,['-e',
+      'const nested=require("node:child_process").spawn(process.execPath,["-e","setTimeout(()=>{},10000)"],{windowsHide:true,stdio:"ignore"}); console.log(nested.pid);'
+    ],options);
+    child.once('close',()=>{closed=true;});
+    child.stdout!.once('data',chunk=>{
+      grandchild=Number(String(chunk).trim());
+      controller.abort(reason);
+    });
+    return child;
+  }) as typeof proc.spawn);
+  await assert.rejects(generateLatexReviewPdf(input,undefined,controller.signal,text=>log.push(text)),error=>error===reason);
+  assert.equal(commands.length,1);
+  assert.equal(closed,true);
+  assert.ok(grandchild>1);
+  assert.throws(()=>process.kill(grandchild,0),{code:'ESRCH'});
+  assert.match(log.join('\n'),/Cancelled/);
+  await assert.rejects(fs.access(path.join(input.outputDirectory,'review.pdf')),{code:'ENOENT'});
+  assert.equal(await fs.readFile(input.targetPath,'utf8'),article);
+});
+
+test('tool diagnostics include compiler output and the bounded review.log tail without comparison source',async t=>{
+  const input=await temporaryBuild(t);
+  const proc=require('node:child_process') as typeof import('node:child_process'), spawn=proc.spawn;
+  const log:string[]=[];
+  t.mock.method(proc,'spawn',((command:string,args:string[],options:import('node:child_process').SpawnOptions)=>{
+    if (/latexdiff-fast/.test(command)) {
+      return spawn(process.execPath,['-e','console.log("PRIVATE SOURCE");console.error("Diff failed");process.exitCode=1;'],options);
+    }
+    if (command==='latexdiff') {
+      return spawn(process.execPath,['-e','process.stdout.write(require("node:fs").readFileSync(process.argv[1]))',args.at(-1)!],options);
+    }
+    assert.equal(command,'pdflatex');
+    if (args.includes('--version')) return spawn(process.execPath,['--version'],options);
+    return spawn(process.execPath,['-e',[
+      'require("node:fs").writeFileSync("review.log","DISCARDED"+".".repeat(32768)+"Reason at line 77");',
+      'console.log("DISCARDED"+".".repeat(32768)+"\\n! Missing token.");',
+      'console.error("Compiler diagnostic");process.exitCode=1;'
+    ].join('')],options);
+  }) as typeof proc.spawn);
+  await assert.rejects(generateLatexReviewPdf(input,undefined,undefined,text=>log.push(text)),/Missing token/);
+  const output=log.join('\n');
+  assert.match(output,/Diff failed/);
+  assert.match(output,/pdflatex.*Exit 1/);
+  assert.match(output,/Missing token/);
+  assert.match(output,/Compiler diagnostic/);
+  assert.match(output,/\[review\.log\] \[earlier output omitted\]\n.*Reason at line 77/);
+  assert.doesNotMatch(output,/DISCARDED|PRIVATE SOURCE|old phrase|RRpdfanchor/);
+  assert.ok(!output.includes(input.workspaceRoot));
+  assert.ok(Buffer.byteLength(output)<36000);
 });
 
 test('missing LaTeX tools give an actionable error without changing the original',async()=>{

@@ -45,7 +45,8 @@ class Panel {
 }
 let current;
 const vscode = {
-  Uri, EventEmitter: Emitter, ViewColumn: {Active: -1},
+  Uri, EventEmitter: Emitter, ViewColumn: {Active: -1, Beside: -2, Nine: 9},
+  env: {clipboard: {}},
   workspace: {
     get textDocuments() {return current.documents;},
     getConfiguration: () => ({
@@ -103,7 +104,7 @@ test('Python RR automatically previews once per open source document, including 
   const {editor, uri, document} = setup(t); current.previewMode = 'once';
   editor.autoPreview({document}); await tick();
   assert.equal(current.attempts, 1);
-  assert.equal(current.created[0].webview.options.enableFindWidget, true);
+  assert.equal(current.created[0].webview.options.enableFindWidget, false);
   assert.match(current.created[0].webview.html, /data-request-uri="[^"]*inventory_report\.py\.rr"/);
   current.created[0].dispose();
   editor.autoPreview({document});
@@ -153,10 +154,10 @@ test('restored Python panel rebinds the saved request and is reused without dupl
   assert.deepEqual(restored.webview.options.localResourceRoots.map(uri => uri.fsPath),
     [path.resolve(__dirname, '../media'), path.resolve(__dirname, '../src')]);
   const scripts = [...restored.webview.html.matchAll(/<script nonce="([^"]+)" src="([^"]+)"><\/script>/g)];
-  assert.equal(scripts.length, 2);
-  assert.equal(scripts[0][2], Uri.file(path.resolve(__dirname, '../src/review-highlight.js')).toString());
-  assert.equal(scripts[1][2], Uri.file(path.resolve(__dirname, '../media/review.js')).toString());
-  assert.equal(scripts[0][1], scripts[1][1]);
+  assert.deepEqual(scripts.map(match => match[2]), [
+    '../src/review-highlight.js', '../media/review-find.js', '../media/review.js'
+  ].map(file => Uri.file(path.resolve(__dirname, file)).toString()));
+  assert.ok(scripts.every(match => match[1] === scripts[0][1]));
   assert.ok(restored.webview.html.includes("script-src 'nonce-" + scripts[0][1] + "'"));
   assert.equal(editor.activeUri.toString(), uri.toString());
   assert.match(restored.webview.html, /data-request-uri="[^"]*inventory_report\.py\.rr"/);
@@ -194,6 +195,32 @@ test('editor-title Open Source maps the synthetic webview URI to its actual boun
   await editor.openSource(Uri.parse('webview-panel:webview-panel/webview-revisionRequest.review-old'));
   assert.deepEqual(current.sourceOpens, [uri.toString()], 'An unbound synthetic resource cannot guess a source');
 });
+test('Find in Review is scoped to the active RR preview and does not intercept global search', async t => {
+  const {contributes} = require('../package.json');
+  const command = 'revisionRequest.findInReview';
+  assert.equal(contributes.commands.find(item => item.command === command).icon, '$(search)');
+  for (const menu of ['editor/title', 'commandPalette']) {
+    assert.equal(contributes.menus[menu].find(item => item.command === command).when,
+      'activeWebviewPanelId == revisionRequest.review');
+  }
+  assert.ok(!contributes.keybindings?.some(item => item.command === command));
+
+  const {editor, uri} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0];
+  panel.webview.messages = [];
+  const virtual = Uri.parse('webview-panel:webview-panel/webview-revisionRequest.review-find');
+  await editor.findInReview(virtual);
+  await editor.findInReview();
+  assert.deepEqual(panel.webview.messages, [{type: 'showFind'}, {type: 'showFind'}]);
+  panel.webview.messages = [];
+  await editor.findInReview(Uri.joinPath(current.workspace, 'another.py.rr'));
+  panel.active = false;
+  await editor.findInReview(virtual);
+  assert.deepEqual(panel.webview.messages, []);
+  assert.deepEqual(current.sourceOpens, []);
+});
+
 test('layout title command targets only the active bound preview and never opens its synthetic URI', async t => {
   const {editor, uri} = setup(t);
   await editor.openPreview(uri); await tick();
@@ -946,23 +973,34 @@ test('toggling Quick Review in its active preview preserves position; revealing 
 });
 
 
-for (const type of ['openTargetLine', 'openTargetPdf']) test(type + ' messages bind navigation to the panel request, hunk and revision', async t => {
-  const {editor,uri,service}=setup(t),calls=[];
-  service[type]=async(...args)=>{calls.push(args);};
-  await editor.openPreview(uri);const panel=current.created[0];
-  const message={type,filePath:'inventory_report.py',hunkId:'pending-id',revision:'current-revision'};
-  panel.received.fire(message);await tick();
-  assert.deepEqual(calls,[[uri,message.filePath,message.hunkId,message.revision]]);
-  for(const invalid of [{...message,revision:undefined},{...message,hunkId:1},{...message,filePath:[]},{...message,line:9000},{...message,hunkId:''},{...message,revision:''},{...message,filePath:''}]) {
-    panel.webview.messages=[];panel.received.fire(invalid);await tick();
-    assert.equal(calls.length,1,'The webview cannot supply a raw line or malformed identity');
-    assert.match(panel.webview.messages.find(item=>item.error)?.error??'',/Invalid original-line navigation/);
+for (const type of ['openTargetLine', 'openTargetPdf']) test(type + ' opens to the right of the bound preview, ignoring the active group', async t => {
+  const {editor, uri, service} = setup(t), calls = [];
+  service[type] = async (...args) => {calls.push(args);};
+  await editor.openPreview(uri);
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  const message = {type, filePath: type === 'openTargetLine' ? 'inventory_report.py' : 'paper.tex', hunkId: 'pending-id', revision: 'current-revision'};
+  for (const [group, destination] of [[1, 2], [4, 5], [8, 9], [9, vscode.ViewColumn.Beside], [undefined, vscode.ViewColumn.Beside]]) {
+    panel.viewColumn = group; panel.active = group === 1;
+    panel.webview.messages = [];
+    await receive(message);
+    assert.equal(panel.webview.messages.some(item => item.type === 'state'), false, 'navigation must not rebuild the comparison');
+    assert.deepEqual(calls.pop(), [uri, message.filePath, message.hunkId, message.revision, destination]);
   }
-  service[type]=async()=>{throw Error('The original has changed since this request was created.');};
-  panel.webview.messages=[];panel.received.fire(message);await tick();
-  assert.match(panel.webview.messages.find(item=>item.error)?.error??'',/original has changed/);
+  for (const invalid of [
+    {...message, revision: undefined}, {...message, hunkId: 1}, {...message, filePath: []},
+    {...message, line: 9000}, {...message, viewColumn: 1}, {...message, column: 4}, {...message, uri: 'file:///other.rr'},
+    {...message, hunkId: ''}, {...message, revision: ''}, {...message, filePath: ''}
+  ]) {
+    panel.webview.messages = [];
+    await receive(invalid);
+    assert.equal(calls.length, 0, 'The webview cannot supply a raw line, group or malformed identity');
+    assert.match(panel.webview.messages.find(item => item.error)?.error ?? '', /Invalid original-line navigation/);
+  }
+  service[type] = async () => {throw Error('The original has changed since this request was created.');};
+  panel.webview.messages = [];
+  await receive(message);
+  assert.match(panel.webview.messages.find(item => item.error)?.error ?? '', /original has changed/);
 });
-
 
 test('refresh original binds the block to its preview and accepts only its saved .rr revision', async t => {
   const {editor, uri, service} = setup(t);
@@ -1188,6 +1226,68 @@ test('PDF stage events update only their bound panel without full review reads',
   assert.deepEqual(unrelated.webview.messages, []);
   panel.dispose(); pdfProgress.fire({uri, progress: {stage: 'saving', startedAt: 42, message: 'Saving…'}});
   assert.equal(panel.webview.messages.length, 5, 'disposed previews unsubscribe');
+});
+
+test('Cancel reaches the bound PDF build while the generator is busy, without waiting for a state refresh', async t => {
+  const {editor, uri, service, pdfProgress, progressByUri} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];
+  const buildId = require('node:crypto').randomUUID();
+  const progress = {stage: 'diffing', startedAt: 123, buildId, cancellable: true, message: 'Comparing LaTeX'};
+  const gate = deferred();
+  service.generateReviewPdf = async () => {
+    service.busy = true; progressByUri.set(uri.toString(), progress);
+    pdfProgress.fire({uri, progress});
+    await gate.promise;
+    service.busy = false; progressByUri.clear();
+  };
+  service.cancelReviewPdf = (...args) => {calls.push(args); return true;};
+  const pending = receive({type: 'generateReviewPdf', revision: 'current'});
+  try {
+    await tick(); assert.equal(service.busy, true);
+    const cancel = {type: 'cancelReviewPdf', buildId};
+    await receive({...cancel, uri: 'file:///other.rr'});
+    await receive({...cancel, buildId: ''});
+    await receive({...cancel, buildId: 12});
+    assert.deepEqual(calls, []);
+    await receive(cancel);
+    assert.deepEqual(calls, [[uri, buildId]]);
+  } finally {gate.resolve(); await pending;}
+});
+
+test('Copy log accepts only the current build log from the same preview and reports clipboard errors', async t => {
+  const {editor, uri, pdfProgress, pdfFinished} = setup(t);
+  await editor.openPreview(uri); await editor.openPreview(Uri.joinPath(current.workspace, 'other.tex.rr')); await tick();
+  const [panel, other] = current.created;
+  const receive = [...panel.received.listeners][0], unrelated = [...other.received.listeners][0];
+  const writes = [], previousClipboard = vscode.env.clipboard;
+  vscode.env.clipboard = {writeText: async text => {writes.push(text);}};
+  t.after(() => {vscode.env.clipboard = previousClipboard;});
+  const buildId = require('node:crypto').randomUUID(), log = 'pdflatex\n! Undefined control sequence.\nl.42 \\bad';
+  const copy = {type: 'copyPdfBuildLog', buildId};
+  pdfFinished.fire({uri, buildId, outcome: 'failed', error: 'review.tex:42', log});
+  const result = panel.webview.messages.at(-1);
+  assert.equal(result.type, 'pdfGenerationResult'); assert.equal(result.buildId, buildId);
+  assert.equal(result.error, 'review.tex:42'); assert.equal(result.log, log);
+  assert.equal(other.webview.messages.some(message => message.log === log), false);
+  await unrelated(copy);
+  assert.deepEqual(other.webview.messages.at(-1), {type: 'pdfBuildLogCopied', buildId, ok: false});
+  await receive({...copy, log: 'forged'});
+  assert.equal(panel.webview.messages.at(-1), result);
+  const stale = require('node:crypto').randomUUID();
+  await receive({...copy, buildId: stale});
+  assert.deepEqual(panel.webview.messages.at(-1), {type: 'pdfBuildLogCopied', buildId: stale, ok: false});
+  assert.deepEqual(writes, []);
+  await receive(copy);
+  assert.deepEqual(writes, [log]);
+  assert.deepEqual(panel.webview.messages.at(-1), {type: 'pdfBuildLogCopied', buildId, ok: true});
+  vscode.env.clipboard.writeText = async () => {throw Error('Clipboard unavailable');};
+  await receive(copy);
+  assert.deepEqual(panel.webview.messages.at(-1), {type: 'pdfBuildLogCopied', buildId, ok: false});
+  vscode.env.clipboard.writeText = async text => {writes.push(text);};
+  pdfProgress.fire({uri, progress: {stage: 'preparing', buildId: require('node:crypto').randomUUID(), message: 'Preparing', startedAt: 123}});
+  await receive(copy);
+  assert.deepEqual(writes, [log], 'starting a new build invalidates the previous log');
 });
 
 test('a preview opened during PDF compilation receives its initial state and current stage on ready', async t => {

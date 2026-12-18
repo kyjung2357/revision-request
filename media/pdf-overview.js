@@ -1,5 +1,8 @@
 // The track covers the entire document, even when only nearby pages are painted.
 export function createPdfOverview(scroll, rail) {
+  const bar = rail.parentElement;
+  const up = bar.querySelector('#scroll-up'), down = bar.querySelector('#scroll-down');
+  const line = 22;
   const thumb = rail.querySelector('.change-scrollbar-thumb');
   const layer = rail.querySelector('.change-markers');
   const markers = new Map();
@@ -9,6 +12,8 @@ export function createPdfOverview(scroll, rail) {
     const top = Math.max(0, Math.min(maximum, scroll.scrollTop));
     thumb.style.transform = 'translateY(' + (maximum ? travel * top / maximum : 0) + 'px)';
     rail.setAttribute('aria-valuenow', String(Math.round(top)));
+    up.disabled = top <= 0;
+    down.disabled = top >= maximum - .5;
   }
 
   function measure() {
@@ -108,14 +113,38 @@ export function createPdfOverview(scroll, rail) {
   rail.addEventListener('lostpointercapture', event => {
     if (event.pointerId === drag?.id) drag = null;
   });
-  rail.addEventListener('wheel', event => {
+  function bindArrow(button, delta) {
+    let timer;
+    const stop = () => clearTimeout(timer);
+    const step = () => { scroll.scrollTop += delta; };
+    function repeat() {
+      if (button.disabled) return;
+      step();
+      timer = setTimeout(repeat, 50);
+    }
+    button.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      event.preventDefault();
+      rail.focus({preventScroll: true});
+      button.setPointerCapture(event.pointerId);
+      step();
+      timer = setTimeout(repeat, 350);
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) button.addEventListener(type, stop);
+    window.addEventListener('blur', stop);
+    // Keyboard and assistive clicks have no preceding pointerdown.
+    button.addEventListener('click', event => { if (event.detail === 0) step(); });
+  }
+  bindArrow(up, -line);
+  bindArrow(down, line);
+  bar.addEventListener('wheel', event => {
     if (event.ctrlKey || event.altKey || event.shiftKey) return;
     event.preventDefault();
-    scroll.scrollTop += event.deltaY * (event.deltaMode === 1 ? 22 : event.deltaMode === 2 ? scroll.clientHeight : 1);
+    scroll.scrollTop += event.deltaY * (event.deltaMode === 1 ? line : event.deltaMode === 2 ? scroll.clientHeight : 1);
   }, {passive: false});
   rail.addEventListener('keydown', event => {
     const top = scroll.scrollTop, step = scroll.clientHeight * .9;
-    const next = {ArrowUp: top - 22, ArrowDown: top + 22, PageUp: top - step, PageDown: top + step, Home: 0, End: maximum}[event.key];
+    const next = {ArrowUp: top - line, ArrowDown: top + line, PageUp: top - step, PageDown: top + step, Home: 0, End: maximum}[event.key];
     if (typeof next !== 'number') return;
     event.preventDefault();
     scroll.scrollTop = next;
