@@ -311,6 +311,22 @@ for (const action of ['decide', 'undo']) test(action + ' batches write events in
   assert.deepEqual(panel.webview.messages.map(message => message.type), action === 'decide' ? ['busy', 'state', 'completionPrompt'] : ['busy', 'state']);
 });
 
+test('Clean dispatches only a complete request action and refreshes the preview without a completion prompt', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];
+  service.cleanRequest = async (...args) => { calls.push(args); };
+  const message = {type: 'cleanRequest', filePath: 'inventory_report.py', revision: 'visible'};
+  for (const invalid of [{...message, filePath: 123}, {...message, revision: undefined}]) {
+    await receive(invalid);
+    assert.equal(calls.length, 0);
+  }
+  panel.webview.messages = [];
+  await receive(message);
+  assert.deepEqual(calls, [[uri, message.filePath, message.revision]]);
+  assert.deepEqual(panel.webview.messages.map(m => m.type), ['state']);
+});
+
 test('external refresh bursts keep one state read in flight and discard its superseded result', async t => {
   const {editor, uri, service, changed} = setup(t);
   await editor.openPreview(uri); await tick();

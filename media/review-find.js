@@ -45,7 +45,9 @@ window.createReviewFind = function createReviewFind(root, beforeOpen, onFocusCha
   matchCase.textContent = 'Aa';
   const word = button(field, 'word', 'Match whole word', toggle);
   word.textContent = 'ab';
-  for (const option of [matchCase, word]) option.setAttribute('aria-pressed', 'false');
+  const changesOnly = button(field, 'rr', 'Search only in .rr change blocks', toggle);
+  changesOnly.textContent = '.rr';
+  for (const option of [matchCase, word, changesOnly]) option.setAttribute('aria-pressed', 'false');
   const count = part('output', 'rr-find-count', bar);
   count.id = 'rr-find-count';
   count.setAttribute('aria-live', 'polite');
@@ -60,9 +62,12 @@ window.createReviewFind = function createReviewFind(root, beforeOpen, onFocusCha
 
   let cells, hits = [], current = 0, marked, returnFocus, frame;
   const surfaces = '.code-text, .rr-notebook-line-text, .rr-notebook-output-text, .rr-notebook-markdown';
+  // Scope whole blocks, including both sides and every row of a multiline change.
+  const changeBlocks = '.hunk, .pending-editor-fallback, [data-notebook-group], [data-notebook-linked-group]';
   function readCells() {
     const result = [];
-    for (const cell of root.querySelectorAll(surfaces)) {
+    const selector = changesOnly.ariaPressed === 'true' ? ':is(' + changeBlocks + ') :is(' + surfaces + ')' : surfaces;
+    for (const cell of root.querySelectorAll(selector)) {
       // The transparent textarea and its highlighted mirror describe the
       // same text. Use only the mirror, even when it is inert.
       if (cell.closest('details:not([open])') || !cell.getClientRects().length) continue;
@@ -168,6 +173,7 @@ window.createReviewFind = function createReviewFind(root, beforeOpen, onFocusCha
   function toggle(event) {
     const node = event.currentTarget;
     node.ariaPressed = String(node.ariaPressed !== 'true');
+    if (node === changesOnly) cells = null;
     search(true);
     input.focus({preventScroll: true});
   }

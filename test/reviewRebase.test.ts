@@ -3,7 +3,7 @@ import test from 'node:test';
 import { renderAccepted, computeHunks, type Decision } from '../src/core';
 import { parseRequestDocument, resolveRequest, type RequestEntry, type RevisionRequest } from '../src/request';
 import { createTrackedReview, rebaseTrackedReview, transitionTrackedReview, reconfigureTrackedReview,
-  projectTrackedReview, refreshPendingOriginal, validateTrackedReview, type TrackedReview } from '../src/reviewRebase';
+  projectTrackedReview, refreshPendingOriginal, cleanPendingReview, validateTrackedReview, type TrackedReview } from '../src/reviewRebase';
 const entry = (line: number, before: string | null, after: string | null, status: Decision = 'pending'): RequestEntry => ({line, before, after, status});
 function fixture(text: string, entries: RequestEntry[]) {
   const request: RevisionRequest = {path: 'sample.tex', request: entries};
@@ -19,6 +19,29 @@ function consistent(review: TrackedReview) {
   assert.deepEqual(computeHunks(projection.file), projection.hunks);
   return projection;
 }
+
+test('Clean preserves insertion order when an accepted deletion merges two source positions', () => {
+  const {request, resolved, tracked} = fixture('head\nremove\ntail\n', [
+    entry(3, null, 'B'), entry(1, 'head', 'HEAD'), entry(2, null, 'A'), entry(2, 'remove', null, 'accepted')
+  ]);
+  const cleaned = cleanPendingReview(JSON.stringify(request), resolved, tracked);
+  const next = parseRequestDocument(cleaned.text);
+  assert.deepEqual(next.request.map(e => [e.line, e.after]), [[2, 'A'], [1, 'HEAD'], [2, 'B']]);
+  assert.equal(cleaned.baseline, 'head\ntail\n');
+  assert.equal(resolveRequest(next, cleaned.baseline).file.after, 'HEAD\nA\nB\ntail\n');
+});
+
+test('Clean preserves appends on either side of a new EOF separator and a pending final line edit', () => {
+  for (const ending of ['\n','\r\n','\r']) {
+    const {request, resolved, tracked} = fixture('a' + ending + 'b', [
+      entry(2, 'b', 'B'), entry(3, null, 'before'), entry(3, null, 'middle', 'accepted'), entry(3, null, 'after')
+    ]);
+    const cleaned = cleanPendingReview(JSON.stringify(request), resolved, tracked);
+    const next = resolveRequest(parseRequestDocument(cleaned.text), cleaned.baseline);
+    assert.equal(next.file.after, ['a','B','before','middle','after'].join(ending));
+    assert.equal(cleaned.baseline, ['a','b','middle'].join(ending));
+  }
+});
 
 test('projected line numbers follow the proposed text across pending, resolved and rebased hunks', () => {
   const {tracked} = fixture('head\r\none\r\ntwo\r\nthree\r\nfour\r\nfive', [

@@ -124,15 +124,19 @@
       {
         \begin { \__rrreview_block_begin:n }
         \end   { \__rrreview_block_end:n }
-        \label { \__rrreview_block_label:n }
+        \label { \__rrreview_block_label: }
         \item  { \__rrreview_list_item: }
         \[     { \__rrreview_flush: \__rrreview_bracket:w }
         \par   { \__rrreview_flush: \par \__rrreview_block_scan: }
       }
       { \tl_put_right:Nn \l__rrreview_block_tl { #1 } \__rrreview_block_scan: }
   }
-\cs_new_protected:Npn \__rrreview_block_label:n #1
-  { \__rrreview_flush: \label{#1} \__rrreview_block_scan: }
+\NewDocumentCommand \__rrreview_block_label: { o m }
+  {
+    \__rrreview_flush:
+    \IfNoValueTF{#1}{\label{#2}}{\label[#1]{#2}}
+    \__rrreview_block_scan:
+  }
 \NewDocumentCommand \__rrreview_block_todo: { o m }
   {
     \__rrreview_flush:

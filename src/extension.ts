@@ -11,7 +11,7 @@ import { findDirtyFile, findRevisionRequests } from './workspaceFiles';
 import {SourcePdfViewer} from './latexNavigation';
 import {ReviewPdfEditor, PDF_REVIEW_VIEW} from './reviewPdfEditor';
 import {checkPdfReplacementSupport} from './reviewPdfDocument';
-import { createTrackedReview, rebaseTrackedReview, reconfigureTrackedReview, transitionTrackedReview, projectTrackedReview, validateTrackedReview, refreshPendingOriginal, type TrackedReview } from './reviewRebase';
+import { createTrackedReview, rebaseTrackedReview, reconfigureTrackedReview, transitionTrackedReview, projectTrackedReview, validateTrackedReview, refreshPendingOriginal, cleanPendingReview, type TrackedReview } from './reviewRebase';
 import { parseRequestDocument, proposalIdentity, resolveRequest, patchRequestStatuses, editResolvedPendingRequest, ensureRequestTime, type RevisionRequest } from './request';
 import {registerMcpManagement} from './mcpManagement';
 import { McpHost } from './mcpHost';
@@ -460,11 +460,21 @@ export class ReviewService implements vscode.Disposable {
     if (decode(await vscode.workspace.fs.readFile(target)) !== (tracking?.text ?? chosen.review.expectedTarget) || await findDirtyFile(target.fsPath)) {
       throw new Error('The original changed during recovery.');
     }
-    const baseline = outcome === 'new' ? journal.newBaseline ?? journal.baseline : journal.baseline;
-    await this.context.workspaceState.update(this.baselineKey(uri, journal.generation, chosen.review.identity), baseline);
-    if (tracking) await this.context.workspaceState.update(this.trackingKey(uri, journal.generation, chosen.review.identity), tracking);
-    await this.context.workspaceState.update(this.journalKey(uri), undefined);
+    await this.finishJournal(uri, journal, chosen.review.identity, tracking, outcome);
     return outcome;
+  }
+  private async finishJournal(uri: vscode.Uri, journal: ReviewTransaction, identity: string, tracking: TrackedReview | undefined, outcome: 'new' | 'old') {
+    const baseline = outcome === 'new' ? journal.newBaseline ?? journal.baseline : journal.baseline;
+    const key = this.baselineKey(uri, journal.generation, identity);
+    if (this.context.workspaceState.get<string>(key) !== baseline) await this.context.workspaceState.update(key, baseline);
+    if (tracking) await this.context.workspaceState.update(this.trackingKey(uri, journal.generation, identity), tracking);
+    // Clean makes the verified saved text the new original. A changed baseline
+    // no longer belongs to the Git commit used to create the old request.
+    if (outcome === 'new' && journal.newBaseline !== undefined) {
+      const pin = this.gitOriginalKey(uri, journal.generation);
+      if (this.context.workspaceState.get(pin)) await this.context.workspaceState.update(pin, undefined);
+    }
+    await this.context.workspaceState.update(this.journalKey(uri), undefined);
   }
   private async prepareReview(uri: vscode.Uri, fillTime = true) {
     await this.recoverReview(uri);
@@ -549,12 +559,7 @@ export class ReviewService implements vscode.Disposable {
         }
         if (text !== loaded.savedText) await this.writeRawRequest(uri, loaded, text, writesStarted ? undefined : beginWrites);
         if (decode(await vscode.workspace.fs.readFile(target.uri)) !== newTracking.text || await findDirtyFile(target.uri.fsPath)) throw new Error('The original changed while saving the review status.');
-        const baselineKey = this.baselineKey(uri, loaded.generation, next.review.identity);
-        if (this.context.workspaceState.get<string>(baselineKey) !== nextBaseline) {
-          await this.context.workspaceState.update(baselineKey, nextBaseline);
-        }
-        await this.context.workspaceState.update(this.trackingKey(uri, loaded.generation, next.review.identity), newTracking);
-        await this.context.workspaceState.update(this.journalKey(uri), undefined);
+        await this.finishJournal(uri, journal, next.review.identity, newTracking, 'new');
       } catch (error) {
         if (!writesStarted) {
           // A late source edit can invalidate a prepared transaction. If nothing
@@ -1536,6 +1541,23 @@ export class ReviewService implements vscode.Disposable {
       this.completionPrompts.delete(uri.toString());
     }, signal);
   }
+  async cleanRequest(uri: vscode.Uri, filePath: string, revision: string): Promise<void> {
+    await this.runExclusive(async () => {
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before cleaning a request.');
+      await this.prepareReview(uri, false);
+      const loaded = await this.load(uri);
+      if (loaded.revision !== revision || loaded.resolved.request.path !== filePath) {
+        throw new Error('The request changed. Refresh the preview before cleaning it.');
+      }
+      if (isNotebookPath(filePath)) throw new Error('Clean is unavailable for notebooks.');
+      if (loaded.resolved.request.request.every(entry => entry.status === 'pending')) return;
+      if (!loaded.tracking) throw new Error('Clean requires a verified saved original.');
+      const cleaned = cleanPendingReview(loaded.savedText, loaded.resolved.review, loaded.tracking);
+      // This transaction refuses a changed original and never replays decisions.
+      await this.commitReview(uri, loaded, cleaned.text, 'user', {refreshedOriginal: cleaned});
+      this.completionPrompts.delete(uri.toString());
+    });
+  }
   async undoFile(uri: vscode.Uri, filePath: string, revision: string, origin: DecisionOrigin = 'user') {
     assertDecisionOrigin(origin);
     if (typeof filePath !== 'string' || !filePath || typeof revision !== 'string' || !revision) {
@@ -1760,7 +1782,7 @@ export class ReviewService implements vscode.Disposable {
     if (!file) throw new Error('Unknown request file.');
     const hunks = computeHunks(file), decisions = this.fileDecisions(file, loaded.decisions);
     const index = hunks.findIndex(item => item.id === hunkId), hunk = hunks[index];
-    if (!hunk || hunk.oldLines === 0 || decisions[hunk.id] !== 'pending') {
+    if (!hunk || decisions[hunk.id] !== 'pending') {
       throw new Error('Choose an existing original line in a pending change.');
     }
     this.assertEditable(loaded, hunkId);
@@ -1772,8 +1794,14 @@ export class ReviewService implements vscode.Disposable {
       throw new Error('The original changed while opening its line. Refresh the preview and try again.');
     }
     const mapped = loaded.tracking?.entries.find(item => item.hunk.id === hunkId);
-    const line = mapped ? target.current.slice(0, mapped.start).split(/\r\n|\r|\n/).length - 1 :
+    let line = mapped ? target.current.slice(0, mapped.start).split(/\r\n|\r|\n/).length - 1 :
       hunk.oldStart - 1 + hunks.slice(0, index).reduce((offset, item) => offset + (decisions[item.id] === 'accepted' ? item.newLines - item.oldLines : 0), 0);
+    if (!hunk.oldLines) {
+      // Insertions go before the next original line. At EOF, target the
+      // last physical source row rather than the editor's trailing blank row.
+      const last = document.lineCount - (/[\r\n]$/.test(target.current) ? 2 : 1);
+      line = Math.min(line, Math.max(0, last));
+    }
     if (line < 0 || line >= document.lineCount) throw new Error('The original line is no longer available. Refresh the preview.');
     return {document, line};
   }
@@ -2311,6 +2339,11 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
               await this.service.undo(uri, message.filePath, message.hunkId, message.revision);
               quickDecisionSucceeded = true;
               break;
+            case 'cleanRequest':
+              if (typeof message.filePath !== 'string' || !message.filePath || typeof message.revision !== 'string' || !message.revision ||
+                  Object.keys(message).some(key => !['type', 'filePath', 'revision'].includes(key))) throw new Error('Invalid Clean action.');
+              await this.service.cleanRequest(uri, message.filePath, message.revision);
+              break;
             case 'undoFile':
               if (typeof message.filePath !== 'string' || !message.filePath || typeof message.revision !== 'string' || !message.revision ||
                   Object.keys(message).some(key => !['type', 'filePath', 'revision'].includes(key))) throw new Error('Invalid pending-all action.');
@@ -2740,6 +2773,8 @@ export async function activate(context: vscode.ExtensionContext) {
       service.decide(uri, file, hunk, decision, revision),
     undo: (uri: vscode.Uri, file: string, hunk: string, revision: string) =>
       service.undo(uri, file, hunk, revision),
+    cleanRequest: (uri: vscode.Uri, file: string, revision: string) =>
+      service.cleanRequest(uri, file, revision),
     undoFile: (uri: vscode.Uri, file: string, revision: string) =>
       service.undoFile(uri, file, revision)
   };

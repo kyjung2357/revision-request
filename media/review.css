@@ -103,7 +103,8 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .original-actions > .original-pdf-button { grid-column: 2; }
 .original-actions > .original-refresh-button { grid-column: 3; display: grid; place-items: center; padding: 0; }
 .original-refresh-icon { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
-.original-action-gutter.has-review-controls { flex-direction: column; gap: 2px; padding-bottom: 2px; }
+.original-action-gutter.has-review-controls, .action-gutter.has-insertion-controls { flex-direction: column; gap: 2px; padding-bottom: 2px; }
+.action-gutter.has-insertion-controls { justify-content: flex-start; }
 .hunk { margin: 0; padding: 0; }
 .hunk-conflict-message { margin: 0; padding: 4px 14px; font: 11px/1.5 var(--vscode-font-family, system-ui, sans-serif); color: var(--vscode-errorForeground, #f48771); background: var(--vscode-inputValidation-errorBackground, rgba(248,81,73,.1)); white-space: pre-wrap; overflow-wrap: anywhere; }
 .hunk-conflict:focus { outline: none; }
@@ -250,7 +251,8 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .file-action-group { display: grid; grid-template-columns: auto calc(var(--rr-action-gutter) + var(--rr-pending-all-width)); align-items: center; flex: 0 0 auto; margin-left: auto; }
 .review-app:not(.layout-unified) .file-action-group { width: 100%; grid-template-columns: minmax(0, 1fr) calc(var(--rr-action-gutter) + var(--rr-pending-all-width)); padding-left: 14px; }
 .quick-review-toggle { --rr-quick-yellow: #f2d64b; --rr-quick-dark: #3a3215; color: var(--rr-quick-yellow); background: var(--rr-quick-dark); border-color: transparent; display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 24px; margin: 0; padding: 0 7px; font-size: 11px; line-height: 22px; justify-self: start; }
-.finish-editing { height: 24px; padding: 0 7px; font-size: 11px; line-height: 22px; justify-self: start; }
+.review-tools { display: inline-flex; align-items: center; gap: 4px; justify-self: start; }
+.clean-request, .finish-editing { height: 24px; padding: 0 7px; font-size: 11px; line-height: 22px; justify-self: start; }
 .quick-review-icon { width: 16px; height: 16px; flex: 0 0 16px; color: currentColor; fill: currentColor; stroke: none; stroke-linecap: round; stroke-linejoin: round; }
 .quick-review-toggle:hover:not(:disabled) { color: var(--rr-quick-yellow); background: #4b411d; }
 .quick-review-toggle.is-active { color: var(--rr-quick-dark); background: var(--rr-quick-yellow); border-color: var(--rr-quick-dark); }
@@ -258,8 +260,19 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .quick-review-toggle:disabled { opacity: .45; }
 .inline-actions .quick-review-selected { outline: 2px solid var(--vscode-editorWarning-foreground, #cca700); outline-offset: 1px; }
 @media (max-width: 650px) {
-  .quick-review-toggle, .finish-editing { font-size: 10px; gap: 3px; padding-inline: 4px; }
+  .quick-review-toggle, .clean-request, .finish-editing { font-size: 10px; gap: 3px; padding-inline: 4px; }
   .review-app:not(.layout-unified) .file-action-group { padding-left: 10px; }
+}
+
+/* Leave the bulk buttons aligned with the inline action gutter on narrow splits. */
+@media (max-width: 740px) {
+  .review-app:not(.layout-unified) .quick-review-toggle { width: 24px; padding: 0; }
+  .review-app:not(.layout-unified) .quick-review-toggle span,
+  .review-app:not(.layout-unified) .finish-editing + .clean-request { display: none; }
+}
+@media (max-width: 590px) {
+  .review-app:not(.layout-unified) .file-action-group { grid-template-columns: minmax(0, 1fr); row-gap: 4px; }
+  .review-app:not(.layout-unified) .file-actions { justify-self: end; width: min(100%, calc(var(--rr-action-gutter) + var(--rr-pending-all-width))); padding-left: 0; }
 }
 
 .pdf-review-bar { flex: 0 0 auto; padding: 7px 14px; border-bottom: 1px solid var(--rr-border); display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
@@ -339,6 +352,7 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .pdf-generation-status[hidden], .pdf-generation-spinner[hidden] { display: none; }
 .pdf-generation-warnings { flex-basis: 100%; color: var(--vscode-editorWarning-foreground); overflow-wrap: anywhere; }
 .pdf-generation-warnings summary { cursor: pointer; }
+.pdf-generation-warnings ul { max-height: min(12em, 25vh); overflow: auto; user-select: text; }
 .pdf-generation-elapsed { flex-shrink: 0; color: var(--rr-muted); font-variant-numeric: tabular-nums; }
 .pdf-generation-failed strong { display: block; color: var(--vscode-errorForeground, #f48771); font-size: 12px; font-weight: 600; }
 .pdf-build-error { display: block; white-space: pre-wrap; max-height: 6em; overflow: auto; }
@@ -438,6 +452,7 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
   background: var(--vscode-inputOption-activeBackground, color-mix(in srgb, var(--rr-focus) 28%, transparent));
   border-color: var(--vscode-inputOption-activeBorder, var(--find-accent));
 }
+#rr-find-rr { flex-basis: 28px; font-size: 12px; font-weight: 600; }
 #rr-find-word { position: relative; padding-bottom: 3px; font-size: 12px; }
 #rr-find-word::after {
   position: absolute;

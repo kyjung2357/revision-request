@@ -135,6 +135,13 @@ test('moved labels and their references are renamed only inside deleted material
   assert.equal(result.text, block(statement.replace('{old}', '{moved}')) + del(expected) + live);
 });
 
+test('typed labels and wrapped cleveref lists follow deleted targets without changing live links', () => {
+  const old = '\\label[lemma]{lem:a} \\Cref{sec:b,\n  lem:a} \\eqref{eq:c}';
+  const renamed = '\\label[lemma]{rrdeleted:lem:a} \\Cref{sec:b,\n  rrdeleted:lem:a} \\eqref{eq:c}';
+  const result = adaptLatexReviewMarkup(del(old) + old, new Map([['lem:a','rrdeleted:lem:a']]));
+  assert.equal(result.text, del(renamed) + old);
+});
+
 test('paragraph, explicit par and list item deletions become complete block deletions', () => {
   for (const body of ['first\n\nsecond', 'first\r\n \t\r\nsecond',
     String.raw`first\par second`, String.raw`\item[Old label] old content`]) {

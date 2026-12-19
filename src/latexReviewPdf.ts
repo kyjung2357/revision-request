@@ -562,17 +562,39 @@ function labelCounts(source: string) {
   return result;
 }
 
-// A label moved from a deleted statement to a new one must still resolve in
-// both versions. Leave ambiguous or genuinely duplicated labels to validation.
-function movedLabels(before: string, after: string, deleted: string) {
+// Isolate one deleted definition from one live definition, whether the
+// label moved (1 -> 1) or the proposal removes a duplicate (2 -> 1).
+// Multiple deleted targets are ambiguous. Keep them subject to validation.
+function deletedLabelNames(before: string, after: string, deleted: string) {
   const old = labelCounts(before), current = labelCounts(after), names = new Map<string, string>();
-  for (const name of labelCounts(deleted).keys()) {
+  for (const [name, removed] of labelCounts(deleted)) {
+    const count = old.get(name);
+    if (removed !== 1 || (count !== 1 && count !== 2) || current.get(name) !== 1) continue;
     const replacement = 'rrdeleted:' + name;
-    if (old.get(name) === 1 && current.get(name) === 1 && !old.has(replacement) && !current.has(replacement)) {
+    if (!old.has(replacement) && !current.has(replacement)) {
       names.set(name, replacement);
     }
   }
   return names;
+}
+
+function* referenceKeys(source: string) {
+  const references = /\\(?:[cC]ref|ref|eqref|pageref|[aA]utoref|[vV]ref|labelcref|labelcpageref)\*?\s*\{([\w.,: \t\r\n-]+)\}|\\[\s\S]/g;
+  for (const match of maskNonCode(source).matchAll(references)) {
+    for (const key of match[1]?.split(',') ?? []) yield key.trim();
+  }
+}
+
+// A removed standalone equation normally loses its number. Keep a private
+// target only when both the definition and all its references disappear.
+function retiredEquationKeys(before: string, after: string) {
+  const old = labelCounts(before), current = labelCounts(after);
+  const keys = new Set(referenceKeys(before));
+  for (const name of referenceKeys(after)) keys.delete(name);
+  for (const name of keys) {
+    if (old.get(name) !== 1 || current.has(name) || old.has('rrdeleted:' + name) || current.has('rrdeleted:' + name)) keys.delete(name);
+  }
+  return keys;
 }
 
 interface LabelRename {oldKey: string; newKey: string}
@@ -588,10 +610,7 @@ function reviewLabelAliases(before: string, after: string, changes: Map<number, 
     }
     // Warn about surviving references in the proposal, independently of
     // the review-only aliases used to print them in the comparison.
-    const references = /\\(?:[cC]ref|ref|eqref|pageref|[aA]utoref|[vV]ref|labelcref|labelcpageref)\*?\s*\{([\w.,: \t-]+)\}|\\[\s\S]/g;
-    for (const match of maskNonCode(after).matchAll(references)) {
-      for (const key of match[1]?.split(',') ?? []) if (aliases.has(key.trim())) stale.add(key.trim());
-    }
+    for (const key of referenceKeys(after)) if (aliases.has(key)) stale.add(key);
   }
   return {
     preamble: [...aliases].map(([oldKey, newKey]) => '\\RRpdfalias{' + oldKey + '}{' + newKey + '}\n').join(''),
@@ -607,6 +626,8 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
   labelEntries: Map<number, LabelRename>) {
   const first: ComparisonToken[] = [], second: ComparisonToken[] = [];
   const deletions: string[] = [];
+  const numbered = new Map<string, string>();
+  let retired: Set<string> | undefined;
   for (let i = 0; i < left.length; i++) {
     const a = left[i]!, b = right[i]!, end = left[i + 1], otherEnd = right[i + 1];
     const block = a.original.startsWith('\\RRpdfanchor{') && end?.original.startsWith('\\RRpdfend{');
@@ -623,6 +644,7 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
       // Compare isolated math before passing the surrounding prose to latexdiff.
       // A removed numbered display needs its delimiters, but not its live label.
       let content: string | undefined;
+      let privateNumber = false;
       const rename = safe && block && old.startsWith('\\label') ? labelRename(old, next) : undefined;
       if (rename && rename.old.command === old && rename.next.command === next) {
         content = next;
@@ -631,6 +653,15 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
       if (safe && block && old && content === undefined) {
         content = !next.trim() ? deletedReviewDisplay(old)
           : displayMathDelta(old, next) ?? inlineMathDelta(old, next);
+        if (content && !next.trim() && /^\s*\\begin\{equation\}/.test(old) &&
+            !/\\(?:tag|nonumber|notag)\b|\\begin\{cases\}/.test(old)) {
+          const [label, extra] = literalLabels(old);
+          if (label && !extra && (retired ??= retiredEquationKeys(before, after)).has(label.key)) {
+            numbered.set(label.key, 'rrdeleted:' + label.key);
+            content = markReviewDeletion(old);
+            privateNumber = true;
+          }
+        }
       }
       if (safe && content === undefined && (statement ||
           (edge && old.trim() !== next.trim() && isReviewInlineCommand(old) && isReviewInlineCommand(next)) ||
@@ -642,7 +673,8 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
         // A theorem can break to the next page after a vertical destination.
         // Queue the anchor on its first paragraph, including its heading.
         const anchor = statement ? '\\par\\RRpdfwithtext{' + a.original + '}' : a.original;
-        const rendered = anchor + content + end.original;
+        let rendered = anchor + content + end.original;
+        if (privateNumber) rendered = '\\RRpdfdeletedequation{' + rendered + '}';
         const marked = a.marked + end.marked;
         first.push({...a, original: a.original + old + end.original, marked, rendered});
         second.push({...b, original: b.original + next + otherEnd.original, marked});
@@ -653,7 +685,8 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
     first.push(a);
     second.push(b);
   }
-  const labels = deletions.length ? movedLabels(before, after, deletions.join('\n')) : undefined;
+  const labels = deletions.length ? deletedLabelNames(before, after, deletions.join('\n')) : new Map<string, string>();
+  for (const [key, name] of numbered) labels.set(key, name);
   // Otherwise latexdiff can consume a following TeX group as another argument
   // of the last guard, even when the group spans many other review entries.
   // The separator is part of the exact token checked by restoreComparison.
@@ -668,7 +701,7 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
     a.marked += '.';
     b.marked += '.';
   }
-  return [first, second, labels] as const;
+  return [first, second, labels.size ? labels : undefined] as const;
 }
 
 // A large braced paragraph can make latexdiff spend minutes matching a
@@ -988,46 +1021,23 @@ async function feedbackDigest(output: string, signal?: AbortSignal): Promise<str
   } catch { signal?.throwIfAborted(); return undefined; }
 }
 
-function untouchedLabels(source: string): Map<string, number> {
-  const counts = new Map<string, number>();
-  let changed = false, depth = 0;
-  const commands = /\\RRpdf(anchor|end)\{[A-Za-z0-9_-]+\}|\\label\s*\{([^{}\r\n]+)\}|\\[\s\S]|[{}]/g;
-  const code = maskNonCode(source);
-  const body = code.slice(Math.max(0, code.search(/\\begin\s*\{document\}/)));
-  for (const match of body.matchAll(commands)) {
-    // A standalone color declaration can span whole sections of a marked manuscript.
-    if (match[0] === '{' && (depth || !body.startsWith('{\\color{', match.index!) ||
-      (match.index && body[match.index - 1] !== '\n'))) depth++;
-    if (match[0] === '}' && depth) depth--;
-    if (match[1]) changed = match[1] === 'anchor';
-    // Macro arguments and changed lines cannot prove that a label was unchanged.
-    if (match[2]) counts.set(match[2], changed || depth ? NaN : (counts.get(match[2]) ?? 0) + 1);
-  }
-  return counts;
-}
-
-// Accept only warnings accounted for by unchanged literal labels in the input
-// and output snapshots. A macro, extra occurrence or unknown warning is ambiguous.
-function existingDuplicateLabels(log: string, aux: string, marked: {before: string; after: string}): string[] {
-  const fail = () => { throw new Error('The review PDF contains duplicate labels. Review these changes in the source preview.'); };
-  const flat = log.replace(/\r?\n/g, ''); // TeX can wrap the label or the diagnostic itself.
-  const warnings = [...flat.matchAll(/LaTeX Warning: Label \x60([A-Za-z0-9_.:-]+(?:@cref)?)' multiply defined\./g)];
-  if (!warnings.length || warnings.length !== (flat.match(/multiply defined/g) ?? []).length) fail();
-  const before = untouchedLabels(marked.before), after = untouchedLabels(marked.after);
-  const counts = new Map<string, number>();
-  for (const match of aux.matchAll(/^\\newlabel\{([^{}\r\n]+)\}/gm)) {
-    counts.set(match[1]!, (counts.get(match[1]!) ?? 0) + 1);
-  }
+// A duplicate label can affect references, but does not invalidate a PDF or its
+// review anchors. The comparison may contain labels from either version.
+function duplicateLabelWarnings(log: string): string[] {
+  const flat = log.replace(/\r?\n/g, ''); // TeX can wrap the key or diagnostic.
   const names = new Set<string>();
-  for (const warning of warnings) {
-    const name = warning[1]!, base = name.replace(/@cref$/, '');
-    const count = counts.get(base);
-    if (!count || count < 2 || count !== before.get(base) || count !== after.get(base)) fail();
-    // cleveref writes a companion label for each real one.
-    if (name !== base && (count !== counts.get(name) || before.has(name) || after.has(name))) fail();
-    names.add(base);
+  for (const match of flat.matchAll(/LaTeX Warning: Label \x60([^\x60]{1,512}?)' multiply defined\./g)) {
+    names.add(match[1]!);
   }
-  return [...names];
+  if (!names.size && !flat.includes('There were multiply-defined labels')) return [];
+  // Collapse cleveref's companion records only when the base key is also present.
+  const keys = [...names].filter(key => !key.endsWith('@cref') || !names.has(key.slice(0, -5)));
+  const risk = 'Some reference numbers or links may be incorrect.';
+  const heading = keys.length === 1 ? 'Duplicate label' : 'Duplicate labels';
+  const list = keys.slice(0, 100).join(', ') + (keys.length > 100 ? ', …' : '');
+  if (!list) return [heading + ' in the review PDF. ' + risk];
+  if (list.length <= 160) return [heading + ' (' + list + '). ' + risk];
+  return [heading + ' in the review PDF. ' + risk, heading + ': ' + list];
 }
 
 /** Build a disposable project. Never write to the target, request, or their dependencies. */
@@ -1096,27 +1106,23 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
       previousFeedback = feedback;
     }
   }
-  const duplicates = /(?:Label.*multiply defined|There were multiply-defined labels)/.test(log)
-    ? existingDuplicateLabels(log, (await readBounded(path.join(output,'review.aux'), MAX_OUTPUT, 'LaTeX labels',signal)).toString('utf8'), marked)
-    : [];
   const pdf=new Uint8Array(await readBounded(path.join(output,'review.pdf'),MAX_PDF,'Generated PDF',signal));
   build.report({stage: 'annotating', message: 'Locating changes in the compiled PDF…'});
   const anchors=await readReviewAnchors(pdf,input.entries.map(entry=>entry.id),signal);
   signal?.throwIfAborted();
   for (const index of comparison.labelEntries.keys()) anchors[index].structureOnly = true;
+  const duplicates = duplicateLabelWarnings(log);
   const warnings=[...new Set(log.split(/\r?\n/).filter(line=>/(?:LaTeX|Package).*Warning:|Overfull \\hbox/.test(line)
     && !(duplicates.length && /LaTeX Warning: (?:Label \x60|There were multiply-defined labels)/.test(line))))].slice(0,30);
   if(useExistingBibliography) warnings.unshift('Used the existing bibliography because no local bibliography database was found.');
   if(/(?:Citation|Reference)\b[^\r\n]*\bundefined\b|undefined (?:references|citations)\b/i.test(log)) {
     warnings.unshift('Some references or citations are unresolved in the review PDF.');
   }
-  if (duplicates.length) {
-    warnings.unshift('The original has ' + duplicates.length + ' duplicate ' + (duplicates.length === 1 ? 'label' : 'labels') +
-      '. References may point to the wrong location.', 'Duplicate labels in the original: ' + duplicates.slice(0,30).join(', ') + (duplicates.length > 30 ? ', …' : ''));
-  }
   if (comparison.aliases.stale.length) {
     warnings.unshift('The proposal still uses old label names. Check the references before applying these changes. The review PDF resolves ' +
       comparison.aliases.stale.slice(0, 10).join(', ') + (comparison.aliases.stale.length > 10 ? ', …' : ''));
   }
+  // Only the first warning is visible before expanding the compiler details.
+  warnings.unshift(...duplicates);
   return {pdf,anchors,warnings,rightPadding: displayRightPadding(reviewTex, log, anchors)};
 }

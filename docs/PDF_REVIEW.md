@@ -65,13 +65,17 @@ Review markup protects complete citations and references, including starred form
 
 Preamble, macro-definition, comment-only and whitespace-only changes need source review. Separate entries that share a physical source line must be merged before PDF generation. Every exported entry must have a verifiable position in the compiled PDF.
 
+### Labels in deleted passages
+
+If a proposal removes one of two statements with the same label, the review PDF keeps the original key on the surviving statement. The struck-out copy and its references use a separate destination. A standalone equation cited only in deleted text can receive a review-only number such as `(D1)`. This leaves the numbering of the remaining equations unchanged.
+
 ### Renaming labels
 
 An entry that renames a single literal `\label{old}` to `\label{new}` can be reviewed in the PDF, even on a line by itself. The label may follow unchanged text, `\item` or the start of an equation. Its margin row has a **TeX** cue and its own Accept and Ignore controls. Use **⋯ → Show TeX change** in the built-in viewer to see the original and proposed keys. A document containing only labels gets one page for these controls.
 
 The disposable comparison declares the proposed key once. If a unique old name disappears, the review preamble lets references to that name use the new label's number and link, including its `cleveref` record. A name that is still defined keeps its own number. The generator warns when it detects literal references to a retired name in the proposal. Check the corresponding reference edits before import. Accepting the rename does not implicitly accept any reference edits or add aliases to the manuscript.
 
-This rule covers literal keys made from ASCII letters, digits, underscores, periods, colons and hyphens. A fixed optional label type can be preserved. Use source review for label-only additions, removals, computed keys or several simultaneous key changes within one entry. New duplicate labels still block generation.
+This rule covers literal keys made from ASCII letters, digits, underscores, periods, colons and hyphens. A fixed optional label type can be preserved. Use source review for label-only additions, removals, computed keys or several simultaneous key changes within one entry.
 
 ### Change boundaries and compiler warnings
 
@@ -93,7 +97,7 @@ When TeX reports an overwide display on a line tagged with a verified change, th
 
 The preview shows the first warning and lists the rest under **Additional compiler warnings**.
 
-- A duplicate label blocks generation unless its literal definitions are outside the changes and the counts in both copies match the compiled label records. Confirmed existing duplicates produce a warning because links may point to the wrong location. A new or ambiguous duplicate still blocks generation.
+- If LaTeX reports duplicate labels, you can still use **Open PDF review** once the PDF and all review positions pass validation. Check the reference numbers and links for the listed labels. Long lists appear under **Additional compiler warnings**. A `cleveref` companion ending in `@cref` is grouped with its label.
 - Check unresolved references and citations even after a successful export. A reference in struck-out text can display `??` if latexdiff omitted the corresponding deleted label. Use the original source to check it.
 
 ## Keep the export and source together

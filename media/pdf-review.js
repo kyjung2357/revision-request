@@ -365,7 +365,7 @@ function revealSource(){
   box.top+y*box.height-bounds.top-pagesNode.clientHeight/2);
  const marker=document.createElement('div');
  marker.className='source-location';marker.setAttribute('aria-hidden','true');
- marker.style.top=100*y+'%';marker.style.setProperty('--source-x',100*x+'%');
+ marker.style.top=100*y+'%';
  page.node.append(marker);setTimeout(()=>marker.remove(),3000);
  schedule();
 }

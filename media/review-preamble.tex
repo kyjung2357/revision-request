@@ -42,9 +42,19 @@
 \newcommand{\RRpdfanchor}[1]{%
   \ifdefined\hypertarget\hypertarget{rrreview.#1}{}\else\RRpdfdestination{#1}\fi}
 \newcommand{\RRpdfend}[1]{}
+\makeatletter
+% Number referenced, deleted-only equations independently of the live sequence.
+\newcounter{RRdeletedequation}
+\newcommand{\RRpdfdeletedequation}[1]{%
+  \begingroup
+    \let\c@equation\c@RRdeletedequation
+    \let\cl@equation\@empty
+    \def\theequation{D\arabic{equation}}%
+    \def\theHequation{rrdeleted.\arabic{equation}}%
+    #1%
+  \endgroup}
 % amsmath measures an alignment before typesetting the actual rows.
 % Only the final pass may emit the destination for a display change.
-\makeatletter
 \newcommand{\RRpdfwithdisplay}[1]{%
   \protected\def\RRpdfplacedestination{%
     \@ifundefined{ifmeasuring@}{#1}{\ifmeasuring@\else#1\fi}}}

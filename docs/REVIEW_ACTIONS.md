@@ -19,11 +19,11 @@ The preview defaults to unified view, with removed text followed by proposed tex
 
 Opening a request or using **Open Preview** moves to its first pending change, starting with the removed rows in unified view. A request with none pending starts at the top. Ordinary Accept, Ignore, Undo, and refreshes preserve your place. Reopening preserves an unsaved draft but does not leave a hidden editor or old decision button focused.
 
-Press **Ctrl+F** (**Cmd+F** on macOS) or select **Find in Review** in the preview title bar to search the original and proposed text in either layout. Use **Match Case** or **Match Whole Word** to narrow the results. In the search box, press **Enter** or **F3** for the next match and **Shift+Enter** or **Shift+F3** for the previous match. Press **Esc** to close the search.
+Press **Ctrl+F** (**Cmd+F** on macOS) or select **Find in Review** in the preview title bar to search the original and proposed text in either layout. Turn on **.rr** beside **ab** to search only the visible change blocks, including both versions and any unsaved draft. Turn it off to include the surrounding text again. **Match Case** and **Match Whole Word** work in either scope. In the search box, press **Enter** or **F3** for the next match and **Shift+Enter** or **Shift+F3** for the previous match. Press **Esc** to close the search.
 
 The 15px scrollbar marks pending removals in red and additions in green. Accepted blocks keep only a green marker and ignored blocks keep only a red one. Undo restores the pending markers. Click a marker to jump to its block, or drag the thumb to scroll. In side-by-side view, drag the divider immediately left of the scrollbar to resize the columns; double-click it to restore equal widths. Both code areas keep the same wrapping width.
 
-Use **TeX** or **PDF** on the first removed row to open the original beside the preview. The preview keeps its focus and both buttons reuse the group on its right. **TeX** centers the original line. **PDF** opens the compiled document in a read-only viewer and briefly highlights that line using SyncTeX. It leaves the TeX editor closed and never starts a build. Other file types show **Source** and disable **PDF**.
+Use **TeX** or **PDF** to open the original beside the preview. For replacements and deletions, these buttons appear on the first removed row. For an insertion, they sit below **Accept** and **Ignore** and jump to the line that will follow the new text, or to the last source line for an append. The preview keeps its focus and both buttons reuse the group on its right. **TeX** centers the original line. **PDF** opens the compiled document in a read-only viewer and briefly highlights that line using SyncTeX. It leaves the TeX editor closed and never starts a build. Other file types show **Source** and disable **PDF**.
 
 PDF navigation needs a trusted workspace and a compiled PDF inside it. It uses the document root and the LaTeX Workshop output directory, job name, and auxiliary directory settings. For line jumps, compile the original with `-synctex=1` and make `synctex` available on PATH. If the position is unavailable, the PDF opens with a notice.
 
@@ -70,6 +70,8 @@ Click proposed code to edit it in place, in either layout. Multiline blocks rema
 | **Ignore** | Discard the draft and ignore that proposal without changing the original. |
 | **Escape** | Return multiple cursors to one; with one cursor, discard the draft. |
 | Editor undo shortcut | Undo typing or a menu transformation within the draft. |
+
+**Clean**, next to **Quick Review**, permanently removes accepted and ignored entries from the saved `.rr` in one click. It keeps the current source, including accepted edits, and updates pending line numbers to match it. If all entries were reviewed, the request file stays with an empty list. **Undo** and **Pending all** cannot restore removed entries. Regenerate any review PDF for the cleaned request.
 
 **Pending all**, immediately left of **Accept all**, returns every accepted or ignored entry to pending in one operation. It undoes accepted source changes while preserving unrelated manual edits; ignored entries only change status. If any reviewed entry cannot safely be undone, nothing is reset. The button is disabled when everything is already pending. It also works in a retained, closed request and does not ask to delete it.
 

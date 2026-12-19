@@ -386,8 +386,10 @@ async function checkSourcePdf(){
  const position=()=>cdp.eval('('+(()=>{
   const mark=document.querySelector('.source-location'),page=mark.parentElement.getBoundingClientRect();
   const view=document.getElementById('pages'),bounds=view.getBoundingClientRect();
-  return {centered:Math.abs(mark.getBoundingClientRect().top-bounds.top-view.clientHeight/2)<1.5,
-   x:parseFloat(mark.style.getPropertyValue('--source-x'))/100,y:(mark.getBoundingClientRect().top-page.top)/page.height};
+  const line=getComputedStyle(mark,'::before'),rect=mark.getBoundingClientRect();
+  return {centered:Math.abs(rect.top-bounds.top-view.clientHeight/2)<1.5,y:(rect.top-page.top)/page.height,
+   lineOnly:line.content!=='none' && parseFloat(line.height)>0 && line.left==='0px' && line.right==='0px' &&
+    line.backgroundColor!=='rgba(0, 0, 0, 0)' && getComputedStyle(mark,'::after').content==='none'};
  }).toString()+')()');
  await setScreen(740);await cdp.send('Page.reload',{ignoreCache:true});
  await poll(atPage(4));await poll('!!document.querySelector(\'[data-page-number="3"] canvas\')');
@@ -395,7 +397,7 @@ async function checkSourcePdf(){
  assert.ok(await cdp.eval('document.getElementById("zoom-review").hidden && document.getElementById("save-status").hidden && !document.querySelector(".pdf-controls,.change-scrollbar-marker")'));
  assert.equal(await cdp.eval('window.__xss'),0);
  const first=await position();
- assert.ok(first.centered&&Math.abs(first.x-215/612)<.001&&Math.abs(first.y-266/792)<.001);
+ assert.ok(first.centered&&first.lineOnly&&Math.abs(first.y-266/792)<.001);
  await capture('source-pdf');
  await click('#zoom-in');
  await cdp.eval('window.__firstSheet=document.querySelector(".pdf-page");window.__zoom=document.getElementById("zoom-value").textContent');
@@ -404,7 +406,7 @@ async function checkSourcePdf(){
  await send({type:'sourceLocation',pdfHash,location:{page:8,x:350,y:92}});await poll(atPage(8));
  assert.ok(await cdp.eval('document.querySelector(".pdf-page")===window.__firstSheet && document.getElementById("zoom-value").textContent===window.__zoom'));
  const second=await position();
- assert.ok(second.centered&&Math.abs(second.x-.5)<.001&&Math.abs(second.y-92/880)<.001);
+ assert.ok(second.centered&&second.lineOnly&&Math.abs(second.y-92/880)<.001);
  await poll('!document.querySelector(".source-location")',5000);
  await click('#zoom-fit');await click('#previous-page');await poll('document.getElementById("page-number").value==="7"');
  assert.ok(await cdp.eval('!document.querySelector(".change-scrollbar-thumb").hidden&&document.querySelector(".change-scrollbar").getAttribute("aria-label")==="Scroll PDF"'));
@@ -416,7 +418,7 @@ async function checkSourcePdf(){
  await poll(atPage(3));
  await send({type:'flush',requestId:'not-a-review'});
  assert.deepEqual(await cdp.eval('window.__messages'),[{type:'ready'}]);
- results.push('Read-only source PDF centers SyncTeX positions, follows the latest jump, preserves zoom on reuse, and works without SyncTeX or interactive annotations.');
+ results.push('Read-only source PDF highlights only the centered SyncTeX line, follows the latest jump, preserves zoom on reuse, and works without SyncTeX or interactive annotations.');
 }
 async function main(){
  await fs.mkdir(runDir,{recursive:true});await fs.writeFile(filename,await fixture());await startServer();await setupEditor();await startBrowser();

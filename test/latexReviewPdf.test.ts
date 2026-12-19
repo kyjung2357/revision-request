@@ -835,12 +835,12 @@ test('real PDF reports pre-existing duplicate labels and their cleveref companio
   const result = await generateLatexReviewPdf({workspaceRoot:workspace, targetPath, source,
     entries:[entry(source,'Old prose.','New prose.')], outputDirectory:path.join(workspace,'.codex-review-output')});
   assert.equal(result.anchors.length,1);
-  assert.match(result.warnings[0]!, /original has 1 duplicate label\./);
-  assert.equal(result.warnings[1], 'Duplicate labels in the original: ' + label);
+  assert.equal(result.warnings[0], 'Duplicate label (' + label + '). Some reference numbers or links may be incorrect.');
+  assert.doesNotMatch(result.warnings.join('\n'), /@cref|multiply.defined/);
   assert.equal(await fs.readFile(targetPath, 'utf8'),source);
 });
 
-test('real PDF rejects new duplicate labels and duplicates that cannot be verified as untouched',
+test('real PDF warns about new and ambiguous duplicate labels without blocking review',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
   const workspace = await fs.mkdtemp(path.resolve('.codex-review-duplicate-'));
   const targetPath = path.join(workspace,'paper.tex');
@@ -853,10 +853,140 @@ test('real PDF rejects new duplicate labels and duplicates that cannot be verifi
     const source = ['\\documentclass{article}', '\\newcommand{\\secondlabel}{\\label{one}}', '\\begin{document}',
       '\\section{One}\\label{one}', 'Old prose.', second, '\\end{document}', ''].join('\n');
     await fs.writeFile(targetPath,source);
-    await assert.rejects(generateLatexReviewPdf({workspaceRoot:workspace, targetPath, source,
-      entries:[entry(source,old,replacement)], outputDirectory:path.join(workspace,'.codex-'+name)}), /duplicate labels/, name);
+    const change = entry(source, old, replacement);
+    const result = await generateLatexReviewPdf({workspaceRoot:workspace, targetPath, source,
+      entries:[change], outputDirectory:path.join(workspace,'.codex-'+name)});
+    assert.deepEqual(result.anchors.map(a => a.entryId), [change.id], name);
+    assert.match(result.warnings[0]!, /Duplicate label \(one\).*reference numbers or links may be incorrect/, name);
+    assert.equal((await PDFDocument.load(result.pdf)).getPageCount(), 1, name);
     assert.equal(await fs.readFile(targetPath,'utf8'),source);
   }
+});
+
+test('only deleted references to a retired equation receive a private number', async () => {
+  const equation = '\\begin{equation}\\label{eq:gone}x=1\\end{equation}\n';
+  const proof = 'Use \\eqref{eq:gone} and \\cref{eq:gone} here.\n';
+  const source = String.raw`\documentclass{article}
+\usepackage{amsmath,hyperref,cleveref}
+\begin{document}
+\begin{equation}\label{eq:first}a=0\end{equation}
+${equation}${proof}\begin{equation}\label{eq:next}b=2\end{equation}
+See \eqref{eq:next}.
+\end{document}
+`;
+  const removal = entry(source, equation, '', 'gone');
+  const entries = [removal, {...entry(source, proof, '', 'proof'), index: 1}];
+  const compare = (changes: PdfReviewSourceEntry[]) => {
+    const diff = prepareLatexdiffComparison(prepareReviewSources(source, changes), changes);
+    return diff.restore(diff.before);
+  };
+  // Don't mask an actual stale reference in the proposed document.
+  assert.doesNotMatch(compare([removal]).text, /\\RRpdfdeletedequation/);
+  assert.equal(compare(entries).labels?.get('eq:gone'), 'rrdeleted:eq:gone');
+  if (process.env.RR_TEST_LATEX !== '1') return;
+  const dir = await checkCompiledFixture(source, entries);
+  const aux = await fs.readFile(path.join(dir, 'review.aux'), 'utf8');
+  assert.ok(aux.includes('\\newlabel{rrdeleted:eq:gone}{{D1}'));
+  assert.ok(aux.includes('\\newlabel{rrdeleted:eq:gone@cref}'));
+  assert.ok(aux.includes('\\newlabel{eq:next}{{2}'));
+  assert.ok(!aux.includes('\\newlabel{eq:gone}'));
+  assert.doesNotMatch(await fs.readFile(path.join(dir, 'review.log'), 'utf8'), /undefined references|multiply defined|duplicate ignored/);
+});
+
+function duplicateStatementDeletion() {
+  const lemma = String.raw`\begin{lemma}\label{lem:shared}
+Discard this bound.
+\begin{align}
+  x &= y \label{eq:shared}\\
+  y &= z \notag
+\end{align}
+\end{lemma}
+`;
+  const theorem = String.raw`\begin{theorem}\label[theorem]{thm:shared}
+Discard this consequence of \cref{lem:shared,sec:keep} and \eqref{eq:shared}.
+\end{theorem}
+`;
+  const source = String.raw`\documentclass{article}
+\usepackage{amsmath,hyperref,cleveref}
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\begin{document}
+\section{Bounds}\label{sec:keep}
+${(lemma + theorem).replaceAll('Discard', 'Keep')}
+${lemma}
+${theorem}
+See \ref{thm:shared}.
+\section{Appendix}\label{sec:appendix}
+\end{document}
+`;
+  const entries = [entry(source, lemma, '', 'oldlemma'), {...entry(source, theorem, '', 'oldtheorem'), index: 1}];
+  return {source, entries};
+}
+
+test('deleting one of two statements isolates only the old labels, including nested align rows', () => {
+  const {source, entries} = duplicateStatementDeletion();
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+  for (const side of [comparison.before, comparison.after]) {
+    const restored = comparison.restore(side);
+    assert.equal(restored.misplaced, undefined);
+    assert.deepEqual(Object.fromEntries(restored.labels ?? []), {
+      'lem:shared': 'rrdeleted:lem:shared', 'eq:shared': 'rrdeleted:eq:shared', 'thm:shared': 'rrdeleted:thm:shared',
+    });
+  }
+});
+
+test('ambiguous deleted targets and a pre-existing private key cannot claim a label', () => {
+  const {source, entries} = duplicateStatementDeletion();
+  const labels = (text: string, changes: PdfReviewSourceEntry[]) => {
+    const comparison = prepareLatexdiffComparison(prepareReviewSources(text, changes), changes);
+    return comparison.restore(comparison.before).labels;
+  };
+  const collision = source.replace('\\end{document}', '\\label{rrdeleted:lem:shared}\n\\end{document}');
+  assert.equal(labels(collision, entries)?.has('lem:shared'), false);
+  const extra = '\\begin{lemma}\\label{lem:shared}Another deletion.\\end{lemma}\n';
+  const repeated = source.replace('\\end{document}', extra + '\\end{document}');
+  const changes = [...entries, {...entry(repeated, extra, '', 'extra'), index: 2}];
+  assert.equal(labels(repeated, changes)?.has('lem:shared'), false);
+});
+
+test('real PDF gives deleted duplicate statements distinct links and keeps surviving references live',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const {source, entries} = duplicateStatementDeletion();
+  const directory = await checkCompiledFixture(source, entries);
+  const tex = await fs.readFile(path.join(directory, 'review.tex'), 'utf8');
+  assert.ok(tex.includes('Keep this consequence of \\cref{lem:shared,sec:keep} and \\eqref{eq:shared}.'));
+  assert.ok(tex.includes('Discard this consequence of \\cref{rrdeleted:lem:shared,sec:keep} and \\eqref{rrdeleted:eq:shared}.'));
+  assert.ok(tex.includes('See \\ref{thm:shared}.'));
+  for (const env of ['lemma','theorem']) assert.ok(tex.includes('\\RRdelblock{\\begin{' + env + '}'));
+  const aux = (await fs.readFile(path.join(directory, 'review.aux'), 'utf8')).split(/\r?\n/);
+  const destinations = new Set<string>();
+  for (const key of ['lem:shared', 'eq:shared', 'thm:shared']) {
+    for (const [name, number] of [[key, '1'], ['rrdeleted:' + key, '2']]) {
+      const rows = aux.filter(line => line.startsWith('\\newlabel{' + name + '}'));
+      assert.equal(rows.length, 1, name);
+      assert.ok(rows[0].startsWith('\\newlabel{' + name + '}{{' + number + '}'), rows[0]);
+      const destination = rows[0].match(/\}\{([^{}]+)\}\{\}\}$/)?.[1];
+      assert.ok(destination && !destinations.has(destination), rows[0]);
+      destinations.add(destination);
+      assert.equal(aux.filter(line => line.startsWith('\\newlabel{' + name + '@cref}')).length, 1, name);
+    }
+  }
+  const log = await fs.readFile(path.join(directory, 'review.log'), 'utf8');
+  assert.doesNotMatch(log, /undefined references|Reference .* undefined|multiply-defined labels|duplicate ignored/);
+});
+
+test('real PDF reports a live duplicate even when a statement with the same key is deleted',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const {source, entries} = duplicateStatementDeletion();
+  entries.push({...entry(source, '\\label{sec:appendix}', '\\label{lem:shared}', 'newduplicate'), index: 2});
+  const workspaceRoot = await fs.mkdtemp(path.resolve('.codex-review-duplicate-'));
+  const targetPath = path.join(workspaceRoot, 'paper.tex');
+  await fs.writeFile(targetPath, source);
+  const result = await generateLatexReviewPdf({workspaceRoot, targetPath, source, entries,
+    outputDirectory:path.join(workspaceRoot,'.codex-review-output')});
+  assert.deepEqual(result.anchors.map(a => a.entryId), entries.map(e => e.id));
+  assert.match(result.warnings[0]!, /Duplicate label.*lem:shared/);
+  assert.doesNotMatch(result.warnings.join('\n'), /@cref|multiply.defined/);
 });
 
 function statementChanges() {
@@ -1368,6 +1498,46 @@ test('cancelling an active comparison stops its entire process tree and prevents
   assert.equal(await fs.readFile(input.targetPath,'utf8'),article);
 });
 
+test('duplicate warnings need no aux file and never bypass PDF or anchor validation', async t => {
+  const input = await temporaryBuild(t);
+  const doc = await PDFDocument.create(), page = doc.addPage();
+  const missingAnchor = await doc.save();
+  const id = input.entries[0]!.id;
+  doc.catalog.set(PDFName.of('Names'), doc.context.obj({Dests: {Names: [
+    PDFString.of('rrreview.' + id), [page.ref, PDFName.of('XYZ'), 22, 530, null]]}}));
+  const valid = await doc.save();
+  const proc = require('node:child_process') as typeof import('node:child_process'), spawn = proc.spawn;
+  let log = [
+    "LaTeX Warning: Reference \x60missing' undefined.",
+    "LaTeX Warning: Label \x60lem:first' multiply defined.",
+    "LaTeX Warning: Label \x60lem:first@cref' multiply defined.",
+    "LaTeX Warning: Label \x60eq:sec\r\nond/2' multiply def\nined.",
+    "LaTeX Warning: Label \x60lem:first' multiply defined.",
+    'LaTeX Warning: There were multiply-defined labels.',
+  ].join('\n');
+  let output: Uint8Array | undefined = valid;
+  t.mock.method(proc, 'spawn', ((command:string, args:string[], options:import('node:child_process').SpawnOptions) => {
+    if (/latexdiff/.test(command)) return spawn(process.execPath, ['-e',
+      'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', args.at(-1)!], options);
+    assert.equal(command, 'pdflatex');
+    if (args.includes('--version')) return spawn(process.execPath, ['--version'], options);
+    if (output) require('node:fs').writeFileSync(path.join(String(options.cwd), 'review.pdf'), output);
+    return spawn(process.execPath, ['-e', 'console.log(' + JSON.stringify(log) + ')'], options);
+  }) as typeof proc.spawn);
+  const build = (name:string) => generateLatexReviewPdf({...input, outputDirectory:input.outputDirectory + '-' + name});
+  const result = await build('valid');
+  assert.deepEqual(result.anchors.map(a => a.entryId), [id]);
+  assert.equal(result.warnings[0], 'Duplicate labels (lem:first, eq:second/2). Some reference numbers or links may be incorrect.');
+  assert.ok(result.warnings.some(w => w.includes('unresolved')));
+  assert.doesNotMatch(result.warnings.join('\n'), /@cref|multiply.defined/);
+  log = 'LaTeX Warning: There were multiply-defined labels.';
+  assert.match((await build('summary')).warnings[0]!, /Duplicate labels.*reference numbers or links/);
+  output = missingAnchor;
+  await assert.rejects(build('unmarked'), /could not uniquely locate/);
+  output = undefined;
+  await assert.rejects(build('missing'), {code:'ENOENT'});
+});
+
 test('tool diagnostics include compiler output and the bounded review.log tail without comparison source',async t=>{
   const input=await temporaryBuild(t);
   const proc=require('node:child_process') as typeof import('node:child_process'), spawn=proc.spawn;
@@ -1383,7 +1553,7 @@ test('tool diagnostics include compiler output and the bounded review.log tail w
     if (args.includes('--version')) return spawn(process.execPath,['--version'],options);
     return spawn(process.execPath,['-e',[
       'require("node:fs").writeFileSync("review.log","DISCARDED"+".".repeat(32768)+"Reason at line 77");',
-      'console.log("DISCARDED"+".".repeat(32768)+"\\n! Missing token.");',
+      'console.log("DISCARDED"+".".repeat(32768)+"\\nLaTeX Warning: There were multiply-defined labels.\\n! Missing token.");',
       'console.error("Compiler diagnostic");process.exitCode=1;'
     ].join('')],options);
   }) as typeof proc.spawn);

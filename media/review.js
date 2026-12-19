@@ -256,6 +256,7 @@
       ? reviewItems(file).some(item => hasPendingReview(item) && item.conflict) : hunk?.conflict))) return;
     if (message.type === 'undo' && hunk?.undoBlocked) return;
     if (message.type === 'undoFile' && undoFileProblem(file)) return;
+    if (message.type === 'cleanRequest' && (completion || draftQueue.length || cleanRequestProblem(file))) return;
     if (message.type === 'acceptThrough' && acceptThroughProblem(file, hunk)) return;
     if (message.type === 'refreshOriginal') {
       if (!state.trusted || file?.issue || !hunk || decisionOf(hunk) !== 'pending') return;
@@ -276,7 +277,7 @@
       pdfGenerationResult = null; updatePdfGenerationPresentation();
     }
     dismissedErrors.clear();
-    if (message.type === 'decideFile' || message.type === 'undoFile' || message.hunkId === openWhy) openWhy = null;
+    if (message.type === 'decideFile' || message.type === 'undoFile' || message.type === 'cleanRequest' || message.hunkId === openWhy) openWhy = null;
     closeActionMenu();
     saveViewState();
     lockReviewControls();
@@ -297,6 +298,14 @@
     const items = reviewItems(file);
     if (!items.some(hunk => decisionOf(hunk) !== 'pending')) return 'There are no reviewed changes to reset';
     return file.issue || notebookProblem(file) || items.find(hunk => decisionOf(hunk) !== 'pending' && hunk.undoBlocked)?.undoBlocked || '';
+  }
+  function cleanRequestProblem(file) {
+    if (!file || file.notebook) return 'Clean is available for text requests only';
+    if (!state.trusted) return 'Trust this workspace to clean the request';
+    if (file.issue) return file.issue;
+    if (file.hunks.some(hunk => hunk.conflict)) return 'Resolve or ignore conflicting changes before cleaning';
+    if (!file.hunks.some(hunk => ['accepted', 'ignored'].includes(hunk.decision))) return 'No accepted or ignored changes to remove';
+    return '';
   }
   function counts(hunks) {
     const result = { pending: 0, accepted: 0, ignored: 0, mixed: 0 };
@@ -396,22 +405,27 @@
     }
     return parts.length ? parts.join('\n') : null;
   }
-  function addOriginalNavigation(cell, file, hunk, busy) {
-    const gutter = element('span', 'action-gutter original-action-gutter');
-    const actions = element('div', 'original-actions');
+  function sourceNavigation(file, hunk, busy, insertion = false) {
+    const actions = element('div', insertion ? 'original-actions insertion-actions' : 'original-actions');
+    const location = insertion ? 'insertion point' : 'original line';
     const isTex = /\.(?:tex|ltx|latex)$/i.test(file.path);
     const blocked = busy || Boolean(file.issue || hunk.conflict);
     actions.append(
       button(isTex ? 'TeX' : 'Source', 'button button-secondary button-inline original-line-button',
         () => post({type: 'openTargetLine', filePath: file.path, hunkId: hunk.id, revision: state.revision}),
         {disabled: blocked, key: file.path + ':' + hunk.id + ':original',
-          title: file.issue || hunk.conflict || 'Go to original line', label: 'Go to original line for change ' + (hunk.index + 1)}),
+          title: file.issue || hunk.conflict || 'Go to ' + location, label: 'Go to ' + location + ' for change ' + (hunk.index + 1)}),
       button('PDF', 'button button-secondary button-inline original-pdf-button',
         () => post({type: 'openTargetPdf', filePath: file.path, hunkId: hunk.id, revision: state.revision}),
         {disabled: blocked || !isTex || !state.trusted, key: file.path + ':' + hunk.id + ':pdf',
-          title: file.issue || hunk.conflict || (!isTex ? 'PDF navigation is available for LaTeX files' : !state.trusted ? 'Trust this workspace to navigate to the PDF' : 'Open the compiled PDF on the right at this line using SyncTeX'),
+          title: file.issue || hunk.conflict || (!isTex ? 'PDF navigation is available for LaTeX files' : !state.trusted ? 'Trust this workspace to navigate to the PDF' : 'Open the compiled PDF on the right at this ' + location + ' using SyncTeX'),
           label: 'Go to PDF for change ' + (hunk.index + 1)})
     );
+    return actions;
+  }
+  function addOriginalNavigation(cell, file, hunk, busy) {
+    const gutter = element('span', 'action-gutter original-action-gutter');
+    const actions = sourceNavigation(file, hunk, busy);
     const refresh = button('', 'button button-ghost button-inline original-refresh-button',
       () => decide({type: 'refreshOriginal', filePath: file.path, hunkId: hunk.id}),
       {disabled: busy || Boolean(editing || file.issue) || !state.trusted, key: file.path + ':' + hunk.id + ':refresh-original',
@@ -427,6 +441,10 @@
     refresh.append(icon);
     actions.append(refresh);
     gutter.append(actions); cell.classList.add('with-original-action'); cell.append(gutter);
+  }
+  function addInsertionNavigation(gutter, file, hunk, busy) {
+    if (gutter.childElementCount) gutter.classList.add('has-insertion-controls');
+    gutter.append(sourceNavigation(file, hunk, busy, true));
   }
   function hasExplanation(hunk) {
     return typeof hunk?.explanation === 'string' && Boolean(hunk.explanation.trim());
@@ -533,8 +551,8 @@
       cell.closest('.diff-row').classList.add('editing-row');
       directInput.dataset.focusKey = 'edit:draft';
       root.querySelector('.why-popover')?.remove();
-      cell.querySelector('.action-gutter').replaceChildren(editorActions());
-      for (const control of root.querySelectorAll('.inline-actions button,.file-actions button,.original-refresh-button')) {
+      cell.querySelector('.inline-actions').replaceWith(editorActions());
+      for (const control of root.querySelectorAll('.inline-actions button,.file-actions button,.clean-request,.original-refresh-button')) {
         if (!control.dataset.focusKey?.startsWith('edit:')) control.disabled = true;
       }
       for (const input of root.querySelectorAll('.direct-editor-input')) {
@@ -1112,7 +1130,11 @@
     const error = currentHunk?.conflict || (stale ? 'The request changed while this proposal was open. Copy any edits you want to keep before pressing Escape and reopening the proposal.' : editing.error);
     if (error) { const notice = element('p', 'pending-editor-error', error); notice.setAttribute('role', 'alert'); content.append(notice); }
     const gutter = element('span', 'action-gutter');
-    gutter.append(editorActions()); editor.append(number, marker, content, gutter); row.append(original, editor);
+    gutter.append(editorActions());
+    if (!originalLines.length && currentHunk && currentHunk.operation !== 'delete') {
+      addInsertionNavigation(gutter, currentFile, currentHunk, state.busy || awaitingDecision || editing.saving || staleEditor());
+    }
+    editor.append(number, marker, content, gutter); row.append(original, editor);
     textarea.setSelectionRange(Math.min(editing.selectionStart || 0, textarea.value.length), Math.min(editing.selectionEnd || 0, textarea.value.length), editing.selectionDirection || 'none');
     return row;
   }
@@ -1213,6 +1235,11 @@
         proposed.tabIndex = -1;
         proposed.querySelector('.action-gutter').append(
           hunkControls(controls.file, controls.hunk, controls.decision, controls.busy));
+      }
+      // Use the second line's existing gutter for multiline insertions.
+      // Only a one-line insertion needs to stack both controls in one cell.
+      if (pending && controls && !left.length && hasRight && index === Math.min(1, right.length - 1)) {
+        addInsertionNavigation(proposed.querySelector('.action-gutter'), controls.file, controls.hunk, controls.busy);
       }
       row.append(original, proposed);
       if (!controls && cursor.contextRows) cursor.contextRows.set(rowKey, {
@@ -1674,7 +1701,7 @@
   }
   function lockReviewControls() {
     const active = document.activeElement;
-    if (!editing?.saving && active?.matches('.inline-actions button,.file-actions button,.rr-notebook-actions button')) {
+    if (!editing?.saving && active?.matches('.inline-actions button,.file-actions button,.clean-request,.rr-notebook-actions button')) {
       decisionFocus = {key: active.dataset.focusKey, hunk: active.dataset.hunk,
         notebookGroup: active.closest('[data-notebook-group],[data-notebook-linked-group]')?.dataset.notebookGroup || active.closest('[data-notebook-linked-group]')?.dataset.notebookLinkedGroup,
         notebookCell: active.closest('[data-notebook-cell]')?.dataset.notebookCell,
@@ -1682,7 +1709,7 @@
     }
     // PDF progress is a live status; do not defer its announcements behind a busy ancestor.
     root.querySelector('.review-app')?.setAttribute('aria-busy', String(!pdfGeneration));
-    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.quick-review-toggle,.finish-editing,.pdf-review-controls button:not(.pdf-review-cancel),.rr-notebook-actions button')) control.disabled = true;
+    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.review-tools button,.pdf-review-controls button:not(.pdf-review-cancel),.rr-notebook-actions button')) control.disabled = true;
     for (const input of root.querySelectorAll('.pending-editor-textarea')) {
       if (!draftWrite || editing?.saving || input.dataset.hunk !== editing?.hunkId) input.readOnly = true;
     }
@@ -2395,7 +2422,16 @@
             { disabled: busy || !state.trusted || Boolean(notebookProblem(file)) || !hasPending, key: file.path + ':ignoreFile' })
         );
         const group=element('div','file-action-group');
-        if (!notebook) group.append(editing ? finishEditingButton() : quickReviewButton(busy || !quickAllowed()));
+        if (!notebook) {
+          const tools = element('div', 'review-tools');
+          const cleanProblem = cleanRequestProblem(file);
+          tools.append(editing ? finishEditingButton() : quickReviewButton(busy || !quickAllowed()),
+            button('Clean', 'button button-secondary clean-request',
+              () => decide({type: 'cleanRequest', filePath: file.path}),
+              {key: file.path + ':cleanRequest', disabled: busy || Boolean(cleanProblem),
+                title: cleanProblem || 'Permanently remove accepted and ignored changes from the .rr file. The original file stays unchanged.'}));
+          group.append(tools);
+        }
         group.append(actions);
         summaryRow.append(group);
       }

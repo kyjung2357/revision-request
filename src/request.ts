@@ -273,12 +273,50 @@ function property(text: string, start: number, name: string): Range | undefined 
   }
   return found;
 }
-function requestEntries(text: string): Range[] {
+function requestArray(text: string): Range {
   const root = whitespace(text, text.startsWith('\uFEFF') ? 1 : 0), array = property(text, root, 'request');
   if (!array) throw new Error('The request array is missing.');
+  return array;
+}
+function requestEntries(text: string, array = requestArray(text)): Range[] {
   const result: Range[] = []; let index = whitespace(text, array.start + 1);
   while (text[index] !== ']') { const end = valueEnd(text, index); result.push({start: index, end}); index = whitespace(text, end); if (text[index] !== ',') break; index = whitespace(text, index + 1); }
   return result;
+}
+/** Keep the original JSON for pending entries, changing only their line tokens.
+ * Other metadata, escapes, line endings and the optional BOM are untouched. */
+export function keepPendingEntries(text: string, lines: ReadonlyMap<number, number>) {
+  const doc = parseRequestDocument(text), array = requestArray(text), entries = requestEntries(text, array);
+  // Accepted deletions can merge insertion points. In those slots retain
+  // source order (Map iteration order), even for an unsorted request.
+  const insertions = new Map<number, number[]>();
+  for (const [index, line] of lines) {
+    if (doc.request[index]?.before !== null) continue;
+    const group = insertions.get(line) ?? [];
+    group.push(index);
+    insertions.set(line, group);
+  }
+  for (const group of insertions.values()) group.reverse();
+  const parts = [text.slice(0, array.start + 1)], indices: number[] = [];
+  for (const [slot, entry] of doc.request.entries()) {
+    if (entry.status !== 'pending') continue;
+    const line = lines.get(slot);
+    if (!line) throw new Error('A pending change is missing its original line.');
+    const index = entry.before === null ? insertions.get(line)!.pop()! : slot;
+    const range = entries[index]!;
+    parts.push(indices.length ? text.slice(entries[slot - 1]!.end, entries[slot]!.start) : text.slice(array.start + 1, entries[0]!.start));
+    indices.push(index);
+    if (line === doc.request[index]!.line) {
+      parts.push(text.slice(range.start, range.end));
+    } else {
+      const token = property(text, range.start, 'line')!;
+      parts.push(text.slice(range.start, token.start), String(line), text.slice(token.end, range.end));
+    }
+  }
+  if (indices.length !== lines.size) throw new Error('The pending changes no longer match this request.');
+  if (indices.length) parts.push(text.slice(entries[entries.length - 1]!.end, array.end - 1));
+  parts.push(text.slice(array.end - 1));
+  return {text: parts.join(''), indices};
 }
 function removeRequestEntry(text: string, entries: Range[], index: number): string {
   const start = index === entries.length - 1 && index > 0 ? entries[index - 1]!.end : entries[index]!.start;

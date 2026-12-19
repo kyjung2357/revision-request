@@ -283,7 +283,7 @@ const diffCommand = /\\DIF(?:add|del)(?:begin|end)?(?![A-Za-z@])/y;
 // Apply the same label mapping to deleted statements and separate deleted
 // prose referring to them. Unchanged and added references keep the live key.
 function renameDeletedReferences(text: string, labels: ReadonlyMap<string, string>): string {
-  const token = /\\(?:label|[cC]ref|ref|eqref|pageref|[aA]utoref|[vV]ref|labelcref|labelcpageref)\*?\s*\{([\w.,: \t-]+)\}|\\[\s\S]|%[^\r\n]*/g;
+  const token = /\\(?:label(?:\[[\w.:-]+\])?|[cC]ref|ref|eqref|pageref|[aA]utoref|[vV]ref|labelcref|labelcpageref)\*?\s*\{([\w.,: \t\r\n-]+)\}|\\[\s\S]|%[^\r\n]*/g;
   return text.replace(token, (match, keys?: string) => {
     if (!keys) return match;
     return match.slice(0, match.indexOf('{') + 1) + keys.replace(/[\w.:-]+/g, key => labels.get(key) ?? key) + '}';

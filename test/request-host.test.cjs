@@ -155,6 +155,147 @@ test('Statuses persist, revisions change, and opening never writes original', as
   await api.undo(item.request, item.relative, state.files[0].hunks[0].id, state.revision);
   assert.equal(await read(item.target), item.before); assert.deepEqual(await statuses(item), ['pending', 'ignored']);
 });
+test('Clean rebuilds portable pending positions from accepted blocks and saved manual edits without writing the target', async () => {
+  const item = await fixture('\uFEFFone\r\ntwo\r\nmiddle value\r\nuntouched\r\nstay\r\nlast', [
+    {line: 6, before: 'last', after: 'LAST', status: 'pending', reason: 'end', extra: [3]},
+    {line: 1, before: 'one\ntwo', after: null, status: 'pending'},
+    {line: 5, before: 'stay', after: 'other', status: 'pending'},
+    {line: 4, before: null, after: 'new1\nnew2', status: 'pending'},
+    {line: 3, before: 'value', after: 'replacement', status: 'pending', reason: 'compact'}
+  ]);
+  const raw = JSON.parse(await read(item.request));
+  raw.extra = {edition: 2};
+  await fs.writeFile(item.request.fsPath, '\uFEFF' + JSON.stringify(raw, null, 2).replace(/\n/g, '\r\n') + '\r\n');
+  const {api, state: storage} = service();
+  for (const [index, decision] of [[1, 'accepted'], [2, 'ignored'], [3, 'accepted']]) {
+    const state = await ready(api, item), hunk = state.files[0].hunks.find(h => h.entryIndex === index);
+    await api.decide(item.request, item.relative, hunk.id, decision, state.revision);
+  }
+  const manual = '\uFEFFmiddle value\r\nnew1\r\nnew2\r\nextra\r\nuntouched\r\nstay\r\nlast';
+  await fs.writeFile(item.target.fsPath, manual);
+  const state = await ready(api, item), writes = sourceWrites.length;
+  await api.cleanRequest(item.request, item.relative, state.revision);
+  const text = await read(item.request);
+  assert.ok(text.startsWith('\uFEFF') && !/[^\r]\n/.test(text));
+  assert.deepEqual(JSON.parse(text.slice(1)), {...raw, request: [
+    {...raw.request[0], line: 7}, {...raw.request[4], line: 1}
+  ]});
+  assert.equal(await read(item.target), manual);
+  assert.equal(sourceWrites.length, writes);
+  const cleaned = await ready(service(storage).api, item);
+  assert.notEqual(cleaned.revision, state.revision);
+  assert.deepEqual(cleaned.files[0].hunks.map(h => [h.oldStart, h.decision]), [[1, 'pending'], [7, 'pending']]);
+  await assert.rejects(api.undoFile(item.request, item.relative, state.revision), /changed/i);
+  const cold = service().api;
+  const reopened = await ready(cold, item);
+  await cold.decide(item.request, item.relative, undefined, 'accepted', reopened.revision);
+  assert.equal(await read(item.target), manual.replace('value', 'replacement').replace('last', 'LAST'));
+  await cold.undoFile(item.request, item.relative, (await ready(cold, item)).revision);
+  assert.equal(await read(item.target), manual, 'Undo cannot resurrect decisions removed by Clean');
+});
+
+test('Clean distinguishes insertions before and after an accepted insertion at the same anchor', async () => {
+  const item = await fixture('base\n', ['first', 'kept', 'third'].map(after =>
+    ({line: 1, before: null, after, status: 'pending'})));
+  const {api, state: storage} = service();
+  const first = await ready(api, item);
+  await api.decide(item.request, item.relative, first.files[0].hunks[1].id, 'accepted', first.revision);
+  const accepted = await ready(api, item);
+  await api.editPending(item.request, item.relative, accepted.files[0].hunks[2].id, 'edited third', accepted.revision);
+  await api.cleanRequest(item.request, item.relative, (await ready(api, item)).revision);
+  assert.equal(await read(item.target), 'kept\nbase\n');
+  const refreshed = await ready(service(storage).api, item);
+  assert.deepEqual(refreshed.files[0].hunks.map(h => h.editedInReview), [undefined, true]);
+  const cold = service().api;
+  const reopened = await ready(cold, item);
+  assert.deepEqual(reopened.files[0].hunks.map(h => h.oldStart), [1, 2]);
+  await cold.decide(item.request, item.relative, undefined, 'accepted', reopened.revision);
+  assert.equal(await read(item.target), 'first\nkept\nedited third\nbase\n');
+});
+
+test('Clean retains an empty .rr after all decisions and invalidates the old completion prompt', async () => {
+  const item = await fixture(), {api} = service();
+  let state = await ready(api, item);
+  await api.decide(item.request, item.relative, state.files[0].hunks[0].id, 'accepted', state.revision);
+  state = await ready(api, item);
+  const {completionPrompt} = await api.decide(item.request, item.relative, state.files[0].hunks[1].id, 'ignored', state.revision);
+  const before = JSON.parse(await read(item.request)), writes = sourceWrites.length;
+  await api.cleanRequest(item.request, item.relative, (await ready(api, item)).revision);
+  await assert.rejects(api.resolveCompletion(item.request, completionPrompt.completionId, completionPrompt.revision, true, false));
+  assert.deepEqual(JSON.parse(await read(item.request)), {...before, request: []});
+  assert.equal((await ready(service().api, item)).files[0].hunks.length, 0);
+  assert.equal(await read(item.target), 'ONE\ncontext\nthree\n');
+  assert.equal(sourceWrites.length, writes);
+});
+
+test('Clean skips pending-only requests and refuses stale, wrong-target, dirty, untrusted and conflicting changes', async () => {
+  const item = await fixture(), {api, state: storage, requestFault} = service();
+  const first = await ready(api, item), writes = sourceWrites.length;
+  const run = (state, file = item.relative) => api.cleanRequest(item.request, file, state.revision);
+  requestFault.remaining = 1;
+  await run(first);
+  assert.equal(requestFault.remaining, 1, 'No request write when there are no reviewed entries');
+  requestFault.remaining = 0;
+  await api.decide(item.request, item.relative, first.files[0].hunks[0].id, 'ignored', first.revision);
+  const state = await ready(api, item), text = await read(item.request);
+  await assert.rejects(run(first), /changed/i);
+  await assert.rejects(run(state, 'other.txt'));
+  for (const uri of [item.request, item.target]) {
+    const document = await vscode.workspace.openTextDocument(uri);
+    document.isDirty = true;
+    try { await assert.rejects(run(state), /save|unsaved|dirty|verified/i); }
+    finally { document.isDirty = false; }
+  }
+  vscode.workspace.isTrusted = false;
+  try { await assert.rejects(run(state), /trust/i); }
+  finally { vscode.workspace.isTrusted = true; }
+  const manual = 'one\ncontext\noverlapping edit\n';
+  await fs.writeFile(item.target.fsPath, manual);
+  const conflict = await ready(api, item);
+  assert.ok(conflict.files[0].hunks[1].conflict);
+  await assert.rejects(run(conflict));
+  assert.equal(await read(item.request), text);
+  assert.equal(await read(item.target), manual);
+  assert.equal(sourceWrites.length, writes);
+  assert.deepEqual(journals(storage), []);
+});
+
+test('Clean recovers interrupted request writes on either side of the commit without replaying the source', async () => {
+  const item = await fixture(), {api, state: storage, requestFault} = service();
+  const first = await ready(api, item);
+  await api.decide(item.request, item.relative, first.files[0].hunks[0].id, 'accepted', first.revision);
+  const state = await ready(api, item), text = await read(item.request), writes = sourceWrites.length;
+  requestFault.remaining = 1;
+  await assert.rejects(api.cleanRequest(item.request, item.relative, state.revision), /Injected RR/);
+  assert.equal(await read(item.request), text);
+  requestFault.when = 'after';
+  requestFault.remaining = 1;
+  await api.cleanRequest(item.request, item.relative, (await ready(api, item)).revision);
+  assert.deepEqual(await statuses(item), ['pending']);
+  assert.equal((await ready(service(storage).api, item)).files[0].hunks[0].oldStart, 3);
+  assert.equal(await read(item.target), 'ONE\ncontext\nthree\n');
+  assert.equal(sourceWrites.length, writes);
+  assert.deepEqual(journals(storage), []);
+});
+
+test('Clean reopens a Git-backed request against the current source after accepted blocks', async () => {
+  const {requestFingerprint} = require('../src/core.ts');
+  const item = await fixture(), {api, state: storage} = service();
+  // Use the same creation metadata as rememberGitOriginal without invoking Git.
+  const raw = await api.readRequest(item.request);
+  await storage.workspaceState.update(api.gitOriginalKey(item.request, raw.generation), {
+    path: item.relative, hash: requestFingerprint(item.before), commit: 'a'.repeat(40)
+  });
+  const first = await ready(api, item);
+  await api.decide(item.request, item.relative, first.files[0].hunks[0].id, 'accepted', first.revision);
+  await api.cleanRequest(item.request, item.relative, (await ready(api, item)).revision);
+  const restart = service(storage).api;
+  const state = await ready(restart, item);
+  assert.deepEqual(state.files[0].hunks.map(h => h.decision), ['pending']);
+  await restart.decide(item.request, item.relative, undefined, 'accepted', state.revision);
+  assert.equal(await read(item.target), 'ONE\ncontext\nTHREE\n');
+});
+
 test('missing creation time is added once from file creation without modifying original', async () => {
   const item = await fixture(undefined, undefined, false); const {api} = service(); const count = sourceWrites.length;
   await ready(api, item); const created = JSON.parse(await read(item.request)).time; assert.ok(Number.isFinite(Date.parse(created)));
@@ -1334,8 +1475,8 @@ test('original-line navigation works with BOM and all line endings without requi
 });
 
 test('original-line navigation refuses stale requests, source mismatches, dirty buffers and unavailable original rows', async () => {
-  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','resolved','insertion']) {
-    const item=kind==='insertion'?await fixture(undefined,[{line:1,before:null,after:'inserted',status:'pending'}]):await fixture();
+  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','resolved']) {
+    const item=await fixture();
     const {api}=service();let state=await ready(api,item),hunkId=state.files[0].hunks[0].id,dirty;
     if(kind==='source')await fs.writeFile(item.target.fsPath,'external\n'+item.before);
     if(kind.startsWith('dirty-')) {dirty=await vscode.workspace.openTextDocument(kind==='dirty-source'?item.target:item.request);dirty.isDirty=true;}
@@ -1930,6 +2071,54 @@ test('acceptThrough recovers an interrupted prefix status save without replaying
 });
 
 
+test('pure insertions open TeX and PDF at the same source position, including appends and an empty file', async () => {
+  for (const [before, insertAt, expected] of [
+    ['first\nlast\n', 1, 1], ['\uFEFFfirst\r\nlast\r\n', 2, 2],
+    ['first\nlast\n', 3, 2], ['first\nlast', 3, 2], ['', 1, 1]
+  ]) {
+    const item = await fixture(before, [{line: insertAt, before: null, after: 'one\ntwo', status: 'pending'}], true, 'tex');
+    const {api} = service(), state = await ready(api, item), id = state.files[0].hunks[0].id;
+    const raw = await read(item.request), opens = sourceNavigations.length, writes = sourceWrites.length, jumps = [];
+    api.sourcePdfs.open = async (input, column, validate) => {
+      assert.equal(await validate(), true);
+      jumps.push([input.targetPath, input.line, column]);
+    };
+    await api.openTargetPdf(item.request, item.relative, id, state.revision, 4);
+    assert.deepEqual(jumps, [[item.target.fsPath, expected, 4]]);
+    assert.equal(sourceNavigations.length, opens, 'PDF must not show a source editor');
+    await api.openTargetLine(item.request, item.relative, id, state.revision, 4);
+    const {options} = sourceNavigations.at(-1);
+    assert.equal(options.selection.start.line, expected - 1);
+    assert.equal(options.viewColumn, 4);
+    assert.equal(options.preserveFocus, true);
+    assert.equal(await read(item.target), before);
+    assert.equal(await read(item.request), raw);
+    assert.equal(sourceWrites.length, writes);
+  }
+});
+
+test('insertion navigation follows earlier approvals and manual edits before and after Clean', async () => {
+  const item = await fixture('head\nmiddle\ntail\n', [
+    {line:1,before:'head',after:'one\ntwo',status:'pending'},
+    {line:3,before:null,after:'new',status:'pending'}
+  ], true, 'tex');
+  const {api} = service();
+  const initial = await ready(api, item);
+  await api.decide(item.request, item.relative, initial.files[0].hunks[0].id, 'accepted', initial.revision);
+  await fs.writeFile(item.target.fsPath, 'manual\n' + await read(item.target));
+  const check = async () => {
+    const state = await ready(api, item), id = state.files[0].hunks.at(-1).id, jumps = [];
+    api.sourcePdfs.open = async input => jumps.push(input.line);
+    await api.openTargetPdf(item.request, item.relative, id, state.revision);
+    assert.deepEqual(jumps, [5]);
+    await api.openTargetLine(item.request, item.relative, id, state.revision);
+    assert.equal(sourceNavigations.at(-1).options.selection.start.line, 4);
+    return state.revision;
+  };
+  await api.cleanRequest(item.request, item.relative, await check());
+  await check();
+});
+
 test('PDF navigation sends the mapped original line to the adjacent viewer without opening TeX', async () => {
   const item = await fixture('head\nold\ncontext\nfocus\n', [
     {line: 2, before: 'old', after: 'new\nextra', status: 'pending'},
@@ -2007,8 +2196,8 @@ test('PDF navigation requires a trusted LaTeX target before resolving a PDF', as
 });
 
 test('PDF navigation shares original-line guards and never dispatches commands for invalid requests', async () => {
-  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','resolved','insertion']) {
-    const item=await fixture(undefined,kind==='insertion'?[{line:1,before:null,after:'inserted',status:'pending'}]:undefined,true,'tex');
+  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','resolved']) {
+    const item=await fixture(undefined,undefined,true,'tex');
     const {api}=service();let state=await ready(api,item),hunkId=state.files[0].hunks[0].id,dirty;
     if(kind==='source')await fs.writeFile(item.target.fsPath,'external\n'+item.before);
     if(kind.startsWith('dirty-')) {dirty=await vscode.workspace.openTextDocument(kind==='dirty-source'?item.target:item.request);dirty.isDirty=true;}

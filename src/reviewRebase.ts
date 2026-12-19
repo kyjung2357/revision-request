@@ -1,6 +1,6 @@
 import { diffArrays } from 'diff';
 import { computeHunks, renderAccepted, type Decision, type Hunk, type RequestFile } from './core';
-import { parseRequestDocument, patchRequestOriginalBlock, resolveRequest } from './request';
+import { keepPendingEntries, parseRequestDocument, patchRequestOriginalBlock, resolveRequest, type ResolvedRequest } from './request';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const CONFLICT = 'The original changed inside this pending block. Refresh its original, ignore the change, or create a fresh request.';
@@ -295,6 +295,41 @@ export function refreshPendingOriginal(text: string, baseline: string, tracking:
     return {...entry, hunk};
   });
   return {text: updated, baseline: nextBaseline, tracking: validateTrackedReview({...current, entries})};
+}
+
+/** Fold the decisions into the saved baseline without replaying any changes.
+ * Request order can differ from the order of the tracked source ranges. */
+export function cleanPendingReview(text: string, previous: ResolvedRequest, tracking: TrackedReview) {
+  const current = validateTrackedReview(tracking), baseline = current.text;
+  const starts = lineStarts(baseline), lines = new Map<number, number>();
+  const pending = current.entries.filter(entry => entry.decision === 'pending');
+  for (const entry of pending) {
+    if (entry.conflict) throw new Error(entry.conflict);
+    const index = previous.entryIndexByHunkId[entry.hunk.id];
+    if (index === undefined) throw new Error('A pending change is no longer part of the request.');
+    // An append can own the separator before it, including when a later
+    // append at the same unterminated EOF has already been accepted.
+    const append = entry.hunk.oldLines === 0 && insideLine(baseline, entry.start);
+    lines.set(index, upperBound(starts, entry.start, offset => offset) + (append ? 1 : 0));
+  }
+  const {text: updated, indices} = keepPendingEntries(text, lines);
+  // Resolve without a cached baseline, just as a new workspace would.
+  const next = resolveRequest(parseRequestDocument(updated), baseline);
+  const result = createTrackedReview(next.file, next.decisions);
+  for (const [i, entry] of result.entries.entries()) {
+    const old = pending[i]!, hunk = entry.hunk;
+    // A separator can change ownership at EOF. Compare the resulting edit
+    // over the union of the old and new ranges, not just their offsets.
+    const start = Math.min(old.start, entry.start), end = Math.max(old.end, entry.end);
+    const apply = (item: TrackedEntry) =>
+      baseline.slice(start, item.start) + item.hunk.after + baseline.slice(item.end, end);
+    if (indices[next.entryIndexByHunkId[hunk.id]!] !== previous.entryIndexByHunkId[old.hunk.id] ||
+        apply(entry) !== apply(old) || hunk.draftAfter !== old.hunk.draftAfter) {
+      throw new Error('Cleaning would change a pending proposal. The request was kept unchanged.');
+    }
+    if (old.editedInReview) entry.editedInReview = true;
+  }
+  return {text: updated, baseline, tracking: result};
 }
 
 function lineStarts(text: string): number[] {
