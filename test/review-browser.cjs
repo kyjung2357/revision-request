@@ -4249,17 +4249,41 @@ async function runPdfReviewTests(width) {
       await event({type:'pdfGenerationResult',outcome:'created'});
     });
     const logHidden=()=>cdp.evaluate('[...document.querySelectorAll(".pdf-log-toggle,.pdf-log-copy,.pdf-log-output")].every(n=>!n.getClientRects().length)');
-    await runTest(width+'px '+mode+': only a failed compilation can expose the PDF log controls',async()=>{
+    await runTest(width+'px '+mode+': only failed comparisons and compilations can expose the PDF log controls',async()=>{
       await set({...pdf,available:true});await click('.pdf-review-generate');
       assert.ok(await logHidden());
       await event({type:'pdfGenerationProgress',progress:{stage:'compiling',startedAt:Date.now(),message:'Compiling…',buildId:'running',cancellable:true}});
       assert.ok(await logHidden());
       for(const stage of ['confirming','preparing','diffing','annotating','saving','cancelling','generic',undefined,'compiling']){
-        const outcomes=stage==='compiling'?['cancelled','created']:['failed'];
+        const outcomes=['diffing','compiling'].includes(stage)?['cancelled','created']:['failed'];
         for(const outcome of outcomes){
           await event({type:'pdfGenerationResult',outcome,stage,buildId:'other',error:'Build message',log:'Diagnostic text'});
           assert.ok(await logHidden(),outcome+' during '+stage+' exposes no log controls');
         }
+      }
+    });
+    await runTest(width+'px '+mode+': comparison timeouts and structural failures have logs even before the first PDF exists',async()=>{
+      for(const [buildId,error] of [
+        ['timeout','latexdiff timed out after 120 seconds while building the review PDF.'],
+        ['delimiter','latexdiff split a LaTeX environment or math delimiter in change 2 at source line 12.']
+      ]){
+        const log='[0.2s] [latexdiff --math-markup=fine] Started\n[stderr] <bad-input>\nBuild failed during diffing. '+error;
+        await set(pdf);await cdp.evaluate('window.__messages=[]');
+        await click('.pdf-review-generate');
+        await event({type:'pdfGenerationProgress',progress:{stage:'diffing',startedAt:Date.now(),message:'Comparing…',buildId,cancellable:true}});
+        assert.ok(await logHidden());
+        await event({type:'pdfGenerationResult',outcome:'failed',stage:'diffing',buildId,error,log});
+        await set(pdf);
+        assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status strong").textContent'),'LaTeX comparison failed');
+        assert.equal(await cdp.evaluate('document.querySelector(".pdf-build-error").textContent'),error);
+        await clickReviewSurface('.pdf-review-import:disabled + .pdf-log-toggle');
+        assert.equal(await cdp.evaluate('document.querySelector(".pdf-log-output").textContent'),log);
+        assert.equal(await cdp.evaluate('document.querySelector(".pdf-log-output bad-input")'),null);
+        await click('.pdf-log-copy');
+        assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'copyPdfBuildLog',buildId}]);
+        await click('.pdf-review-generate');assert.ok(await logHidden());
+        await event({type:'pdfGenerationResult',outcome:'cancelled',stage:'diffing'});
+        assert.ok(await logHidden());
       }
     });
     await runTest(width+'px '+mode+': compilation failure shows a selectable log and scoped copy feedback until retry',async()=>{

@@ -7,6 +7,7 @@ import { TextDecoder } from 'node:util';
 import { parseTree } from 'jsonc-parser';
 import { computeHunks, computeFileInlineChanges, renderAccepted, requestFingerprint, type Decision, type RequestFile, type InlineChangeLine, type TexInlineCache } from './core';
 import { getReviewHtml, getReviewRestoreErrorHtml } from './webview';
+import {selectReviewHistory, clearReviewHistory} from './reviewHistory';
 import { findDirtyFile, findRevisionRequests } from './workspaceFiles';
 import {SourcePdfViewer} from './latexNavigation';
 import {ReviewPdfEditor, PDF_REVIEW_VIEW} from './reviewPdfEditor';
@@ -325,23 +326,27 @@ export class ReviewService implements vscode.Disposable {
       path: raw.request.path, hash: requestFingerprint(baseline), commit: selection.commit
     });
   }
-  private load(uri: vscode.Uri) { return this.withTracking(uri, () => this.loadReview(uri)); }
-  private async loadReview(uri: vscode.Uri) {
+  private load(uri: vscode.Uri, raw?: Awaited<ReturnType<ReviewService['readRequest']>>) {
+    return this.withTracking(uri, () => this.loadReview(uri, raw));
+  }
+  private async loadReview(uri: vscode.Uri, raw?: Awaited<ReturnType<ReviewService['readRequest']>>) {
     for (let attempt = 0; ; attempt++) {
-      try { return await this.loadReviewSnapshot(uri); }
+      try { return await this.loadReviewSnapshot(uri, attempt === 0 ? raw : undefined); }
       catch (error) {
         if (attempt >= 2 || !(error instanceof ResolutionError) || !error.originalChanged) throw error;
       }
     }
   }
-  private async loadReviewSnapshot(uri: vscode.Uri) {
-    const raw = await this.readRequest(uri);
+  private async loadReviewSnapshot(uri: vscode.Uri, prepared?: Awaited<ReturnType<ReviewService['readRequest']>>) {
+    // Reuse only the caller's initial read. Both files are rechecked below.
+    const raw = prepared ?? await this.readRequest(uri);
     const request = raw.request;
     try {
       if (this.context.workspaceState.get(this.journalKey(uri))) throw new Error('A review action needs to finish before the source can be refreshed.');
       const identity = proposalIdentity(request);
       const key = this.baselineKey(uri, raw.generation, identity);
       const sourceKey = this.trackingKey(uri, raw.generation, identity);
+      if (vscode.workspace.isTrusted) await selectReviewHistory(this.context, this.reviewPrefix(uri), key, sourceKey);
       const gitOriginal = this.context.workspaceState.get<{path: string; hash: string; commit: string}>(this.gitOriginalKey(uri, raw.generation));
       let cached = this.context.workspaceState.get<string>(key);
       if (gitOriginal && cached !== undefined && requestFingerprint(requestModelText(cached)) !== gitOriginal.hash) cached = undefined;
@@ -480,7 +485,7 @@ export class ReviewService implements vscode.Disposable {
     await this.recoverReview(uri);
     if (!fillTime) return;
     const raw = await this.readRequest(uri);
-    if (raw.request.time !== undefined || !vscode.workspace.isTrusted) return;
+    if (raw.request.time !== undefined || !vscode.workspace.isTrusted) return raw;
     const created = raw.requestStat.birthtimeMs > 0 && Number.isFinite(raw.requestStat.birthtimeMs) ? raw.requestStat.birthtimeMs
       : Number.isFinite(raw.requestStat.mtimeMs) ? raw.requestStat.mtimeMs : Date.now();
     const text = ensureRequestTime(raw.savedText, new Date(created).toISOString());
@@ -582,7 +587,16 @@ export class ReviewService implements vscode.Disposable {
           void vscode.window.showWarningMessage('Review reopened. Its previous completion record could not be cleared: ' + failure(error));
         }
       }
-      return this.loadReview(uri);
+      // Pending status-only transactions have already verified the source and
+      // request after both writes. The panel refresh takes a fresh snapshot.
+      // Completion, review restructuring and imports require the full reread.
+      if (origin === 'user' && !replaceReviewed && !refreshedOriginal && !restructuredTracking &&
+          !editedHunkId && next.review.identity === loaded.resolved.identity &&
+          next.request.request.some(entry => entry.status === 'pending')) {
+        return {revision: this.trackedRevision(requestFingerprint(text.replace(/^\uFEFF/, '')), newTracking)};
+      }
+      const snapshot = await this.loadReview(uri);
+      return {revision: snapshot.revision, snapshot};
     });
   }
 
@@ -1057,7 +1071,7 @@ export class ReviewService implements vscode.Disposable {
         await this.runExclusive(() => this.prepareReview(uri));
         this.attemptedPreparation.delete(uri.toString());
       }
-      const loaded = await this.load(uri);
+      const loaded = await this.load(uri, needsPreparation ? undefined : raw);
       const {request, fingerprint, decisions} = loaded;
       base.revision = loaded.revision; base.rawRevision = fingerprint;
       base.title = request.title;
@@ -1164,10 +1178,10 @@ export class ReviewService implements vscode.Disposable {
     assertDecisionOrigin(origin);
     return this.runExclusive(async () => {
       assertDecisionOrigin(origin);
-      if (origin === 'user') await this.prepareReview(uri);
+      const prepared = origin === 'user' ? await this.prepareReview(uri) : undefined;
       signal?.throwIfAborted();
       if (decision !== 'accepted' && decision !== 'ignored') throw new Error('Invalid review decision.');
-      const loaded = await this.load(uri);
+      const loaded = await this.load(uri, prepared);
       signal?.throwIfAborted();
       if (loaded.revision !== revision) throw new Error('The request changed. Review its refreshed contents before deciding.');
       const file = loaded.request.files.find(candidate => candidate.path === filePath);
@@ -1447,8 +1461,9 @@ export class ReviewService implements vscode.Disposable {
       return decision === 'accepted' || decision === 'ignored';
     });
   }
-  private async finishCompletedReview(uri: vscode.Uri, committed: Awaited<ReturnType<ReviewService['commitReview']>>, origin: DecisionOrigin): Promise<CompletionPrompt | undefined> {
-    if (!this.completedReview(committed)) return;
+  private async finishCompletedReview(uri: vscode.Uri, result: Awaited<ReturnType<ReviewService['commitReview']>>, origin: DecisionOrigin): Promise<CompletionPrompt | undefined> {
+    const committed = result.snapshot;
+    if (!committed || !this.completedReview(committed)) return;
     // Persist the final outcome before prompting or automatic cleanup clears decisions.
     try { await this.completionRecorder?.(uri, 'retained', committed); }
     catch (error) {
@@ -1747,6 +1762,7 @@ export class ReviewService implements vscode.Disposable {
         const cleanup = await Promise.allSettled(keys.map(key => this.context.workspaceState.update(key, undefined)));
         const failed = cleanup.find((result): result is PromiseRejectedResult => result.status === 'rejected');
         if (failed) throw failed.reason;
+        await clearReviewHistory(this.context, this.reviewPrefix(uri));
       } finally {
         const sourceTabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
           !tab.isDirty && tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uri.toString());
@@ -1755,7 +1771,7 @@ export class ReviewService implements vscode.Disposable {
       }
     }
   }
-  private async removeCompletedRequest(uri: vscode.Uri, committed: Awaited<ReturnType<ReviewService['commitReview']>>) {
+  private async removeCompletedRequest(uri: vscode.Uri, committed: Awaited<ReturnType<ReviewService['load']>>) {
     if (!vscode.workspace.getConfiguration('revisionRequest', uri).get<boolean>('autoDeleteCompleted', false)) return;
     try {
       await this.trashRequest(uri, committed, async () => { await this.assertRequestUnchanged(uri, committed.document, committed.fingerprint); });
@@ -2115,6 +2131,13 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
     let notifiedBusy = false;
     let lastPostedFingerprint: string | undefined;
     let deliveries = 0, forcedDelivery = 0, fulfilledDelivery = 0;
+    // The live source is used by the closed review summary only. Keep the full
+    // service response for other callers without sending a second copy to the panel.
+    const previewState = async () => {
+      const state = await this.service.getState(uri);
+      if (!state.closed) for (const file of state.files) delete file.currentText;
+      return state;
+    };
     const update = (invalidate = true, force = false): Promise<void> => {
       if (disposed) return Promise.resolve();
       if (invalidate) ++generation;
@@ -2139,7 +2162,7 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
           while (refreshRequested && !disposed && !this.service.busy) {
             refreshRequested = false;
             const requested = generation;
-            const state = await this.service.getState(uri);
+            const state = await previewState();
             if (disposed || this.service.busy || requested !== generation) continue;
             this.rememberSourceDocument(uri);
             if (actionError) state.error = actionError;
@@ -2259,7 +2282,7 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
                   // PDF generation never modifies the source/request. A new or
                   // reloaded panel can read one initial state while it runs.
                   // Stage messages themselves never request full review state.
-                  const state = await this.service.getState(uri);
+                  const state = await previewState();
                   if (disposed) return;
                   // Do not replay an old busy snapshot after completion.
                   // The normal settled refresh below owns that state.
@@ -2606,7 +2629,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const pdfEditor = new ReviewPdfEditor(context.extensionUri, uri => service.pdfChanged(uri));
   service.setPdfReviewFlush(uri => pdfEditor.flush(uri));
   const changed = (uri: vscode.Uri) => {
-    if (uri.path.endsWith('.rr')) { mcpHost.invalidateRequest(uri); tree.refresh(); service.changed(); }
+    if (uri.path.endsWith('.rr')) { mcpHost.invalidateRequest(uri); service.changed(); }
     else if (service.isTarget(uri)) service.changed();
   };
   const refreshAlias = (document: vscode.TextDocument, savedOrClosed: boolean) => {
@@ -2633,8 +2656,10 @@ export async function activate(context: vscode.ExtensionContext) {
       getTreeItem: () => new vscode.TreeItem('Create Revision Request')
     }}),
     vscode.window.createTreeView('revisionRequest.requests', {treeDataProvider: tree}),
-    requests.onDidCreate(changed), requests.onDidDelete(changed), requests.onDidChange(changed),
-    targets.onDidChange(changed), targets.onDidDelete(changed),
+    requests.onDidCreate(uri => { tree.refresh(); changed(uri); }),
+    requests.onDidDelete(uri => { tree.refresh(); changed(uri); }), requests.onDidChange(changed),
+    targets.onDidChange(uri => { if (!uri.path.endsWith('.rr')) changed(uri); }),
+    targets.onDidDelete(uri => { if (!uri.path.endsWith('.rr')) changed(uri); }),
     reviewPdfs.onDidCreate(uri => {service.pdfChanged(uri);pdfEditor.pdfChanged(uri);}),
     reviewPdfs.onDidChange(uri => {service.pdfChanged(uri);pdfEditor.pdfChanged(uri);}),
     reviewPdfs.onDidDelete(uri => {service.pdfChanged(uri);pdfEditor.pdfChanged(uri);}),

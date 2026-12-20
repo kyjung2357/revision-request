@@ -26,12 +26,38 @@ function maskNonCode(value:string):string {
 }
 const hasDocument = (value: string) => /\\documentclass(?:\[[^\]]*\])?\s*\{/.test(maskNonCode(value));
 
+// These math symbols take no optional argument. A following '[' can begin
+// a half-open interval, which latexdiff otherwise scans for a matching ']'.
+const intervalOperators = new Set(['in', 'notin', 'to', 'mapsto', 'rightarrow', 'longrightarrow',
+  'subset', 'subseteq', 'supset', 'supseteq']);
+
+// Look for [a,b) at the current level. A comma or closing parenthesis inside
+// a function argument must not turn a closed interval into a half-open one.
+// Bound the lookahead so malformed input cannot cause a long regex backtrack.
+function halfOpenInterval(code: string, start: number): boolean {
+  let depth = 0, comma = false;
+  const limit = Math.min(code.length, start + 1024);
+  for (let i = start + 1; i < limit; i++) {
+    const c = code[i];
+    if (c === '\\') {
+      const escaped = code[++i];
+      if (escaped === ')' || escaped === ']' || escaped === '\\') return false;
+    } else if (c === '$' || c === '&') return false;
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (!depth) return comma && c === ')';
+      depth--;
+    } else if (!depth && c === ',') comma = true;
+  }
+  return false;
+}
+
 // Fine math markup can separate scripts from their braced arguments or close a
 // change between the two arguments of a fraction. Remove their insignificant
 // whitespace only inside marked math on the disposable comparison copies.
 function normalizeMathForDiff(source: string): string {
-  if (!/(?<!\\)[_^]\s+\{|\}\s+\{/.test(source)) return source;
-  const tokens = /\\(?:begin|end)\s*\{(?:math|displaymath|equation|align(?:at)?|flalign|gather|multline|eqnarray)\*?\}|\\[()[\]]|\$\$?|\\RRpdf(anchor|end)\{[A-Za-z0-9_-]+\}|\\([td]?frac)[ \t]*(?:\r?\n[ \t]*)?\{|\\[\s\S]|[_^][ \t]*(?:\r?\n[ \t]*)?(?=\{)|[{}]/g;
+  if (!/(?<!\\)[_^]\s+\{|\}\s+\{|\\[A-Za-z]+\[/.test(source)) return source;
+  const tokens = /\\(?:begin|end)\s*\{(?:math|displaymath|equation|align(?:at)?|flalign|gather|multline|eqnarray)\*?\}|\\[()[\]]|\$\$?|\\RRpdf(anchor|end)\{[A-Za-z0-9_-]+\}|\\([td]?frac)[ \t]*(?:\r?\n[ \t]*)?\{|\\([A-Za-z]+)(?=\[)|\\[\s\S]|[_^][ \t]*(?:\r?\n[ \t]*)?(?=\{)|[{}]/g;
   const code = maskNonCode(source);
   const numeratorGroups: boolean[] = [];
   const beforeDenominator = /[ \t]*(?:\r?\n[ \t]*)?(?=\{)/y;
@@ -40,6 +66,14 @@ function normalizeMathForDiff(source: string): string {
   for (const token of code.matchAll(tokens)) {
     const value = token[0];
     if (token[1]) { marked = token[1] === 'anchor'; numeratorGroups.length = 0; }
+    else if (token[3]) {
+      const end = token.index! + value.length;
+      if (!math || !intervalOperators.has(token[3]) || !halfOpenInterval(code, end)) continue;
+      // TeX ignores whitespace after a control word. Protect unchanged math
+      // too, since latexdiff tokenizes the entire document before matching.
+      output.push(source.slice(copied, end), ' ');
+      copied = end;
+    }
     else if (value.startsWith('\\begin') || value === '\\(' || value === '\\[') math = true;
     else if (value.startsWith('\\end') || value === '\\)' || value === '\\]') math = false;
     else if (value.startsWith('$')) math = !math;
@@ -234,7 +268,7 @@ async function run(command:string,args:string[],cwd:string,build:BuildContext,ti
       // Resolve only on child close, after handles/pipes are closed, so the
       // caller cannot remove the snapshot while its compiler is still alive.
     };
-    const timer=setTimeout(()=>stop(new Error(tool+' timed out while building the review PDF.')),timeout);
+    const timer=setTimeout(()=>stop(new Error(tool+' timed out after '+(timeout/1000)+' seconds while building the review PDF.')),timeout);
     // Like a timeout, cancellation must stop the whole process tree (including
     // Perl/diff) and wait for close before the snapshot can be removed.
     const abort=()=>stop(new Error('PDF generation cancelled.'));
@@ -355,7 +389,11 @@ async function makeSnapshot(root:string,input:LatexReviewPdfInput,source:string,
       total+=pdf.length;if(total>MAX_PROJECT)throw new Error('The LaTeX project exceeds the PDF review size limit.');
       content=pdf;
     }
-    if(textFile){let text=raw.toString('utf8');const refs=await references(text,file,path.dirname(root),graphicDirs,signal);for(const ref of refs.sort((a,b)=>b.start-a.start)){if(allowedInputs&&!allowedInputs.has(ref.target))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');queue.push(ref.target);const target=/\.(tex|ltx|latex|sty|cls|txt)$/i.test(ref.target)?localPath(ref.target):assetPath(ref.target);let replacement=texPath(path.relative(/\.(tex|ltx|latex|txt)$/i.test(ref.target)&&!/\.(sty|cls)$/i.test(file)?path.dirname(localPath(root)):path.dirname(assets),target));if(/\.(sty|cls|bst)$/i.test(ref.target))replacement=replacement.replace(/\.(sty|cls|bst)$/i,'');text=text.slice(0,ref.start)+replacement+text.slice(ref.end);}content=Buffer.from(text,'utf8');}
+    if(textFile){let text=raw.toString('utf8');const refs=await references(text,file,path.dirname(root),graphicDirs,signal);for(const ref of refs.sort((a,b)=>b.start-a.start)){if(allowedInputs&&!allowedInputs.has(ref.target))throw new Error('The proposed LaTeX introduces a dependency outside the original project snapshot. Review this change in the source preview.');queue.push(ref.target);const target=/\.(tex|ltx|latex|sty|cls|txt)$/i.test(ref.target)?localPath(ref.target):assetPath(ref.target);let replacement=texPath(path.relative(/\.(tex|ltx|latex|txt)$/i.test(ref.target)&&!/\.(sty|cls)$/i.test(file)?path.dirname(localPath(root)):path.dirname(assets),target));if(/\.(sty|cls|bst)$/i.test(ref.target))replacement=replacement.replace(/\.(sty|cls|bst)$/i,'');text=text.slice(0,ref.start)+replacement+text.slice(ref.end);}
+      // --flatten also tokenizes TeX files outside the edited target.
+      if (file !== input.targetPath && /\.(tex|ltx|latex)$/i.test(file)) text = normalizeMathForDiff(text);
+      content=Buffer.from(text,'utf8');
+    }
     await fs.mkdir(path.dirname(destination),{recursive:true});await fs.writeFile(destination,content,{signal});
   }
   if(!done.has(input.targetPath))throw new Error('The selected LaTeX root does not include the request target.');

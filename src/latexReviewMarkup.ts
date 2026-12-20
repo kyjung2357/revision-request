@@ -305,6 +305,59 @@ function balancedDelimiters(text: string) {
   return depth.length === 1 && depth[0] === 0;
 }
 
+function fraction(source: string, group: Group) {
+  const body = source.slice(group.contentStart, group.contentEnd);
+  const command = /^\s*\\([dt]?frac)\s*(?=\{)/.exec(body);
+  if (!command || !isReviewMathAtom(body) || /\\DIF/.test(body)) return;
+  const top = groupAt(body, command[0].length);
+  const bottom = top && groupAt(body, top.end);
+  if (!top || !bottom || body.slice(bottom.end).trim()) return;
+  return {body, name: command[1], top, bottom};
+}
+
+// latexdiff can comment out \left( and \right) and alternate old/new
+// arguments around a shared comma. Rebuild the two complete groups from
+// active, braced math only. Never uncomment arbitrary TeX or span an anchor.
+function groupedFractions(source: string, at: number) {
+  const open = /\s*%DIFDELCMD[ \t]*<[ \t]*\\left[ \t]*\([ \t]*%%%[ \t]*\r?\n/y;
+  open.lastIndex = at;
+  if (!open.test(source)) return;
+  const text = source.slice(open.lastIndex, at + maxBlockLength);
+  let i = 0, size = '';
+  const old: string[] = [], next: string[] = [];
+  function take(token: RegExp) {
+    token.lastIndex = i;
+    const match = token.exec(text);
+    if (match) i = token.lastIndex;
+    return match;
+  }
+  while (i < text.length) {
+    if (!take(/\s*\\DIFdel\s*(?=\{)/y)) return;
+    const del = groupAt(text, i);
+    const part = del && fraction(text, del);
+    if (!del || !part || !balancedDelimiters(part.body)) return;
+    old.push(part.body);
+    i = del.end;
+    const close = take(/\s*%DIFDELCMD[ \t]*<[ \t]*\\right[ \t]*\)[ \t]*(?:\r?\n%DIFDELCMD[ \t]*<[ \t]*)?%%%[ \t]*\r?\n/y);
+    if (!take(/\s*\\DIFdelend\s*\\DIFaddbegin\s*/y)) return;
+    if (!next.length) size = take(/\\([bB]igg?)l\s*\(/y)?.[1] ?? '';
+    if (!take(/\s*\\DIFadd\s*(?=\{)/y)) return;
+    const add = groupAt(text, i);
+    if (!add) return;
+    const value = text.slice(add.contentStart, add.contentEnd);
+    if (!isReviewMathAtom(value) || /\\DIF/.test(value) || !balancedDelimiters(value)) return;
+    next.push(value);
+    i = add.end;
+    if (close) {
+      if (size && take(/\s*\\([bB]igg?)r\s*\)/y)?.[1] !== size) return;
+      if (!take(/\s*\\DIFaddend(?![A-Za-z@])/y)) return;
+      const added = size ? '\\' + size + 'l(' + next.join(',') + '\\' + size + 'r)' : next.join(',');
+      return {text: '\\RRdelmath{\\left(' + old.join(',') + '\\right)}\\,\\RRadd{' + added + '}', end: open.lastIndex + i};
+    }
+    if (!take(/\s*\\DIFaddend\s*,\s*\\DIFdelbegin(?![A-Za-z@])/y)) return;
+  }
+}
+
 // Only compact two complete, adjacent latexdiff calls. When we cannot
 // compare an argument safely, retain both original marked fractions.
 function fractionPair(source: string, at: number) {
@@ -322,16 +375,7 @@ function fractionPair(source: string, at: number) {
   closing.lastIndex = next.end;
   if (!closing.test(source)) return;
 
-  function fraction(group: Group) {
-    const body = source.slice(group.contentStart, group.contentEnd);
-    const command = /^\s*\\([dt]?frac)\s*(?=\{)/.exec(body);
-    if (!command || !isReviewMathAtom(body) || /\\DIF/.test(body)) return;
-    const top = groupAt(body, command[0].length);
-    const bottom = top && groupAt(body, top.end);
-    if (!top || !bottom || body.slice(bottom.end).trim()) return;
-    return {body, name: command[1], top, bottom};
-  }
-  const a = fraction(old), b = fraction(next);
+  const a = fraction(source, old), b = fraction(source, next);
   if ((a && !balancedDelimiters(a.body)) || (b && !balancedDelimiters(b.body))) return {unsafe: true};
   if (!a || !b || a.name !== b.name) return;
   const compare = (left: Group, right: Group) => {
@@ -358,8 +402,8 @@ export function adaptLatexReviewMarkup(source: string, labels?: ReadonlyMap<stri
     const start = i, command = commandAt(source, i);
     i = inlineVerbatimEnd(source, command) ?? command.end;
     if (command.name === 'DIFdelbegin') {
-      const pair = fractionPair(source, i);
-      if (pair?.unsafe) return {text: source, unsafeAt: start};
+      const pair = fractionPair(source, i) ?? groupedFractions(source, i);
+      if (pair && 'unsafe' in pair) return {text: source, unsafeAt: start};
       if (pair?.text !== undefined) {
         parts.push(source.slice(copied, start), pair.text);
         copied = i = pair.end;

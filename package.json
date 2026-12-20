@@ -3,7 +3,7 @@
   "displayName": "Revision Request",
   "icon": "media/logo.png",
   "description": "Review revision requests before modifying your files, and choose whether to accept them.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": "kyjung2357",
   "private": true,
   "engines": {

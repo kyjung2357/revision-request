@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import {generateLatexReviewPdf} from '../src/latexReviewPdf';
 import {adaptLatexReviewMarkup, deletedReviewDisplay, isReviewStatement, markReviewDeletion, reviewDisplayKind} from '../src/latexReviewMarkup';
 const del = (text: string) => '\\DIFdel{' + text + '}';
 const block = (text: string) => '\\RRdelblock{' + text + '}';
@@ -27,6 +30,70 @@ test('reject deleted grouping commands lost inside latexdiff comments', () => {
     '\\verb|%DIFDELCMD < \\right)|']) {
     assert.deepEqual(adaptLatexReviewMarkup(source), {text: source});
   }
+});
+
+const groupedPair = String.raw`\DIFdelbegin %DIFDELCMD < \left( %%%
+\DIFdel{\frac{a}{b}}\DIFdelend \DIFaddbegin \bigl(\DIFadd{u_i}\DIFaddend , \DIFdelbegin \DIFdel{\frac{c}{d} }%DIFDELCMD < \right)%%%
+\DIFdelend \DIFaddbegin \DIFadd{v_i}\bigr)\DIFaddend`;
+
+test('commented parenthesis pairs around fractions are restored as one deletion and one addition', () => {
+  const pair = '\\RRdelmath{\\left(\\frac{a}{b},\\frac{c}{d} \\right)}\\,\\RRadd{\\bigl(u_i,v_i\\bigr)}';
+  for (const input of [groupedPair, groupedPair.replace('\\right)%%%', '\\right)\n%DIFDELCMD < %%%').replaceAll('\n','\r\n')]) {
+    assert.deepEqual(adaptLatexReviewMarkup(input), {text: pair});
+  }
+  for (const name of ['frac','dfrac','tfrac']) {
+    const inner = '\\' + name + '{\\left|x\\right|}{\\frac{a}{b}}';
+    const single = '\\DIFdelbegin %DIFDELCMD < \\left(%%%\n\\DIFdel{' + inner + '}%DIFDELCMD < \\right) %%%\n' +
+      '\\DIFdelend \\DIFaddbegin \\DIFadd{w_i\\,}\\DIFaddend';
+    const prefix = '\\RRpdfanchor{a}\\left[', tail = '\\right.\\\\\\RRpdfend{a}';
+    assert.deepEqual(adaptLatexReviewMarkup(prefix + single + tail), {
+      text: prefix + '\\RRdelmath{\\left(' + inner + '\\right)}\\,\\RRadd{w_i\\,}' + tail
+    });
+  }
+});
+
+test('incomplete, mismatched or nonlocal delimiter edits stay unsafe', () => {
+  for (const [from, to] of [
+    ['\\right)', '\\right]'], ['\\right)', ''], ['\\right)', '\\right)\\input{file}'],
+    ['\\bigr)', ''], ['\\bigl(', '\\Bigl('], ['u_i', '\\left|x'], ['v_i', 'x\\right|'],
+    ['\\frac{a}{b}', '\\frac{a}'], ['{a}{b}', '{\\left(x}{y\\right)}'],
+    [' , ', ' & '], [' , ', ' \\\\ '], [' , ', '\\RRpdfend{one},\\RRpdfanchor{two}'],
+    ['v_i', '\\RRpdfanchor{extra}v_i'], ['u_i', 'a'.repeat(33000)]
+  ]) {
+    const text = groupedPair.replace(from, to);
+    assert.deepEqual(adaptLatexReviewMarkup(text), {text, unsafeAt: text.indexOf('%DIFDELCMD')});
+  }
+});
+
+test('real PDF keeps deleted fraction parentheses and replacement terms in equation and multline',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const before = ['  H \\left( \\frac{a+b}{m}, \\frac{a-b}{m} \\right),',
+      '  \\left[ \\left( \\dfrac{c}{p} \\right) \\dfrac{r}{r+s} \\right. \\\\\n' +
+      '  + \\left. \\left( \\dfrac{d}{q} \\right) \\dfrac{s}{r+s} \\right].'];
+    const after = ['  H \\bigl(u_i,v_i\\bigr),',
+      '  \\left[ u_i \\,\\dfrac{r}{r+s} \\right. \\\\\n' +
+      '  + \\left. v_i \\,\\dfrac{s}{r+s} \\right].'];
+    const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+      '\\begin{equation}', 'F=', before[0], '\\end{equation}',
+      '\\begin{multline}', 'G=', before[1], '\\end{multline}', '\\end{document}', ''].join('\n');
+    const entries = before.map((body, index) => {
+      const start = source.indexOf(body);
+      return {id:'term' + index, index, start, end:start + body.length, before:body, after:after[index]};
+    });
+    const base = path.resolve('.codex-test-latex-review');
+    await fs.mkdir(base, {recursive:true});
+    const workspaceRoot = await fs.mkdtemp(path.join(base,'grouped-'));
+    const targetPath = path.join(workspaceRoot,'paper.tex'), outputDirectory = path.join(workspaceRoot,'.codex-build');
+    await fs.writeFile(targetPath,source);
+    const result = await generateLatexReviewPdf({workspaceRoot,targetPath,source,entries,outputDirectory});
+    assert.deepEqual(result.anchors.map(a => a.entryId), entries.map(e => e.id));
+    const body = (await fs.readFile(path.join(outputDirectory,'review.tex'),'utf8')).split('\\begin{document}').at(-1)!;
+    assert.doesNotMatch(body, /%DIFDELCMD.*\\(?:left|right)|\\RRpdfguard/);
+    const compact = body.replace(/\s+/g, '');
+    assert.equal(compact.match(/\\RRdelmath\{\\left\(/g)?.length, 3);
+    for (const term of ['\\frac{a+b}{m}', '\\frac{a-b}{m}', '\\dfrac{c}{p}', '\\dfrac{d}{q}',
+      '\\RRadd{\\bigl(u_i,v_i\\bigr)}', '\\RRadd{u_i\\,}', '\\RRadd{v_i\\,}']) assert.ok(compact.includes(term),term);
+    assert.equal(await fs.readFile(targetPath,'utf8'),source);
 });
 
 function markedPair(old: string, next: string) {

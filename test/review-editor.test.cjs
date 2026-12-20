@@ -1301,9 +1301,15 @@ test('Copy log accepts only the current build log from the same preview and repo
   await receive(copy);
   assert.deepEqual(panel.webview.messages.at(-1), {type: 'pdfBuildLogCopied', buildId, ok: false});
   vscode.env.clipboard.writeText = async text => {writes.push(text);};
-  pdfProgress.fire({uri, progress: {stage: 'preparing', buildId: require('node:crypto').randomUUID(), message: 'Preparing', startedAt: 123}});
+  const nextId = require('node:crypto').randomUUID();
+  pdfProgress.fire({uri, progress: {stage: 'preparing', buildId: nextId, message: 'Preparing', startedAt: 123}});
   await receive(copy);
   assert.deepEqual(writes, [log], 'starting a new build invalidates the previous log');
+  const comparisonLog = '[latexdiff --math-markup=fine] Started\nBuild failed during diffing.';
+  pdfFinished.fire({uri, buildId: nextId, outcome: 'failed', stage: 'diffing', error: 'Comparison failed', log: comparisonLog});
+  assert.equal(panel.webview.messages.at(-1).stage, 'diffing');
+  await receive({...copy, buildId: nextId});
+  assert.deepEqual(writes, [log, comparisonLog]);
 });
 
 test('a preview opened during PDF compilation receives its initial state and current stage on ready', async t => {

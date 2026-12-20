@@ -43,6 +43,8 @@ The preview does not run cells. It shows outputs saved in the notebook and label
 
 Once the extension has verified a local review, you can edit the original directly and save it. Changes outside pending blocks are adopted automatically: gray context updates, remaining proposals follow shifted lines, and later Accept operations preserve your manual edits. The request's original line numbers and proposal text stay in the JSON; current positions and the last verified source are stored in VS Code's local review state and checked again when reopening.
 
+VS Code keeps the active review in workspace state. When local workspace storage is available, the extension compresses older snapshots of the same request there and verifies them when reopened. The first review after upgrading may take longer while it moves those snapshots. Deleting the request through Revision Request also clears its saved history.
+
 | Manual source edit | Review behavior |
 | --- | --- |
 | Unrelated gray text, or lines added/deleted before a proposal | Adopt the saved edit and update current positions. |

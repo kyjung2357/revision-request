@@ -76,6 +76,64 @@ test('review snapshots preserve source and entry boundaries for replacements, in
   for(const id of ['change_one','insert','remove'])for(const text of Object.values(result))assert.equal(text.split('\\RRpdfanchor{'+id+'}').length-1,1);
 });
 
+test('intervals in comparison copies stay separate from math operators without touching optional arguments or literals', () => {
+  const literals = [
+    '% Ignore $x\\in[0,1)$ and $T\\to[1,2)$.',
+    '\\verb|$x\\in[0,1)$| and \\lstinline|$T\\to[1,2)$|.',
+    '\\begin{verbatim}', '$x\\in[0,1)$', '\\end{verbatim}',
+    '\\item[Title] Use $\\sqrt[3]{x}$ and $\\custom[0]{x}$ or $x\\in [0,1)$.',
+    'Closed $x\\in[0,1]$ and $A\\subseteq[f(t,u),g(t)]$ do not need a separator.',
+  ];
+  const source = ['\\documentclass{article}', '\\begin{document}', ...literals,
+    'Old introduction.', 'Choose $x\\in[0,\\infty)$ and \\(y\\notin[1,2)\\).',
+    '\\[ F:A\\to[1,\\infty) \\]', '\\begin{equation}A\\subseteq[0,1)\\end{equation}',
+    'Choose $z\\in[f(x,y),', '  g(x))$.',
+    'Use the map $g:X\\to[0,b)$.', '\\end{document}', ''].join('\r\n');
+  const edits = [entry(source, 'Old introduction.', 'New introduction.', 'intro'),
+    {...entry(source, 'Use the map', 'Consider instead', 'map'), index: 1}];
+  const marked = prepareReviewSources(source, edits);
+  const comparison = prepareLatexdiffComparison(marked, edits);
+  for (const side of ['before', 'after'] as const) {
+    assert.ok(comparison[side].includes(literals.join('\r\n')));
+    assert.ok(comparison[side].includes('Choose $x\\in [0,\\infty)$ and \\(y\\notin [1,2)\\).'));
+    assert.ok(comparison[side].includes('F:A\\to [1,\\infty)'));
+    assert.ok(comparison[side].includes('A\\subseteq [0,1)'));
+    assert.ok(comparison[side].includes('z\\in [f(x,y),\r\n  g(x))'));
+    const restored = comparison.restore(comparison[side]);
+    assert.equal(restored.misplaced, undefined);
+    assert.ok(restored.text.includes('$g:X\\to [0,b)$'));
+    assert.ok(marked[side].includes('$g:X\\to[0,b)$'));
+    for (const {id} of edits) assert.ok(restored.text.includes('\\RRpdfanchor{' + id + '}'));
+  }
+});
+
+test('real latexdiff keeps interval notation and review positions across flattened input files',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const base = path.resolve('.codex-test-latex-review');
+    await fs.mkdir(base, {recursive:true});
+    const workspaceRoot = await fs.mkdtemp(path.join(base, 'interval-'));
+    const targetPath = path.join(workspaceRoot, 'paper.tex'), part = path.join(workspaceRoot, 'part.tex');
+    const source = ['\\documentclass{article}', '\\begin{document}', 'An old estimate.',
+      'Fix $x\\in[0,\\infty)$.', '\\input{part}', 'The old conclusion.', '\\end{document}', ''].join('\n');
+    const included = 'Take $T:[0,1)\\to[1,\\infty)$ and $\\sqrt[3]{x}$.\\par\n';
+    await fs.writeFile(targetPath, source);
+    await fs.writeFile(part, included);
+    const entries = [entry(source, 'An old estimate.', 'A revised estimate.', 'first'),
+      {...entry(source, 'The old conclusion.', 'The new conclusion.', 'last'), index:1}];
+    const outputDirectory = path.join(workspaceRoot, '.codex-review-output');
+    const result = await generateLatexReviewPdf({workspaceRoot, targetPath, source, entries, outputDirectory});
+    assert.deepEqual(result.anchors.map(a => a.entryId), ['first','last']);
+    for (const side of ['before','after']) {
+      assert.ok((await fs.readFile(path.join(outputDirectory, side, 'paper.tex'), 'utf8')).includes('$x\\in [0,\\infty)$'));
+      assert.equal(await fs.readFile(path.join(outputDirectory, side, 'part.tex'), 'utf8'), included.replace('\\to[', '\\to ['));
+    }
+    const review = await fs.readFile(path.join(outputDirectory, 'review.tex'), 'utf8');
+    assert.ok(review.includes('T:[0,1)\\to [1,\\infty)'));
+    assert.ok(review.includes('\\sqrt[3]{x}'));
+    assert.equal(await fs.readFile(targetPath, 'utf8'), source);
+    assert.equal(await fs.readFile(part, 'utf8'), included);
+  });
+
 test('comparison tokens round-trip multiline inline math without touching other formulas or literals', () => {
   const source = ['\\documentclass{article}', '\\begin{document}', 'Keep $a+b$ and \\(x+y\\).',
     '% Ignore $ in a comment.', 'Literal \\verb|$| and \\$5.', 'Start $f_a(t)', '  =', '  g_a(t)$.',

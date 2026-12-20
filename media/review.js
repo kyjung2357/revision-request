@@ -2240,7 +2240,7 @@
     }
     bar.querySelector('.pdf-log-toggle')?.remove();
     bar.querySelector('.pdf-build-log')?.remove();
-    if (failure?.stage === 'compiling') {
+    if (failure?.stage === 'diffing' || failure?.stage === 'compiling') {
       const {toggle, section} = renderPdfBuildLog(failure);
       bar.querySelector('.pdf-review-import').after(toggle);
       bar.append(section);

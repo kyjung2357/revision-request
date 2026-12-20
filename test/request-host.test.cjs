@@ -1942,6 +1942,77 @@ test('warm parsing and projection caches still reject changed JSON, dirty buffer
   assert.match((await api.getState(item.request)).error, /JSON syntax error/);
 });
 
+test('inactive review snapshots leave the hot memento and restore after restart', async () => {
+  const item = await fixture(), created = service();
+  const original = await read(item.request);
+  const first = await ready(created.api, item);
+  const initialKeys = created.state.workspaceState.keys();
+  const previous = initialKeys.map(k => created.state.workspaceState.get(k));
+  await created.api.editPending(item.request, item.relative, first.files[0].hunks[0].id, 'Edited', first.revision);
+  const edited = await read(item.request);
+  // Adopt legacy state in place. Only the confirmed saved request is active.
+  const storage = Uri.file(path.join(scratch, '.codex-history', 'migration'));
+  created.state.storageUri = storage;
+  const state = created.state.workspaceState;
+  const restarted = service(created.state).api;
+  let current = await ready(restarted, item);
+  assert.equal(current.files[0].hunks[0].after, 'Edited\n');
+  assert.equal(initialKeys.length, 2);
+  for (const k of initialKeys) assert.match(state.get(k).archive, /^[a-f0-9]{64}$/);
+  const count = () => state.keys().filter(k => !state.get(k)?.archive).length;
+  assert.equal(count(), 2);
+  await fs.writeFile(item.request.fsPath, original);
+  current = await ready(service(created.state).api, item);
+  assert.equal(current.revision, first.revision);
+  assert.deepEqual(initialKeys.map(k => state.get(k)), previous);
+  assert.equal(count(), 2);
+  await fs.writeFile(item.request.fsPath, edited);
+  current = await ready(restarted, item);
+  const folder = path.join(storage.fsPath, 'review-history', restarted.reviewPrefix(item.request).split('.')[1]);
+  const unused = path.join(folder, 'keep.txt');
+  await fs.writeFile(unused, 'keep');
+  assert.equal(await read(item.target), item.before);
+  await restarted.deleteRequest(item.request);
+  assert.deepEqual(state.keys(), []);
+  assert.deepEqual(await fs.readdir(folder), ['keep.txt']);
+});
+
+test('an unavailable archive keeps the original inline, and corrupt history blocks writes', async () => {
+  const item = await fixture(), {api,state} = service();
+  const old = await read(item.request), first = await ready(api,item);
+  const baseline = state.workspaceState.keys().find(k => k.includes('.baseline.'));
+  state.storageUri = item.target; // A regular file cannot host an archive directory.
+  await api.editPending(item.request,item.relative,first.files[0].hunks[0].id,'Revised',first.revision);
+  await ready(api,item);
+  assert.equal(state.workspaceState.get(baseline),item.before);
+  state.storageUri = Uri.file(path.join(scratch,'.codex-history','corrupt'));
+  await ready(api,item);
+  const ref=state.workspaceState.get(baseline);
+  const filename=path.join(state.storageUri.fsPath,'review-history',baseline.split('.')[1],ref.archive+'.gz');
+  await fs.writeFile(filename,'bad data');
+  await fs.writeFile(item.request.fsPath,old);
+  await assert.rejects(api.decide(item.request,item.relative,first.files[0].hunks[0].id,'accepted',first.revision),/archived review/);
+  assert.deepEqual(state.workspaceState.get(baseline),ref);
+  assert.equal(await read(item.request),old);
+  assert.equal(await read(item.target),item.before);
+  assert.equal(journals(state).length,0);
+});
+
+test('a nonfinal Accept reuses the prepared request and avoids a redundant full reload before refresh',async t=>{
+  const item=await fixture(), {api}=service();
+  const view=await ready(api,item), reads={rr:0,source:0};
+  const readFile=vscode.workspace.fs.readFile;
+  t.mock.method(vscode.workspace.fs,'readFile',async uri=>{
+    reads[uri.fsPath===item.request.fsPath?'rr':'source']++;
+    return readFile(uri);
+  });
+  await api.decide(item.request,item.relative,view.files[0].hunks[0].id,'accepted',view.revision);
+  const updated=await ready(api,item);
+  assert.equal(updated.files[0].hunks[0].decision,'accepted');
+  assert.ok(reads.rr<=8 && reads.source<=9,JSON.stringify(reads));
+  assert.equal(await read(item.target),'ONE\ncontext\nthree\n');
+});
+
 test('decisions retain their persisted baseline without rewriting it and new proposal generations still survive restart', async () => {
   const item = await fixture(), state = context(), updates = [];
   const update = state.workspaceState.update;
