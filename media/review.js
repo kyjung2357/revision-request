@@ -272,7 +272,10 @@
     }
     awaitingDecision = true;
     if (message.type === 'generateReviewPdf') {
-      setPdfGeneration({stage: 'confirming', startedAt: Date.now(), message: 'Waiting for build confirmation…'});
+      // Stop must target this click even before the extension host acknowledges it.
+      message.buildId = crypto.randomUUID();
+      setPdfGeneration({stage: 'preparing', buildId: message.buildId, cancellable: true,
+        startedAt: Date.now(), message: 'Requesting PDF build…'});
     } else if (pdfGenerationResult) {
       pdfGenerationResult = null; updatePdfGenerationPresentation();
     }
@@ -2207,7 +2210,7 @@
     if (document.activeElement === cancel && !canCancelPdfGeneration()) decisionFocus = {key: 'pdf:generate'};
     cancel.disabled = !canCancelPdfGeneration();
     cancel.hidden = cancel.disabled && !cancelling;
-    cancel.textContent = cancelling ? 'Cancelling…' : 'Cancel';
+    cancel.textContent = cancelling ? 'Stopping…' : 'Stop';
     // A refreshed state may repeat the failure as a PDF notice. Keep the
     // diagnostic log attached without announcing the same error twice.
     const notice = bar.querySelector('.pdf-review-message');
@@ -2273,8 +2276,8 @@
     const spinner = element('span', 'pdf-generation-spinner');
     spinner.setAttribute('aria-hidden', 'true');
     generate.append(spinner, element('span', 'pdf-generation-label'));
-    const cancel = button('Cancel', 'button pdf-review-cancel', cancelPdfGeneration,
-      {key: 'pdf:cancel', label: 'Cancel PDF build', title: 'Cancel PDF build'});
+    const cancel = button('Stop', 'button pdf-review-cancel', cancelPdfGeneration,
+      {key: 'pdf:cancel', label: 'Stop PDF build', title: 'Stop PDF build'});
     controls.append(generate, cancel);
     if (pdf.available) controls.append(button('Open PDF review', 'button button-secondary pdf-review-open',
       () => post({type: 'openPdfReview'}),

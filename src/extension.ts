@@ -704,51 +704,59 @@ export class ReviewService implements vscode.Disposable {
     this.pdfProgress.fire({uri, progress: {...job.progress}});
     return true;
   }
-  async generateReviewPdf(uri: vscode.Uri, revision: string) {
-    return this.runExclusive(async () => {
-      const startedAt = Date.now(), key = uri.toString(), buildId = randomUUID();
-      const controller = new AbortController(), {signal} = controller;
-      // Retain diagnostics only for this build. Discard older output first, so
-      // a noisy tool cannot push the actual failure out of the displayed log.
-      const maxLog = 64 * 1024;
-      let log = '', truncated = false;
-      const append = (text: string) => {
-        const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
-        log += '[' + seconds + 's] ' + text.trimEnd() + '\n';
-        if (log.length > maxLog) {
-          log = log.slice(-maxLog);
-          truncated = true;
-        }
-      };
-      const report: PdfCompilationProgressReporter = progress => {
-        if (signal.aborted) return;
-        const cancellable = progress.stage !== 'confirming' && progress.stage !== 'saving';
-        const current = {...progress, startedAt, buildId, cancellable};
-        append(progress.message);
-        this.pdfGenerations.set(key, {controller, progress: current});
-        this.pdfProgress.fire({uri, progress: {...current}});
-      };
-      let result: PdfGenerationResult = {outcome: 'failed'};
-      try {
-        report({stage: 'preparing', message: 'Checking request and source…'});
-        result = await this.generateReviewPdfNow(uri, revision, report, signal, append);
-      } catch (error) {
-        if (signal.aborted) {
-          result = {outcome: 'cancelled'};
-          return;
-        }
-        const stage = this.pdfGenerations.get(key)?.progress.stage;
-        const reason = failure(error).trim() || 'The build stopped without an error message.';
-        append('Build failed during ' + stage + '. ' + reason);
-        result = {outcome: 'failed', stage, error: reason.length > 1200 ? reason.slice(0, 1200) + '…' : reason,
-          log: (truncated ? '[Earlier build output omitted]\n' : '') + log.trimEnd()};
-        throw error;
-      } finally {
-        this.pdfGenerations.delete(key);
-        this.pdfProgress.fire({uri, progress: null});
-        this.pdfFinished.fire({uri, buildId, ...result});
+  async generateReviewPdf(uri: vscode.Uri, revision: string, buildId: string = randomUUID()) {
+    const key = uri.toString(), startedAt = Date.now();
+    const running = this.getPdfGenerationProgress(uri);
+    if (running) {
+      // Reconnect a duplicate click to the same job, never queue a second export.
+      this.pdfProgress.fire({uri, progress: running});
+      return;
+    }
+    const controller = new AbortController(), {signal} = controller;
+    // Retain diagnostics only for this build. Discard older output first, so
+    // a noisy tool cannot push the actual failure out of the displayed log.
+    const maxLog = 64 * 1024;
+    let log = '', truncated = false;
+    const append = (text: string) => {
+      const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+      log += '[' + seconds + 's] ' + text.trimEnd() + '\n';
+      if (log.length > maxLog) {
+        log = log.slice(-maxLog);
+        truncated = true;
       }
-    });
+    };
+    const report: PdfCompilationProgressReporter = progress => {
+      if (signal.aborted) return;
+      const cancellable = progress.stage !== 'saving';
+      const current = {...progress, startedAt, buildId, cancellable};
+      append(progress.message);
+      this.pdfGenerations.set(key, {controller, progress: current});
+      this.pdfProgress.fire({uri, progress: {...current}});
+    };
+    let result: PdfGenerationResult = {outcome: 'failed'};
+    try {
+      // Register before joining the queue so Stop can withdraw even a waiting build.
+      report({stage: 'preparing', message: 'Waiting for the review queue…'});
+      result = await this.runExclusive(async () => {
+        report({stage: 'preparing', message: 'Checking request and source…'});
+        return this.generateReviewPdfNow(uri, revision, report, signal, append);
+      }, signal);
+    } catch (error) {
+      if (signal.aborted) {
+        result = {outcome: 'cancelled'};
+        return;
+      }
+      const stage = this.pdfGenerations.get(key)?.progress.stage;
+      const reason = failure(error).trim() || 'The build stopped without an error message.';
+      append('Build failed during ' + stage + '. ' + reason);
+      result = {outcome: 'failed', stage, error: reason.length > 1200 ? reason.slice(0, 1200) + '…' : reason,
+        log: (truncated ? '[Earlier build output omitted]\n' : '') + log.trimEnd()};
+      throw error;
+    } finally {
+      this.pdfGenerations.delete(key);
+      this.pdfProgress.fire({uri, progress: null});
+      this.pdfFinished.fire({uri, buildId, ...result});
+    }
   }
   private async generateReviewPdfNow(uri: vscode.Uri, revision: string,
     report: PdfCompilationProgressReporter, signal: AbortSignal, append: (text: string) => void): Promise<PdfGenerationResult> {
@@ -770,8 +778,17 @@ export class ReviewService implements vscode.Disposable {
     const target = await this.inspectTarget(uri, file, loaded.decisions, tracking);
     const prior = await this.companionPdf(uri);
     signal.throwIfAborted();
-    report({stage: 'confirming', message: 'Waiting for PDF build confirmation…'});
-    if (!await this.confirmBuild(path.basename(uri.fsPath), loaded.resolved.request.path, prior.bytes !== undefined)) return {outcome: 'cancelled'};
+    report({stage: 'confirming', message: 'Confirm the build in VS Code or press Esc to cancel.'});
+    signal.throwIfAborted();
+    // VS Code owns the native dialog. A late answer must never restart a stopped build.
+    let stopWaiting!: () => void;
+    const stopped = new Promise<false>(resolve => { stopWaiting = () => resolve(false); });
+    signal.addEventListener('abort', stopWaiting, {once: true});
+    try {
+      const consent = this.confirmBuild(path.basename(uri.fsPath), loaded.resolved.request.path, prior.bytes !== undefined);
+      if (!await Promise.race([consent, stopped])) return {outcome: 'cancelled'};
+    } finally { signal.removeEventListener('abort', stopWaiting); }
+    signal.throwIfAborted();
     report({stage: 'preparing', message: 'Preparing the LaTeX review…'});
     // Consent applies only to the exact request/source the user was shown.
     // The prompt can stay open while files or workspace trust change.
@@ -2120,11 +2137,24 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
     let actionError: string | undefined;
     let pdfActionError: string | undefined;
     // Diagnostics stay in this preview only. Never copy arbitrary webview text.
-    let lastPdfFailure: (PdfGenerationResult & {buildId: string; log: string}) | undefined;
+    let lastPdfResult: (PdfGenerationResult & {buildId: string}) | undefined;
+    let replayPdfOnReveal = false;
     const showPdfResult = (result: PdfGenerationResult & {buildId: string}) => {
-      lastPdfFailure = result.outcome === 'failed'
-        ? {...result, log: result.log || result.error || 'The build stopped without an error message.'} : undefined;
-      return panel.webview.postMessage({type: 'pdfGenerationResult', ...(lastPdfFailure ?? result)});
+      lastPdfResult = result.outcome === 'failed'
+        ? {...result, log: result.log || result.error || 'The build stopped without an error message.'} : result;
+      if (!panel.visible) replayPdfOnReveal = true;
+      return panel.webview.postMessage({type: 'pdfGenerationResult', ...lastPdfResult});
+    };
+    // A retained webview can miss progress while hidden or send Stop after the job settled.
+    const syncPdfBuild = async () => {
+      const progress = this.service.getPdfGenerationProgress(uri);
+      if (progress) {
+        await panel.webview.postMessage({type: 'pdfGenerationProgress', progress});
+      } else {
+        if (lastPdfResult) await showPdfResult(lastPdfResult);
+        else await panel.webview.postMessage({type: 'pdfGenerationProgress', progress: null});
+        await update(true, true);
+      }
     };
     let refreshRequested = false;
     let refreshTask: Promise<void> | undefined;
@@ -2183,7 +2213,8 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
     const disposables = [
       this.service.onDidChangePdfGeneration(event => {
         if (!disposed && event.uri.toString() === uri.toString()) {
-          if (event.progress) lastPdfFailure = undefined;
+          if (event.progress) lastPdfResult = undefined;
+          if (!panel.visible) replayPdfOnReveal = true;
           void panel.webview.postMessage({type: 'pdfGenerationProgress', progress: event.progress});
         }
       }),
@@ -2205,6 +2236,10 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
         // A PDF in another editor group can take focus without hiding this preview.
         if (visible && (!panelWasVisible || (active && !panelWasActive))) {
           void panel.webview.postMessage({type: 'previewVisible'});
+          if (replayPdfOnReveal) {
+            replayPdfOnReveal = false;
+            void syncPdfBuild();
+          }
         } else if (!visible && panelWasVisible) {
           void panel.webview.postMessage({type: 'previewHidden'});
         }
@@ -2219,11 +2254,11 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
           if (disposed || typeof buildId !== 'string' || !buildId || buildId.length > 128 ||
               Object.keys(message).some(key => key !== 'type' && key !== 'buildId')) return;
           if (message.type === 'cancelReviewPdf') {
-            this.service.cancelReviewPdf(uri, buildId);
+            if (!this.service.cancelReviewPdf(uri, buildId)) await syncPdfBuild();
           } else {
             let ok = false;
-            if (lastPdfFailure?.buildId === buildId) {
-              try { await vscode.env.clipboard.writeText(lastPdfFailure.log); ok = true; }
+            if (lastPdfResult?.outcome === 'failed' && lastPdfResult.buildId === buildId && lastPdfResult.log) {
+              try { await vscode.env.clipboard.writeText(lastPdfResult.log); ok = true; }
               catch { /* The selectable log remains available for manual copy. */ }
             }
             if (!disposed) await panel.webview.postMessage({type: 'pdfBuildLogCopied', buildId, ok});
@@ -2293,8 +2328,8 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
                     const currentProgress = this.service.getPdfGenerationProgress(uri);
                     if (currentProgress) await panel.webview.postMessage({type: 'pdfGenerationProgress', progress: currentProgress});
                   }
-                } else if (lastPdfFailure) {
-                  await showPdfResult(lastPdfFailure);
+                } else if (lastPdfResult?.outcome === 'failed') {
+                  await showPdfResult(lastPdfResult);
                 }
               }
               break;
@@ -2342,9 +2377,11 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
             case 'generateReviewPdf':
             case 'regenerateReviewPdf':
             case 'importPdfReview':
-            case 'applyPdfReview':
+            case 'applyPdfReview': {
+              const generating = message.type === 'generateReviewPdf' || message.type === 'regenerateReviewPdf';
               if (typeof message.revision !== 'string' || !message.revision ||
-                  Object.keys(message).some(key => !['type', 'revision', ...(message.type === 'applyPdfReview' ? ['pdfHash'] : [])].includes(key)) ||
+                  Object.keys(message).some(key => !['type', 'revision', ...(generating ? ['buildId'] : message.type === 'applyPdfReview' ? ['pdfHash'] : [])].includes(key)) ||
+                  (message.buildId !== undefined && (typeof message.buildId !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(message.buildId))) ||
                   (message.type === 'applyPdfReview' && (typeof message.pdfHash !== 'string' || !/^[a-f0-9]{64}$/.test(message.pdfHash)))) {
                 throw new Error('Invalid PDF review action.');
               }
@@ -2352,9 +2389,10 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
               else if (message.type === 'importPdfReview') decisionResult = await this.service.importPdfReview(uri, message.revision);
               else {
                 pdfGenerationStarted = true;
-                await this.service.generateReviewPdf(uri, message.revision);
+                await this.service.generateReviewPdf(uri, message.revision, message.buildId);
               }
               break;
+            }
             case 'undo':
               if (typeof message.filePath !== 'string' || typeof message.revision !== 'string' ||
                   typeof message.hunkId !== 'string' ||

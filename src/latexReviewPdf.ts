@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {readPortableReviewAnchors} from './portableReviewPdf';
-import {adaptLatexReviewMarkup, deletedReviewDisplay, isReviewInlineCommand, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
+import {adaptLatexReviewMarkup, deletedReviewDisplay, deletedReviewPassage, displayTailReplacement, isReviewInlineCommand, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
 import {displayMathDelta, fractionArgumentDelta, inlineMathDelta, maxBlockLength} from './latexMathDelta';
 import {neutralizeReviewInk, sourceOnlyChange} from './latexReviewRules';
 import type {CompiledReviewPdf, LatexReviewPdfInput, PdfReviewAnchor, PdfReviewSourceEntry, PdfCompilationProgressReporter} from './pdfReviewTypes';
@@ -561,7 +561,7 @@ function guardMathArguments(before: string, after: string, left: ComparisonToken
   }
 }
 
-interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; inline?: 'open' | 'close'}
+interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; displayEnd?: string; inline?: 'open' | 'close'}
 
 // latexdiff may align a repeated phrase across a neighboring equation, treating
 // destinations as changed text. Give each boundary two extra, unique matching
@@ -570,7 +570,8 @@ function comparisonTokens(source: string, entryCount: number): ComparisonToken[]
   const tokens: ComparisonToken[] = [];
   let inline: {at: number; delimiter: string; first: number} | undefined;
   let count = 0;
-  const syntax = /\\RRpdf(anchor|end)\{([A-Za-z0-9_-]+)\}|\\[\s\S]|\$\$?/g;
+  let display: {name: string; start: number} | undefined;
+  const syntax = /\\RRpdf(anchor|end)\{([A-Za-z0-9_-]+)\}|\\(begin|end)\s*\{(equation\*?|displaymath)\}|\\[\s\S]|\$\$?/g;
   for (const match of maskNonCode(source).matchAll(syntax)) {
     const original = match[0], at = match.index!;
     if (match[1]) {
@@ -578,6 +579,15 @@ function comparisonTokens(source: string, entryCount: number): ComparisonToken[]
       const key = match[1];
       const marked = original + '\\RRpdfguard{' + key + '0' + match[2] + '}\\RRpdfguard{' + key + '1' + match[2] + '}';
       tokens.push({at, original, marked, entry: Math.floor(count++ / 2)});
+    } else if (match[3] === 'begin' || original === '\\[') {
+      display = {name: match[4] ?? '[]', start: at + original.length};
+    } else if (match[3] === 'end' || original === '\\]') {
+      const last = tokens.at(-1);
+      if (display && display.name === (match[4] ?? '[]') && last && last.at >= display.start &&
+          last.original.startsWith('\\RRpdfend{') && !source.slice(last.at + last.original.length, at).trim()) {
+        last.displayEnd = display.name;
+      }
+      display = undefined;
     } else if (!inline && (original === '$' || original === '\\(')) {
       inline = {at, delimiter: original, first: tokens.length};
     } else if (inline && original === (inline.delimiter === '$' ? '$' : '\\)')) {
@@ -691,12 +701,20 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
       if (safe && block && old && content === undefined) {
         content = !next.trim() ? deletedReviewDisplay(old)
           : displayMathDelta(old, next) ?? inlineMathDelta(old, next);
-        if (content && !next.trim() && /^\s*\\begin\{equation\}/.test(old) &&
-            !/\\(?:tag|nonumber|notag)\b|\\begin\{cases\}/.test(old)) {
+        if (content === undefined && end.displayEnd && end.displayEnd === otherEnd.displayEnd) {
+          content = displayTailReplacement(old, next);
+        }
+        const passage = !next.trim() && content === undefined ? deletedReviewPassage(old) : undefined;
+        if (passage && !passage.numbered) {
+          content = markReviewDeletion(passage.body);
+          deletions.push(passage.body);
+        }
+        if (passage?.numbered || (content && !next.trim() && /^\s*\\begin\{equation\}/.test(old) &&
+            !/\\(?:tag|nonumber|notag)\b|\\begin\{cases\}/.test(old))) {
           const [label, extra] = literalLabels(old);
           if (label && !extra && (retired ??= retiredEquationKeys(before, after)).has(label.key)) {
             numbered.set(label.key, 'rrdeleted:' + label.key);
-            content = markReviewDeletion(old);
+            content = markReviewDeletion(passage?.body ?? old);
             privateNumber = true;
           }
         }
@@ -877,7 +895,7 @@ function attachReviewAnchors(tex: string, code: string): string {
   // beginning of the first math row, including inside a deleted display.
   const anchor = /\\RRpdfanchor\{[A-Za-z0-9_-]+\}/g;
   const display = /\s*(?:\\DIF(?:add|del)begin\s*)?(?:\\(?:RRadd|RRdelblock|DIFadd)\{\s*)?\\begin\s*\{(?:equation\*?|align\*?|multline\*?|gather\*?|displaymath)\}/y;
-  const prose = /[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\(?:DIF(?:add|del)|RRdelblock)\{)?\p{L}{2}/uy;
+  const prose = /[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\(?:DIF(?:add|del)|RRdelblock)\{\s*)?\p{L}{2}/uy;
   const pieces: string[] = [];
   let start = 0;
   for (const match of code.matchAll(anchor)) {

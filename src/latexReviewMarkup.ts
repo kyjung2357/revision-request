@@ -82,7 +82,9 @@ function lostMathGrouping(source: string, at: number): boolean {
       source.slice(at, commentEnd(source, at)));
 }
 
-function inspectDeleted(source: string, group: Group, singleEnvironment = false): {block: boolean; unsafe: boolean} {
+function inspectDeleted(source: string, group: Group, mode: 'fragment' | 'environment' | 'passage' = 'fragment') {
+  const singleEnvironment = mode === 'environment';
+  let hasDisplay = false, numbered = false;
   const stack: string[] = [];
   let block = false, unknown = false, inline = '', displays = 0, i = group.contentStart;
   while (i < group.contentEnd) {
@@ -96,6 +98,9 @@ function inspectDeleted(source: string, group: Group, singleEnvironment = false)
     if (char === '{') {
       const nested = groupAt(source, i);
       if (!nested || nested.end > group.contentEnd) return {block: false, unsafe: true};
+      if (mode === 'passage' && /\\(?:begin\b|end\b|label\b|[\[\]])/.test(source.slice(i, nested.end))) {
+        return {block: false, unsafe: true};
+      }
       i = nested.end; continue;
     }
     if (char === '$') {
@@ -116,6 +121,13 @@ function inspectDeleted(source: string, group: Group, singleEnvironment = false)
     const verbatimEnd = inlineVerbatimEnd(source, command);
     if (verbatimEnd !== undefined) { i = verbatimEnd; continue; }
     i = command.end;
+    if (mode === 'passage' && command.name === 'label') {
+      const owner = stack.at(-1) ?? '';
+      if (owner === 'equation') numbered = true;
+      else if (!/^(?:theorem|proposition|corollary|lemma|example|remark|definition)$/.test(owner)) {
+        return {block: false, unsafe: true};
+      }
+    }
     if (command.name === '(' || command.name === ')') {
       if (command.name === '(') {
         if (inline) return {block: false, unsafe: true};
@@ -128,8 +140,10 @@ function inspectDeleted(source: string, group: Group, singleEnvironment = false)
     }
     if (command.name === '[' || command.name === ']') {
       if (inline) return {block: false, unsafe: true};
-      if (command.name === '[') { stack.push('[]'); displays++; block = true; }
-      else {
+      if (command.name === '[') {
+        if (mode === 'passage' && displays) return {block: false, unsafe: true};
+        stack.push('[]'); displays++; block = hasDisplay = true;
+      } else {
         if (stack.pop() !== '[]') return {block: false, unsafe: true};
         displays--;
       }
@@ -141,13 +155,26 @@ function inspectDeleted(source: string, group: Group, singleEnvironment = false)
       const environment = source.slice(name.contentStart, name.contentEnd).trim();
       i = name.end;
       if (command.name === 'begin') {
+        if (mode === 'passage') {
+          // The private counter covers only one equation, never an alignment
+          // or a second numbered display. Keep nested math on the normal path.
+          if (inline || displays || !blockEnvironments.has(environment) ||
+              environment === 'align' || environment === 'multline' || (environment === 'equation' && numbered)) {
+            return {block: false, unsafe: true};
+          }
+        }
         if (!inline && (blockEnvironments.has(environment) ||
             (singleEnvironment && !stack.length && environment === 'cases'))) block = true;
         else if (!displays) unknown = true;
         stack.push(environment);
-        if (displayEnvironments.has(environment)) displays++;
+        if (displayEnvironments.has(environment)) {
+          displays++;
+          hasDisplay = true;
+        }
       } else {
         if (stack.pop() !== environment) return {block: false, unsafe: true};
+        // A label on a nearby theorem cannot stand in for a missing equation label.
+        if (mode === 'passage' && environment === 'equation' && !numbered) return {block: false, unsafe: true};
         if (singleEnvironment && !stack.length && i !== group.contentEnd) return {block: false, unsafe: true};
         if (displayEnvironments.has(environment)) displays--;
       }
@@ -155,28 +182,45 @@ function inspectDeleted(source: string, group: Group, singleEnvironment = false)
     }
     if (!inline && (command.name === 'par' || command.name === 'item')) block = true;
   }
-  return {block: block && !unknown, unsafe: stack.length > 0 || inline !== ''};
+  return {block: block && !unknown && (mode !== 'passage' || hasDisplay), unsafe: stack.length > 0 || inline !== '', numbered};
 }
 
-function isCompleteEnvironment(body: string): boolean {
-  if (/\\(?:verb|lstinline|RRpdf\w*)\b/.test(body)) return false;
+function completeBlock(body: string, mode: 'environment' | 'passage') {
+  if (/\\(?:verb|lstinline|RRpdf\w*)\b/.test(body)) return;
   const source = '{' + body + '}', group = groupAt(source, 0);
-  if (!group || group.end !== source.length) return false;
-  const result = inspectDeleted(source, group, true);
-  return result.block && !result.unsafe;
+  if (!group || group.end !== source.length) return;
+  const result = inspectDeleted(source, group, mode);
+  if (result.block && !result.unsafe) return result;
 }
 
 /** Only a complete, independently typeset statement can bypass word matching. */
 export function isReviewStatement(text: string): boolean {
   const body = text.trim();
   return /^\\begin\{(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)\}/.test(body) &&
-    isCompleteEnvironment(body);
+    !!completeBlock(body, 'environment');
 }
 
 export function reviewDisplayKind(text: string): string | undefined {
   const body = text.trim();
   const name = /^\\begin\s*\{([a-z]+\*?)\}/.exec(body)?.[1];
-  if (name && (displayEnvironments.has(name) || name === 'cases') && isCompleteEnvironment(body)) return name;
+  if (name && (displayEnvironments.has(name) || name === 'cases') && completeBlock(body, 'environment')) return name;
+}
+
+// Shared prose can pull a deleted display across the previous change's end
+// marker. Only isolate whole passages the block renderer can typeset itself.
+export function deletedReviewPassage(text: string) {
+  if (text.length > maxBlockLength || /%|\\(?:DIF\w*|item|tag|nonumber|notag)\b/.test(text) ||
+      /\\(?:part|chapter|(?:sub){0,2}section|(?:sub)?paragraph|(?:set|addto|(?:ref)?step|new)counter|addcontentsline|appendix)\b/.test(text)) return;
+  let body = text;
+  // neutralizeReviewInk leaves this group around a colored passage. RRdelblock
+  // provides its own group, so expose the displays only for an exact wrapper.
+  const trimmed = text.trim(), wrapper = '{\\relax{}';
+  if (trimmed.startsWith(wrapper) && groupAt(trimmed, 0)?.end === trimmed.length) {
+    body = trimmed.slice(wrapper.length, -1) + text.slice(text.trimEnd().length);
+  }
+  if (!/^\s*\p{L}/u.test(body)) return;
+  const block = completeBlock(body, 'passage');
+  if (block) return {body, numbered: block.numbered};
 }
 
 // A deleted cases environment loses its alignment if latexdiff comments out
@@ -303,6 +347,36 @@ function balancedDelimiters(text: string) {
     else if (match[1] === 'middle' && !depth[level]) return false;
   }
   return depth.length === 1 && depth[0] === 0;
+}
+
+// A changed display tail can lose a closing delimiter when latexdiff
+// pairs it with a different nesting level. Only compare complete terms.
+function displayGroups(text: string) {
+  if (text.length > maxBlockLength || !isReviewMathAtom(text) || !balancedDelimiters(text) ||
+      /^\s*[_^]|[_^\\]\s*$|\\(?:DIF|RR|tag\b|notag\b|nonumber\b|intertext\b)/.test(text)) return;
+  let groups = 0, depth = 0;
+  for (const token of text.matchAll(/\\([A-Za-z@]+)|\\[\s\S]|[{}]/g)) {
+    if (token[0] === '{') {
+      // Bound rescans of nested fraction arguments.
+      if (++depth > 24) return;
+    } else if (token[0] === '}') depth--;
+    else if (!depth && (token[1] === 'left' || /^[bB]igg?l$/.test(token[1] ?? ''))) groups++;
+    else if (/^[dt]?frac$/.test(token[1] ?? '')) {
+      const numerator = groupAt(text, token.index! + token[0].length);
+      if (!numerator || !groupAt(text, numerator.end)) return;
+    }
+  }
+  return groups;
+}
+
+export function displayTailReplacement(old: string, next: string): string | undefined {
+  if (!/\\(?:left|[bB]igg?l)\b/.test(old)) return;
+  const from = displayGroups(old), to = displayGroups(next);
+  if (!from || to === undefined || from === to) return;
+  // Keep shared terms, numbering and the review destination outside the
+  // two rows. Wide expressions would run into the margin side by side.
+  return '\\begin{array}[t]{@{}l@{}}\\displaystyle\\RRdelmath{' + old.trim() +
+    '}\\\\[4pt]\\displaystyle\\RRadd{' + next.trim() + '}\\end{array}';
 }
 
 function fraction(source: string, group: Group) {

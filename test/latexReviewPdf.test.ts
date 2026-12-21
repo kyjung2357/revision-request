@@ -706,6 +706,67 @@ test('combined prefix and numerator edits preserve both changes and a changed fr
   }
 });
 
+const groupedRhs = '  k\\tan\\left(2\\arctan\\left(\\frac{x}{s}\\right)-\\arctan\\left(\\dfrac{y}{s}\\right)\\right).';
+const shorterRhs = '  r\\tan\\left(2\\arctan\\frac{a}{r}-\\arctan\\frac{b}{r}\\right)';
+const oldFunction = '  F_{n+1}\\left(f(x),g(x)\\right),';
+const newFunction = '  F_r(a,b)\n  = G_r(a,b).';
+const oldInterval = '  u := \\tfrac{1}{2}\n  \\in \\left(-\\frac{a}{b},\\frac{a}{b}\\right).';
+const newInterval = '  h(x,y)\\to h(a,b) = z';
+const tailPaper = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+  '\\begin{equation}\\label{eq:keep}', '  p(x)', '  =', groupedRhs, '\\end{equation}',
+  '\\begin{equation*}', '  y =', oldFunction, '\\end{equation*}',
+  '\\begin{displaymath}', oldInterval, '\\end{displaymath}', '\\end{document}', ''].join('\n');
+const tailChanges = [entry(tailPaper, '  p(x)', '  q(x)', 'lhs'), entry(tailPaper, groupedRhs, shorterRhs, 'rhs'),
+  entry(tailPaper, oldFunction, newFunction, 'function'), entry(tailPaper, oldInterval, newInterval, 'interval')]
+  .map((e,index) => ({...e,index}));
+
+function checkDisplayTails(body: string) {
+  assert.deepEqual([...body.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m => m[1] + m[2]),
+    tailChanges.flatMap(e => ['anchor' + e.id, 'end' + e.id]));
+  assert.equal(body.split('\\label{eq:keep}').length, 2);
+  for (const change of tailChanges.slice(1)) {
+    const marked = body.split('\\RRpdfanchor{' + change.id + '}')[1]!.split('\\RRpdfend{' + change.id + '}')[0]!;
+    assert.ok(marked.includes('\\RRdelmath{' + change.before.trim() + '}'));
+    assert.ok(marked.includes('\\RRadd{' + change.after.trim() + '}'));
+    assert.doesNotMatch(marked, /%DIFDELCMD|\\RRpdfguard/);
+  }
+}
+
+test('display tails preserve both grouping levels, multiline replacements and adjacent IDs', () => {
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(tailPaper, tailChanges), tailChanges);
+  const restored = comparison.restore(comparison.after);
+  assert.equal(restored.misplaced, undefined);
+  checkDisplayTails(restored.text);
+  assert.ok(comparison.restore(comparison.after.replace('\\RRpdfend{rhs}', '')).misplaced);
+});
+
+test('display protection excludes prose, alignment tabs, broken groups and partial arguments', () => {
+  const old = '\\left(f(x)\\right)';
+  const changed = (before: string, after: string, open = '\\[', close = '\\]') => {
+    const paper = ['\\begin{document}', open, before, close, '\\end{document}'].join('\n');
+    const entries = [entry(paper, before, after)];
+    const comparison = prepareLatexdiffComparison(prepareReviewSources(paper, entries), entries);
+    return comparison.before !== comparison.after;
+  };
+  assert.equal(changed(old, 'g(x)'), false, 'the two guarded copies match inside a complete display');
+  assert.ok(changed(old, 'g(x)', '', ''));
+  assert.ok(changed(old, 'g(x)', '\\[', '+ z\n\\]'));
+  assert.ok(changed(old, 'g(x)', '\\begin{equation}', '\\end{displaymath}'));
+  assert.ok(changed('\\left(f(x)', 'g(x)'));
+  assert.ok(changed('\\frac{\\left(x}{y\\right)}' + old, 'a'));
+  for (const invalid of ['a&b', 'a\\\\b', 'a\\right)', '\\left(a', '\\middle|', '\\frac{x}',
+    '\\dfrac{a}{\\tfrac{b}}', '\\label{other}x', 'x^', '_x', '\\tag{1}x', 'x'.repeat(33000)]) {
+    assert.ok(changed(old, invalid), invalid.slice(0, 30));
+  }
+});
+
+test('real PDF keeps both rows when nested delimiters disappear from an equation or display',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const output = await checkCompiledFixture(tailPaper, tailChanges);
+    const tex = await fs.readFile(path.join(output, 'review.tex'), 'utf8');
+    checkDisplayTails(tex.split('\\begin{document}').at(-1)!);
+  });
+
 test('real PDF keeps paired delimiters, nested fractions, deleted content and compact script destinations',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
     const first = '  \\dfrac{\\partial_v^{\\kind}\\left( g(x) \\right)}{\\|v\\|}';
@@ -1129,6 +1190,60 @@ test('real PDF keeps adjacent inserted and deleted theorems and proofs separate,
   assert.match(region('display'), /d=e/);
   assert.match(region('tail'), /as claimed/);
   assert.doesNotMatch(await fs.readFile(path.join(directory,'review.log'),'utf8'), /undefined references|multiply defined/);
+});
+
+test('deleted display passages keep shared prose in its own review entry', async () => {
+  const retired = '    Consider the following bound.\n\\begin{equation}\\label{eq:old} a<b \\end{equation}\nIt is strict.\n';
+  const shared = 'For each positive integer we can apply the same estimate separately before taking the limit.';
+  const removed = shared + '\n\\begin{displaymath} x<y \\end{displaymath}\nThis proves \\eqref{eq:old}.\n';
+  const colored = '{\\color{red} Here is a consequence.\n\\begin{corollary}\\label{cor:old} We have $x<y$.\\end{corollary}\n'
+    + '\\begin{proof} Observe that\n\\begin{displaymath} x<z<y \\end{displaymath}\nThis suffices.\\end{proof}}\n';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath,amsthm,xcolor,hyperref,cleveref}',
+    '\\newtheorem{corollary}{Corollary}', '\\begin{document}', '\\begin{equation}a=0\\end{equation}',
+    retired + 'Previous argument.', removed + 'The result follows.', colored + '\\begin{equation}\\label{eq:live} b=2\\end{equation}',
+    '\\end{document}', ''].join('\n');
+  const entries = [entry(source, retired, '', 'first'), entry(source, 'Previous argument.', shared, 'updated'),
+    entry(source, removed, '', 'removed'), entry(source, colored, '', 'colored')].map((change, index) => ({...change, index}));
+  const diff = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+  for (const side of [diff.before, diff.after]) {
+    assert.doesNotMatch(side, /x<y|This proves|Here is a consequence|eq:old/);
+    const restored = diff.restore(side);
+    assert.equal(restored.misplaced, undefined);
+    assert.equal(restored.labels?.get('eq:old'), 'rrdeleted:eq:old');
+    assert.ok(restored.text.includes('\\RRpdfend{updated}\\RRpdfanchor{removed}\\DIFdel{' + removed + '}\\RRpdfend{removed}'));
+    assert.ok(restored.text.includes('\\begin{corollary}\\label{cor:old}'));
+    assert.ok(diff.restore(side.replace('\\RRpdfanchor{removed}', '%\\RRpdfanchor{removed}')).misplaced);
+    assert.ok(diff.restore(side.replace('\\RRpdfend{removed}', '')).misplaced);
+  }
+  if (process.env.RR_TEST_LATEX !== '1') return;
+  const dir = await checkCompiledFixture(source, entries);
+  const aux = await fs.readFile(path.join(dir, 'review.aux'), 'utf8');
+  assert.ok(aux.includes('\\newlabel{rrdeleted:eq:old}{{D1}'));
+  assert.ok(aux.includes('\\newlabel{eq:live}{{2}'));
+  const review = await fs.readFile(path.join(dir, 'review.tex'), 'utf8');
+  assert.ok(review.includes('\\eqref{rrdeleted:eq:old}'));
+  assert.ok(review.includes('\\begin{corollary}\\label{cor:old}'));
+  assert.ok(review.includes('\\RRpdfwithtext{\\RRpdfanchor{first}}\\RRdelblock{    Consider'));
+  assert.ok(review.includes('\\RRpdfwithtext{\\RRpdfanchor{colored}}\\RRdelblock{ Here'));
+  // The final period is common to the old and new wording.
+  assert.equal(review.split(shared.slice(0, -1)).length - 1, 2);
+});
+
+test('deleted display passages leave ambiguous fragments and active equation references for normal comparison', () => {
+  const display = '\\begin{displaymath}x=y\\end{displaymath}';
+  for (const part of ['Ordinary prose.', 'Missing end \\begin{displaymath}x=y', 'Open $x ' + display,
+    'Wrapped \\emph{' + display + '}', 'Unknown \\begin{custom}' + display + '\\end{custom}',
+    'Verbatim \\verb|word| ' + display, '{\\color{red} Partial ' + display + '} More.',
+    'Stray ' + display + '\\label{eq:stray}', 'Title \\section{Obsolete}' + display, 'Count \\stepcounter{equation}' + display,
+    'Several \\begin{equation}x=0\\end{equation}\\begin{equation}\\label{eq:gone}y=0\\end{equation}',
+    'Unlabelled \\begin{equation}x=y\\end{equation}\\begin{lemma}\\label{lem:old}ABC\\end{lemma}',
+    'Still referenced \\begin{equation}\\label{eq:live}x=y\\end{equation}']) {
+    const source = '\\begin{document}\n' + part + '\nSee \\eqref{eq:live}.\n\\end{document}\n';
+    const entries = [entry(source, part + '\n', '')];
+    const comparison = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+    assert.ok(comparison.before.includes(part.replace('\\color{red}', '\\relax{}')), part);
+    assert.doesNotMatch(comparison.restore(comparison.before).text, /\\RRpdfdeletedequation/);
+  }
 });
 
 test('ambiguous cross-entry prose moves identify the source line and produce no review PDF',

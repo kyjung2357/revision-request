@@ -3015,8 +3015,7 @@ test('PDF progress spans confirmation and deferred compiler passes with one stab
     await prompted.promise;
     const first = api.getPdfGenerationProgress(item.request);
     assert.equal(first.stage, 'confirming'); assert.equal(api.busy, true);
-    assert.equal(first.cancellable, false); assert.ok(first.buildId);
-    assert.equal(api.cancelReviewPdf(item.request, first.buildId), false);
+    assert.equal(first.cancellable, true); assert.ok(first.buildId);
     assert.ok(Number.isFinite(first.startedAt)); assert.ok(first.startedAt <= Date.now());
     assert.equal(api.getPdfGenerationProgress(Uri.file(item.request.fsPath + '.other')), undefined);
     first.message = 'mutated copy';
@@ -3040,6 +3039,46 @@ test('PDF progress spans confirmation and deferred compiler passes with one stab
     assert.equal(events.find(event => event.progress?.stage === 'saving').progress.cancellable, false, 'the final save transaction cannot be cancelled');
     assert.equal(await read(item.target), item.before);
   } finally {consent.resolve('Build PDF'); finishCompile.resolve(); vscode.window.showWarningMessage = warning;}
+});
+
+for (const phase of ['queued', 'confirming']) test('Stop settles a ' + phase + ' PDF build without waiting for permission or the queue', async () => {
+  const item = await pdfFixture(), {api, request, calls} = item;
+  await setPdfDecisions(item, ['accepted', 'ignored']);
+  const {revision} = await ready(api, item), pdf = await fs.readFile(request.fsPath + '.pdf');
+  const raw = await read(request), count = calls.compile.length, buildId = require('node:crypto').randomUUID();
+  const release = pdfProgressGate(), prompted = pdfProgressGate(), results = [];
+  api.onDidFinishPdfGeneration(result => results.push([result.buildId, result.outcome]));
+  const warning = vscode.window.showWarningMessage;
+  const blocker = phase === 'queued' ? api.runExclusive(() => release.promise) : undefined;
+  vscode.window.showWarningMessage = () => {prompted.resolve(); return release.promise;};
+  let timeout;
+  try {
+    const pending = api.generateReviewPdf(request, revision, buildId);
+    assert.equal(api.getPdfGenerationProgress(request)?.buildId, buildId, 'Stop is available immediately');
+    if (phase === 'confirming') {
+      await Promise.race([prompted.promise, pending.then(() => assert.fail('No build confirmation'))]);
+      assert.equal(api.getPdfGenerationProgress(request).stage, 'confirming');
+    }
+    assert.equal(api.cancelReviewPdf(request, buildId), true);
+    await Promise.race([pending, new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(Error('Stop waited for ' + phase)), 2000);
+    })]);
+    assert.equal(api.busy, phase === 'queued', 'only the unrelated transaction may still own the lock');
+    assert.equal(api.getPdfGenerationProgress(request), undefined);
+    assert.deepEqual(results, [[buildId, 'cancelled']]);
+  } finally {
+    clearTimeout(timeout);
+    vscode.window.showWarningMessage = warning;
+    release.resolve('Build PDF'); // A late confirmation must never authorize the stopped build.
+    await blocker;
+  }
+  await api.runExclusive(async () => {}); // Drain the cancelled queue entry.
+  assert.equal(calls.compile.length, count);
+  assert.deepEqual(await fs.readFile(request.fsPath + '.pdf'), pdf);
+  assert.equal(await read(request), raw); assert.equal(await read(item.target), item.before);
+  await api.generateReviewPdf(request, revision);
+  assert.equal(calls.compile.length, count + 1);
+  assert.deepEqual(results.map(([, outcome]) => outcome), ['cancelled', 'created']);
 });
 
 for (const stage of ['diffing', 'annotating']) test('PDF cancellation during ' + stage + ' keeps the saved review and releases the next build', async () => {

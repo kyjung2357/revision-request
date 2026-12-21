@@ -22,7 +22,7 @@ Each choice is saved to the PDF automatically. Wait for **Saving…** to disappe
 
 The request preview shows PDF status below the buttons. If the PDF is out of date or an action fails, the error replaces the availability hint and any previous review counts. Follow the error message before importing again.
 
-The toolbar shows the current build stage and elapsed time. Click **Cancel** to stop preparation, comparison, compilation, or annotation. The existing PDF and its saved choices stay intact. Once the final save begins, let it finish.
+The toolbar shows the current build stage and elapsed time. **Stop** appears beside **Generating PDF…** as soon as you request a build. It works while the job is queued and through annotation. If the VS Code confirmation dialog has focus, press **Esc** or choose **Cancel**. Stopping keeps the existing PDF and its saved choices intact. Once the final save begins, let it finish.
 
 If a build fails, the toolbar shows the stage and the error. If the LaTeX comparison or compilation fails, click **Show log** to the right of **Import review from PDF** to expand the diagnostics below the toolbar. For a comparison timeout, check the elapsed time and any retry attempts. The log omits the full comparison text. Drag to select individual lines or click **Copy log** to copy all displayed diagnostics. Long output is truncated and marked. The preview keeps the log in memory until the next build or until you close the preview. Check paths and source excerpts before sharing it.
 
@@ -67,7 +67,7 @@ Preamble, macro-definition, comment-only and whitespace-only changes need source
 
 ### Labels in deleted passages
 
-If a proposal removes one of two statements with the same label, the review PDF keeps the original key on the surviving statement. The struck-out copy and its references use a separate destination. A standalone equation cited only in deleted text can receive a review-only number such as `(D1)`. This leaves the numbering of the remaining equations unchanged.
+If a proposal removes one of two statements with the same label, the review PDF keeps the original key on the surviving statement. The struck-out copy and its references use a separate destination. A standalone equation or a single labeled equation in a deleted passage cited only in deleted text can receive a review-only number such as `(D1)`. This leaves the numbering of the remaining equations unchanged.
 
 ### Renaming labels
 
@@ -84,6 +84,10 @@ When a change starts with a recognized display, its PDF destination is placed in
 For `\frac`, `\dfrac` or `\tfrac` with braced arguments on separate lines, a change can cover just the numerator or just the denominator. When both versions contain the complete argument within the entry, the surrounding material matches and the math comparison supports the argument, the generator places that entry's markers inside the argument in the temporary copies. Adjacent numerator and denominator edits keep separate controls, including in nested fractions. The saved request retains its original line ranges and IDs. A split fraction that remains unsafe after a whole-equation retry stops PDF generation.
 
 The generator can add temporary markers to the comparison copies, even for a single change. A separator keeps a following TeX group from becoming an argument of a marker. For inline math split across lines, the generator can temporarily compare the formula as a display and then restore its original delimiters. A change to a single supported text or reference command at that boundary can be marked separately so a whole-equation retry keeps just one review destination.
+
+When a deleted passage contains prose and a complete, supported display, the generator can keep that passage together during comparison. This prevents repeated wording in a neighboring change from swallowing its review buttons. The generator verifies both boundaries before restoring the struck-out passage.
+
+When an edit changes the number of paired delimiters at the end of an equation or display, the renderer can put the deleted expression above its replacement. It checks both expressions for balanced groups and complete fractions before doing so. The equation number and the review controls appear once.
 
 For a complete deleted display in a supported environment, the renderer preserves the math and removes active `\label` and `\tag` commands from the deleted copy. It uses an unnumbered environment to keep subsequent equation numbers stable. In supported `cases` blocks it strikes each expression and condition separately, keeping alignment tabs and row breaks outside the strikes.
 

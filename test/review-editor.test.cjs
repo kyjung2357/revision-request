@@ -1138,7 +1138,7 @@ for (const type of ['generateReviewPdf', 'regenerateReviewPdf', 'importPdfReview
   panel.webview.messages = [];
   await receive({type, revision: 'before-pdf', ...(type === 'applyPdfReview' ? {pdfHash: 'a'.repeat(64)} : {})});
   const expected = type === 'applyPdfReview' ? ['apply', uri, 'before-pdf', 'a'.repeat(64)]
-    : type === 'importPdfReview' ? ['import', uri, 'before-pdf'] : ['generate', uri, 'before-pdf'];
+    : type === 'importPdfReview' ? ['import', uri, 'before-pdf'] : ['generate', uri, 'before-pdf', undefined];
   assert.deepEqual(calls, [expected]);
   assert.deepEqual(panel.webview.messages.map(item => item.type), ['importPdfReview', 'applyPdfReview'].includes(type) ? ['state', 'completionPrompt'] : ['state']);
 });
@@ -1150,6 +1150,7 @@ test('malformed PDF actions cannot choose another request or apply unbound resul
   for (const type of ['generateReviewPdf', 'regenerateReviewPdf', 'importPdfReview', 'applyPdfReview']) {
     const base = {type, revision: 'current', ...(type === 'applyPdfReview' ? {pdfHash: 'b'.repeat(64)} : {})};
     const invalid = [{...base, revision: undefined}, {...base, revision: ''}, {...base, uri: 'file:///other.rr'}, {...base, filePath: 'other.tex'}];
+    invalid.push({...base, buildId: 'invalid'}, {...base, buildId: 123});
     if (type === 'applyPdfReview') invalid.push({...base, pdfHash: undefined}, {...base, pdfHash: 'not-a-hash'}, {...base, pdfHash: 42});
     else invalid.push({...base, pdfHash: 'b'.repeat(64)});
     for (const message of invalid) {
@@ -1251,14 +1252,15 @@ test('Cancel reaches the bound PDF build while the generator is busy, without wa
   const buildId = require('node:crypto').randomUUID();
   const progress = {stage: 'diffing', startedAt: 123, buildId, cancellable: true, message: 'Comparing LaTeX'};
   const gate = deferred();
-  service.generateReviewPdf = async () => {
+  service.generateReviewPdf = async (target, revision, id) => {
+    assert.deepEqual([target, revision, id], [uri, 'current', buildId]);
     service.busy = true; progressByUri.set(uri.toString(), progress);
     pdfProgress.fire({uri, progress});
     await gate.promise;
     service.busy = false; progressByUri.clear();
   };
   service.cancelReviewPdf = (...args) => {calls.push(args); return true;};
-  const pending = receive({type: 'generateReviewPdf', revision: 'current'});
+  const pending = receive({type: 'generateReviewPdf', revision: 'current', buildId});
   try {
     await tick(); assert.equal(service.busy, true);
     const cancel = {type: 'cancelReviewPdf', buildId};
@@ -1269,6 +1271,28 @@ test('Cancel reaches the bound PDF build while the generator is busy, without wa
     await receive(cancel);
     assert.deepEqual(calls, [[uri, buildId]]);
   } finally {gate.resolve(); await pending;}
+});
+
+test('Stop resynchronizes a stale spinner and a hidden preview recovers the finished result', async t => {
+  const {editor, uri, service, pdfFinished, progressByUri} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  service.cancelReviewPdf = () => false;
+  const stop = {type: 'cancelReviewPdf', buildId: 'old'};
+  const saving = {buildId: 'new', stage: 'saving', cancellable: false, startedAt: 123, message: 'Saving…'};
+  progressByUri.set(uri.toString(), saving);
+  await receive(stop);
+  assert.deepEqual(panel.webview.messages.at(-1), {type: 'pdfGenerationProgress', progress: saving});
+  progressByUri.clear();
+  await receive(stop);
+  assert.deepEqual(panel.webview.messages.at(-2), {type: 'pdfGenerationProgress', progress: null});
+  assert.equal(panel.webview.messages.at(-1).type, 'state');
+  panel.visible = false; panel.changed.fire({webviewPanel: panel});
+  pdfFinished.fire({uri, buildId: saving.buildId, outcome: 'created'});
+  panel.webview.messages = [];
+  panel.visible = true; panel.changed.fire({webviewPanel: panel}); await tick();
+  assert.deepEqual(panel.webview.messages.map(m => m.type), ['previewVisible', 'pdfGenerationResult', 'state']);
+  assert.equal(panel.webview.messages[1].outcome, 'created');
 });
 
 test('Copy log accepts only the current build log from the same preview and reports clipboard errors', async t => {

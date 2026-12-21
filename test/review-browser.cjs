@@ -4148,7 +4148,13 @@ async function runPdfReviewTests(width) {
   const event = async (message, reuseStart=false) => {await cdp.evaluate('(() => {const m='+JSON.stringify(message)+';'+(reuseStart?'m.progress.startedAt=window.__pdfStarted;':'')+'window.dispatchEvent(new MessageEvent("message",{data:m}));})()');await settle();};
   const set = async (review, extra={}) => {await event({type:'pdfGenerationProgress',progress:null});await cdp.evaluate('window.__setReview({...structuredClone(window.__fixture),...'+JSON.stringify(extra)+',pdfReview:'+JSON.stringify(review)+'})');await settle();};
   const click = async selector => {await cdp.evaluate('document.querySelector('+JSON.stringify(selector)+')?.click()');await settle();};
-  const sent = () => cdp.evaluate('window.__messages.filter(message=>/^(generateReviewPdf|cancelReviewPdf|copyPdfBuildLog|importPdfReview|regenerateReviewPdf|applyPdfReview|openPdfReview)$/.test(message.type))');
+  const rawSent = () => cdp.evaluate('window.__messages.filter(message=>/^(generateReviewPdf|cancelReviewPdf|copyPdfBuildLog|importPdfReview|regenerateReviewPdf|applyPdfReview|openPdfReview)$/.test(message.type))');
+  const sent = async () => (await rawSent()).map(message => {
+    if (message.type !== 'generateReviewPdf') return message;
+    const {buildId, ...rest} = message;
+    assert.match(buildId, /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/);
+    return rest;
+  });
   const labels = () => cdp.evaluate('[...document.querySelectorAll(".pdf-review-generate,.pdf-review-import")].map(node=>node.textContent)');
   async function capturePdfBar(name) {
     const box=await cdp.evaluate('document.querySelector(".pdf-review-bar").getBoundingClientRect().toJSON()');
@@ -4166,7 +4172,7 @@ async function runPdfReviewTests(width) {
       await click('.pdf-review-generate');await click('.pdf-review-generate');
       assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision}]);
       assert.equal(await cdp.evaluate('JSON.stringify(window.__review.files)'),before);
-      assert.ok(await cdp.evaluate('[...document.querySelectorAll(".pdf-review-bar button,.file-actions button")].every(node=>node.disabled)'));
+      assert.ok(await cdp.evaluate('[...document.querySelectorAll(".pdf-review-bar button:not(.pdf-review-cancel),.file-actions button")].every(node=>node.disabled)'));
     });
     await runTest(width+'px '+mode+': PDF generation animates immediately and updates phases without rebuilding or scrolling code',async()=>{
       await set(pdf);await cdp.evaluate('window.__messages=[];window.__pdfCode=document.querySelector(".paired-document")');
@@ -4175,7 +4181,7 @@ async function runPdfReviewTests(width) {
       const railFits=await cdp.evaluate('(() => {const r=document.querySelector(".change-scrollbar").getBoundingClientRect(),s=document.querySelector("[data-scroll-area]").getBoundingClientRect();return Math.abs(r.top-s.top)<1&&Math.abs(r.bottom-s.bottom)<1;})()');
       assert.equal(railFits,true,'Progress row keeps the minimap aligned with the code viewport');
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-generation-status").closest("[aria-busy=true]")'),null,'Live phase announcements are not deferred by a busy ancestor');
-      assert.equal(initial.busy,'true');assert.equal(initial.label,'Generating PDF…');assert.equal(initial.visible,true);assert.equal(initial.animation,'pdf-generation-spin');assert.match(initial.status,/Waiting for build confirmation/);
+      assert.equal(initial.busy,'true');assert.equal(initial.label,'Generating PDF…');assert.equal(initial.visible,true);assert.equal(initial.animation,'pdf-generation-spin');assert.match(initial.status,/Requesting PDF build/);
       await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop=250;window.__pdfTop=document.querySelector("[data-scroll-area]").scrollTop;window.__pdfStarted=Date.now()-65000');
       for(const [stage,message] of [['preparing','Preparing project files…'],['diffing','Comparing proposed changes…'],['compiling','Compiling LaTeX (2/3)…'],['annotating','Adding review controls…'],['saving','Saving review PDF…']]){
         await event({type:'pdfGenerationProgress',progress:{stage,startedAt:1,message}},true);
@@ -4211,12 +4217,38 @@ async function runPdfReviewTests(width) {
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-generate").disabled'),false);
       assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'importPdfReview',revision:fixture.revision}]);
     });
+    await runTest(width+'px '+mode+': Stop works before the first reply and during confirmation',async()=>{
+      const narrow=width===620;
+      if(narrow) await cdp.send('Emulation.setDeviceMetricsOverride',{width:438,height:850,deviceScaleFactor:1,mobile:false});
+      try {
+        let previous;
+        for(const waiting of [false,true]){
+          await set(pdf);await cdp.evaluate('window.__messages=[]');
+          await click('.pdf-review-generate');
+          const [request]=await rawSent(), {buildId}=request;
+          assert.ok(buildId);assert.notEqual(buildId,previous);previous=buildId;
+          const progress={stage:'confirming',buildId,cancellable:true,startedAt:Date.now()-390000,message:'Confirm the build in VS Code or press Esc to cancel.'};
+          if(waiting) await event({type:'pdfGenerationProgress',progress});
+          assert.ok(await cdp.evaluate('(() => {const b=document.querySelector(".pdf-review-cancel"),g=document.querySelector(".pdf-review-generate");return b.textContent==="Stop"&&!b.disabled&&b.offsetWidth>0&&g.nextElementSibling===b&&b.getBoundingClientRect().right<=innerWidth;})()'));
+          if(narrow && mode==='unified' && !waiting) await screenshot('pdf-stop-immediate');
+          await clickReviewSurface('.pdf-review-cancel');
+          await event({type:'pdfGenerationProgress',progress});
+          await click('.pdf-review-cancel');
+          assert.deepEqual(await rawSent(),[request,{type:'cancelReviewPdf',buildId}]);
+          assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-cancel").textContent'),'Stopping…');
+          await event({type:'pdfGenerationResult',outcome:'cancelled',buildId});
+        }
+      } finally {
+        if(narrow) await cdp.send('Emulation.setDeviceMetricsOverride',{width,height:850,deviceScaleFactor:1,mobile:false});
+      }
+    });
     await runTest(width+'px '+mode+': only the current cancellable PDF build accepts a stop request, even while busy',async()=>{
       const cancel='document.querySelector(".pdf-review-cancel")';
       const progress={stage:'diffing',buildId:'build-1',cancellable:true,startedAt:Date.now()-181000,message:'Generating the marked-up LaTeX comparison…'};
       await set(pdf);await cdp.evaluate('window.__messages=[]');
       await click('.pdf-review-generate');
-      assert.ok(await cdp.evaluate(cancel+'.hidden'),'Build confirmation has no running job to stop');
+      assert.ok(await cdp.evaluate('!'+cancel+'.hidden && !'+cancel+'.disabled'));
+      progress.buildId=(await rawSent())[0].buildId;
       await event({type:'pdfGenerationProgress',progress});
       await event({type:'busy',busy:true});
       assert.ok(await cdp.evaluate('!'+cancel+'.disabled && !'+cancel+'.hidden'));
@@ -4231,7 +4263,7 @@ async function runPdfReviewTests(width) {
       } else await clickReviewSurface('.pdf-review-cancel');
       await event({type:'pdfGenerationProgress',progress});
       await click('.pdf-review-cancel');
-      assert.ok(await cdp.evaluate(cancel+'.disabled && '+cancel+'.textContent==="Cancelling…"'));
+      assert.ok(await cdp.evaluate(cancel+'.disabled && '+cancel+'.textContent==="Stopping…"'));
       assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'cancelReviewPdf',buildId:progress.buildId}]);
       await event({type:'pdfGenerationProgress',progress:{...progress,stage:'cancelling',cancellable:false,message:'Cancelling PDF generation…'}});
       assert.ok(await cdp.evaluate(cancel+'.disabled && !'+cancel+'.hidden'));
