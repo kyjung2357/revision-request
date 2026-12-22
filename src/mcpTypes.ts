@@ -4,7 +4,8 @@ export const BRIDGE_MAX_BYTES = 32 * 1024 * 1024;
 export const BRIDGE_METHODS = [
   'capabilities', 'client_status', 'read_target', 'create_request', 'create_request_from_files', 'list_requests',
   'get_request_status', 'open_preview', 'decide', 'undo',
-  'validate_request', 'get_request', 'update_request', 'search_target'
+  'validate_request', 'get_request', 'validate_update', 'update_request', 'search_target',
+  'generate_pdf', 'get_pdf_build', 'cancel_pdf_build', 'open_pdf_review'
 ] as const;
 export type BridgeMethod = typeof BRIDGE_METHODS[number];
 export interface McpWorkspace { uri: string; name: string }
@@ -46,6 +47,7 @@ export interface McpCapabilities {
   formatGuideSha256?: string;
   lastClient?: McpClientStatus;
   allowAgentDecisions: boolean;
+  automaticPdfBuilds?: 'ask' | 'allowed' | 'disabled';
   workspaceUri: string;
 }
 export type PendingEntry = Omit<import('./request').RequestEntry, 'status'> & {entryIndex?: number};

@@ -4,8 +4,8 @@ import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {readPortableReviewAnchors} from './portableReviewPdf';
-import {adaptLatexReviewMarkup, deletedReviewDisplay, deletedReviewPassage, displayTailReplacement, isReviewInlineCommand, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
-import {displayMathDelta, fractionArgumentDelta, inlineMathDelta, maxBlockLength} from './latexMathDelta';
+import {adaptLatexReviewMarkup, completeDisplayBody, lostMathGrouping, balancedDelimiters, deletedReviewDisplay, reviewDisplayKind, deletedReviewPassage, displayTailReplacement, isReviewInlineCommand, isReviewItemRun, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
+import {completeReviewMath, displayMathDelta, fractionArgumentDelta, inlineMathDelta, maxBlockLength} from './latexMathDelta';
 import {neutralizeReviewInk, sourceOnlyChange} from './latexReviewRules';
 import type {CompiledReviewPdf, LatexReviewPdfInput, PdfReviewAnchor, PdfReviewSourceEntry, PdfCompilationProgressReporter} from './pdfReviewTypes';
 
@@ -102,8 +102,8 @@ function normalizeMathForDiff(source: string): string {
 
 
 // Defense in depth, not a TeX sandbox. Existing project macros are executable
-// code, and can expose capabilities under arbitrary names. The host must ask
-// for explicit trust in the proposed LaTeX before every local PDF build.
+// code, and can expose capabilities under arbitrary names. The host must
+// verify user consent for proposed LaTeX before every local PDF build.
 const restrictedProposalCommand = /\\(?:input|include|includeonly|subfile|import|subimport|includefrom|subincludefrom|inputfrom|subinputfrom|usepackage|RequirePackage|documentclass|LoadClass|bibliography|bibliographystyle|addbibresource|addglobalbib|addsectionbib|includegraphics|graphicspath|DeclareGraphicsExtensions|DeclareGraphicsRule|verbatiminput|VerbatimInput|lstinputlisting|inputminted|includepdf|externaldocument|openin|openout|closein|closeout|read|readline|write|immediate|directlua|latelua|luaexec|luadirect|luafunction|pdfextension|pdfvariable|pdffeedback|pdfobj|pdfrefobj|pdfannot|pdfstartlink|pdfoutline|pdfcatalog|pdfnames|pdfinfo|pdftrailer|pdfmdfivesum|pdffiledump|pdffilesize|pdffilemoddate|special|catcode|lccode|uccode|csname|endcsname|scantokens|expandafter|expanded|lowercase|uppercase|let|futurelet|def|gdef|edef|xdef|newcommand|renewcommand|providecommand|DeclareRobustCommand|newenvironment|renewenvironment|NewDocumentCommand|RenewDocumentCommand|ProvideDocumentCommand|DeclareDocumentCommand|NewDocumentEnvironment|RenewDocumentEnvironment|ExplSyntaxOn|makeatletter|everyjob|everyeof|everypar|everymath|everydisplay|output|shipout|loop|repeat|endlinechar|escapechar|newlinechar|chardef|mathchardef|countdef|dimendef|skipdef|toksdef)(?![A-Za-z])/;
 function checkProposalCode(value:string):void {
   // Check the whole edited physical line, including unchanged command prefixes:
@@ -225,6 +225,8 @@ async function logCompilerFailure(cwd: string, onLog: (text: string) => void) {
   } catch { /* A missing or unreadable log must not obscure the compiler error. */ }
 }
 
+class ToolTimeoutError extends Error {}
+
 async function run(command:string,args:string[],cwd:string,build:BuildContext,timeout=120000,env=toolEnvironment()):Promise<{stdout:string;stderr:string}> {
   const {signal, onLog} = build;
   signal?.throwIfAborted();
@@ -268,7 +270,7 @@ async function run(command:string,args:string[],cwd:string,build:BuildContext,ti
       // Resolve only on child close, after handles/pipes are closed, so the
       // caller cannot remove the snapshot while its compiler is still alive.
     };
-    const timer=setTimeout(()=>stop(new Error(tool+' timed out after '+(timeout/1000)+' seconds while building the review PDF.')),timeout);
+    const timer=setTimeout(()=>stop(new ToolTimeoutError(tool+' timed out after '+(timeout/1000)+' seconds while building the review PDF.')),timeout);
     // Like a timeout, cancellation must stop the whole process tree (including
     // Perl/diff) and wait for close before the snapshot can be removed.
     const abort=()=>stop(new Error('PDF generation cancelled.'));
@@ -561,7 +563,7 @@ function guardMathArguments(before: string, after: string, left: ComparisonToken
   }
 }
 
-interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; displayEnd?: string; inline?: 'open' | 'close'}
+interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; displayStart?: string; displayEnd?: string; inline?: 'open' | 'close'}
 
 // latexdiff may align a repeated phrase across a neighboring equation, treating
 // destinations as changed text. Give each boundary two extra, unique matching
@@ -578,7 +580,8 @@ function comparisonTokens(source: string, entryCount: number): ComparisonToken[]
       if (count >= entryCount * 2) throw new Error('The source contains conflicting PDF review boundaries.');
       const key = match[1];
       const marked = original + '\\RRpdfguard{' + key + '0' + match[2] + '}\\RRpdfguard{' + key + '1' + match[2] + '}';
-      tokens.push({at, original, marked, entry: Math.floor(count++ / 2)});
+      const displayStart = display && key === 'anchor' && !source.slice(display.start, at).trim() ? display.name : undefined;
+      tokens.push({at, original, marked, entry: Math.floor(count++ / 2), displayStart});
     } else if (match[3] === 'begin' || original === '\\[') {
       display = {name: match[4] ?? '[]', start: at + original.length};
     } else if (match[3] === 'end' || original === '\\]') {
@@ -666,14 +669,176 @@ function reviewLabelAliases(before: string, after: string, changes: Map<number, 
   };
 }
 
+type ContextGroup = {at: number; original: string; boundary: number};
+const plainProse = /^[\p{L}\p{M}\p{N} \r\n\t.,;:!?'“”‘’"()–—-]+$/u;
+
+// A recovery pass can hide complete text lines from word matching. A line
+// inside a macro argument, an alignment, or a larger formula is not prose.
+// Only take matching boundaries in both copies. Unknown environments stay
+// on the normal comparison path.
+function recoveryContext(source: string, groups: ContextGroup[], attempt: number, blockPositions?: Set<number>) {
+  const code = maskNonCode(source);
+  const document = /\\begin\s*\{document\}/.exec(code);
+  const eligible = new Set<number>();
+  const syntax = /\\RRpdf(anchor|end|guard)\{[\w-]+\}|\\(begin|end)\s*\{([^{}]+)\}|\\DIF(?:add|del)(begin|end)\b|\\[\s\S]|\$\$?|[{}]|\r?\n[ \t]*\r?\n/g;
+  const environments: string[] = [];
+  let boundary = 0, depth = 0, closing = '', paragraph = -1, ink = false, diffDepth = 0;
+  syntax.lastIndex = document ? document.index + document[0].length : 0;
+  for (const match of code.matchAll(syntax)) {
+    const token = match[0];
+    if (match[4]) {
+      diffDepth += match[4] === 'begin' ? 1 : -1;
+    } else if (match[1]) {
+      if (!diffDepth && depth === (ink ? 1 : 0) && !closing && environments.every(name =>
+        /^(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)$/.test(name))) {
+        if (match[1] === 'anchor') eligible.add(boundary / 2);
+        if (match[1] === 'guard') blockPositions?.add(match.index);
+      }
+      if (match[1] === 'guard') continue;
+      boundary++;
+      paragraph = -1;
+    } else if (token.startsWith('\n') || token.startsWith('\r')) {
+      if (attempt < 2) continue;
+      // Complete unchanged paragraphs bounded by blank lines. No commands,
+      // groups, references, dependencies, review markers or math are hidden.
+      if (paragraph >= 0 && match.index - paragraph >= 2048) {
+        const original = source.slice(paragraph, match.index);
+        if (plainProse.test(original) && original.trim()) groups.push({at: paragraph, original, boundary});
+      }
+      paragraph = !depth && !closing && !environments.length && !(boundary % 2)
+        ? match.index + token.length : -1;
+    } else if (match[2] === 'begin') {
+      if (environments.length >= 32) break;
+      environments.push(match[3]);
+    } else if (match[2] === 'end') {
+      if (environments.pop() !== match[3]) break;
+    } else if (token === '{') {
+      // Only see through a standalone correction-ink wrapper neutralized by
+      // neutralizeReviewInk. Nested groups and command arguments remain opaque.
+      if (!depth && !closing && source.startsWith('{\\relax{}', match.index)) {
+        const line = source.lastIndexOf('\n', match.index - 1) + 1;
+        ink = /^[ \t]*(?:\\RRpdfend\{[\w-]+\}[ \t]*)?$/.test(source.slice(line, match.index)) &&
+          (!line || !/\\[a-zA-Z@]+[ \t\r]*$/.test(code.slice(source.lastIndexOf('\n', line - 2) + 1, line - 1)));
+      }
+      depth++;
+    } else if (token === '}') {
+      if (--depth < 0) break;
+      if (!depth) ink = false;
+    } else if (token === closing) closing = '';
+    else if (!closing && (token === '$' || token === '$$')) closing = token;
+    else if (token === '\\(' || token === '\\[') closing = token === '\\(' ? '\\)' : '\\]';
+  }
+  return eligible;
+}
+
+// Never mask a partial formula, a literal, or a macro with unknown arity.
+// Complete inline math and literal references are supported on later retries.
+function recoveryLine(text: string, attempt: number) {
+  if (/[\r\n]/.test(text.replace(/\r?\n$/, ''))) return false;
+  const line = text.trim();
+  if (!line) return true;
+  if (!/^\p{L}/u.test(line)) return false;
+  if (plainProse.test(line)) return true;
+  if (attempt < 2 || line.includes('$$')) return false;
+  return plainProse.test(line.replace(/\$([^$\r\n]+)\$|\\(?:[cC]ref|ref|eqref)\*?\{[\w.,: -]+\}/g,
+    (token, math) => !math || completeReviewMath(math) ? 'X' : token));
+}
+
+function recoveryDisplay(text: string) {
+  const match = /^\\begin\{(displaymath|equation\*?)\}([\s\S]+)\\end\{\1\}$/.exec(text.trim());
+  if (!match) return;
+  const [label, extra] = literalLabels(match[2]);
+  if (extra || (label && (match[1] !== 'equation' ||
+      !(match[2].trimStart().startsWith(label.command) || match[2].trimEnd().endsWith(label.command))))) return;
+  const expression = label ? match[2].replace(label.command, ' ') : match[2];
+  if (completeReviewMath(expression)) return {kind: match[1], label: label?.command};
+}
+
+function recoverWholeEntry(old: string, next: string, attempt: number): string | undefined {
+  if (old.length > maxBlockLength || next.length > maxBlockLength || old.trim() === next.trim()) return;
+  if (recoveryLine(old, attempt) && recoveryLine(next, attempt)) {
+    const text = next || old, trailing = text.slice(text.trimEnd().length);
+    // Keep shared words unmarked. Never split an inline formula or reference
+    // just because a word in an argument matches one in the other version.
+    const tokens = (line: string) => line.trimEnd().match(/\$[^$]+\$|\\\w+\*?\{[^{}]*\}|\s+|[^\s$\\]+/g) ?? [];
+    const a = tokens(old), b = tokens(next);
+    if (a.join('') !== old.trimEnd() || b.join('') !== next.trimEnd()) return;
+    let start = 0, stop = a.length, other = b.length;
+    while (start < stop && start < other && a[start] === b[start]) start++;
+    while (start < stop && start < other && a[stop - 1] === b[other - 1]) { stop--; other--; }
+    const removed = start < stop ? markReviewDeletion(a.slice(start, stop).join('')) : '';
+    const added = start < other ? '\\RRadd{' + b.slice(start, other).join('') + '}' : '';
+    return b.slice(0, start).join('') + removed + (removed && added ? ' ' : '') + added + b.slice(other).join('') + trailing;
+  }
+  // A complete inserted display has no old formula to match. Keep every
+  // command and live label inside one addition; never wrap a partial row.
+  if (!old.trim() || !next.trim()) {
+    const display = /^\s*\\\[([\s\S]+)\\\]\s*$/.exec(old.trim() ? old : next);
+    if (display && completeReviewMath(display[1])) {
+      return old.trim() ? markReviewDeletion(old) : '\\RRadd{' + next + '}';
+    }
+  }
+  if (!old.trim() && !/[%$]|\\(?:DIF\w*|RRpdf\w*)\b/.test(next) && balancedDelimiters(next)) {
+    const name = reviewDisplayKind(next);
+    if (name && name !== 'cases') return '\\RRadd{' + next + '}';
+  }
+  if (attempt !== 3) return;
+  // Keep a numbered display and its live label only once. The old equation
+  // becomes a struck unnumbered display, never an extra live counter.
+  const from = recoveryDisplay(old), to = recoveryDisplay(next);
+  if (!from || !to || from.kind !== to.kind || from.label !== to.label) return;
+  const removed = deletedReviewDisplay(old);
+  if (removed) return removed + '\\RRadd{' + next + '}';
+}
+
+// Compare the number of automatic items before each boundary in the two
+// snapshots. Applying only their difference to the live counter preserves
+// enumitem's start/resume options, the document's label format and nesting.
+function enumeratePositions(source: string) {
+  const positions = new Map<string, number>();
+  const stack: {name: string; count: number; depth: number}[] = [];
+  const code = maskNonCode(source);
+  let depth = 0;
+  const syntax = /\\(begin|end)\s*\{(enumerate|itemize|description)\}|\\RRpdfanchor\{([\w-]+)\}|\\item(?![a-zA-Z@]|\s*\[)|\\[\s\S]|[{}]/g;
+  for (const match of code.matchAll(syntax)) {
+    if (match[0] === '{') { depth++; continue; }
+    if (match[0] === '}') { depth--; continue; }
+    if (match[1] === 'begin') {
+      stack.push({name: match[2], count: 0, depth});
+    } else if (match[1] === 'end') {
+      if (stack.pop()?.name !== match[2]) return new Map<string, number>();
+    } else {
+      const list = stack.at(-1);
+      if (list?.name !== 'enumerate' || depth !== list.depth) continue;
+      if (match[3]) positions.set(match[3], list.count);
+      else if (match[0] === '\\item') list.count++;
+    }
+  }
+  return positions;
+}
+
+// A request may replace every row but leave the align* delimiters outside
+// its boundaries. Only borrow the immediately enclosing pair when each cell
+// is independently valid, keeping the original row and column structure.
+function wholeAlignment(source: string, open: ComparisonToken, close: ComparisonToken, body: string) {
+  if (body.length > maxBlockLength || !body.includes('&')) return;
+  const prefix = /\\begin\{align\*\}\s*$/.exec(source.slice(Math.max(0, open.at - 100), open.at))?.[0];
+  const end = close.at + close.original.length;
+  const suffix = /^\s*\\end\{align\*\}/.exec(source.slice(end, end + 100))?.[0];
+  if (!prefix || !suffix || !body.split(/\\\\|&/).every(cell => !cell.trim() || completeDisplayBody(cell))) return;
+  const at = open.at - prefix.length;
+  return {at, original: source.slice(at, end + suffix.length), display: prefix + body + suffix};
+}
+
 // Matching shared phrases across a new theorem and a separately deleted one
 // can swallow the boundary between them. Likewise an equation and an alignment
 // have incompatible cells. Compare guarded destinations as one token in both cases.
 // Both must survive verbatim before the original block can be restored.
 function isolateBlocks(before: string, after: string, left: ComparisonToken[], right: ComparisonToken[],
-  labelEntries: Map<number, LabelRename>) {
+  labelEntries: Map<number, LabelRename>, recovery?: {attempt: number; old: Set<number>; next: Set<number>; focus?: Set<number>}) {
   const first: ComparisonToken[] = [], second: ComparisonToken[] = [];
   const deletions: string[] = [];
+  let oldLists: Map<string, number> | undefined, newLists: Map<string, number> | undefined;
   const numbered = new Map<string, string>();
   let retired: Set<string> | undefined;
   for (let i = 0; i < left.length; i++) {
@@ -688,11 +853,35 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
       const old = before.slice(a.at + a.original.length, end.at);
       const next = after.slice(b.at + b.original.length, otherEnd.at);
       const safe = ![old, next].some(part => restrictedProposalCommand.test(part) || part.includes('^^'));
+      if (safe && block && recovery && (!recovery.focus || recovery.focus.has(a.entry))) {
+        const from = wholeAlignment(before, a, end, old), to = wholeAlignment(after, b, otherEnd, next);
+        if (from && to) {
+          const rendered = a.original + markReviewDeletion(from.display) + '\\RRadd{' + to.display + '}' + end.original;
+          const marked = a.marked + end.marked;
+          first.push({...a, at:from.at, original:from.original, marked, rendered});
+          second.push({...b, at:to.at, original:to.original, marked});
+          i++;
+          continue;
+        }
+      }
       const statement = block && (!old || !next) && isReviewStatement(old || next);
       // Compare isolated math before passing the surrounding prose to latexdiff.
       // A removed numbered display needs its delimiters, but not its live label.
       let content: string | undefined;
-      let privateNumber = false;
+      let privateNumber = false, itemRun = false;
+      if (safe && block && (!old.trim() || !next.trim()) && isReviewItemRun(old.trim() ? old : next)) {
+        const id = a.original.slice('\\RRpdfanchor{'.length, -1);
+        const from = (oldLists ??= enumeratePositions(before)).get(id);
+        const to = (newLists ??= enumeratePositions(after)).get(id);
+        if (from !== undefined && to !== undefined) {
+          itemRun = true;
+          if (old.trim()) {
+            content = '\\RRpdfdeleteditems{' + (from - to) + '}{' + markReviewDeletion(old) + '}';
+            privateNumber = /\\begin\s*\{(?:equation|align|multline)\}/.test(maskNonCode(old));
+            deletions.push(old);
+          } else content = '\\RRadd{' + next + '}';
+        }
+      }
       const rename = safe && block && old.startsWith('\\label') ? labelRename(old, next) : undefined;
       if (rename && rename.old.command === old && rename.next.command === next) {
         content = next;
@@ -703,6 +892,10 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
           : displayMathDelta(old, next) ?? inlineMathDelta(old, next);
         if (content === undefined && end.displayEnd && end.displayEnd === otherEnd.displayEnd) {
           content = displayTailReplacement(old, next);
+          if (content === undefined && recovery && (!recovery.focus || recovery.focus.has(a.entry)) &&
+              a.displayStart === end.displayEnd && b.displayStart === end.displayEnd) {
+            content = displayTailReplacement(old, next, true);
+          }
         }
         const passage = !next.trim() && content === undefined ? deletedReviewPassage(old) : undefined;
         if (passage && !passage.numbered) {
@@ -725,13 +918,20 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
         content = (old ? markReviewDeletion(old) : '') + (next ? '\\RRadd{' + next + '}' : '');
         if (old) deletions.push(old);
       }
+      const eligible = safe && block && recovery && recovery.old.has(a.entry) && recovery.next.has(a.entry) &&
+        (!recovery.focus || recovery.focus.has(a.entry));
+      if (eligible && content === undefined) content = recoverWholeEntry(old, next, recovery.attempt);
       if (content !== undefined) {
-        // A theorem can break to the next page after a vertical destination.
-        // Queue the anchor on its first paragraph, including its heading.
-        const anchor = statement ? '\\par\\RRpdfwithtext{' + a.original + '}' : a.original;
+        // An item or theorem can break to the next page after a vertical
+        // destination. Put the anchor on the first paragraph itself.
+        const anchor = statement || itemRun ? '\\par\\RRpdfwithtext{' + a.original + '}' : a.original;
         let rendered = anchor + content + end.original;
         if (privateNumber) rendered = '\\RRpdfdeletedequation{' + rendered + '}';
-        const marked = a.marked + end.marked;
+        // A failed entry and its immediate neighbors can be aligned as one
+        // token per change. Restore the original ID pair and both sides only
+        // if every guard survives exactly once, active and in source order.
+        const marked = eligible && recovery.focus && recovery.attempt >= 2
+          ? '\\RRpdfguard{block' + a.entry + '}' : a.marked + end.marked;
         first.push({...a, original: a.original + old + end.original, marked, rendered});
         second.push({...b, original: b.original + next + otherEnd.original, marked});
         i++;
@@ -743,6 +943,16 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
   }
   const labels = deletions.length ? deletedLabelNames(before, after, deletions.join('\n')) : new Map<string, string>();
   for (const [key, name] of numbered) labels.set(key, name);
+  // For a key swap, a deleted citation must still point to the item that
+  // originally owned the key. Rename it once, never chase a chain of swaps.
+  if (labelEntries.size) {
+    const old = labelCounts(before), current = labelCounts(after);
+    for (const {oldKey, newKey} of labelEntries.values()) {
+      if (old.get(oldKey) === 1 && current.get(oldKey) === 1 && current.get(newKey) === 1 && !labels.has(oldKey)) {
+        labels.set(oldKey, newKey);
+      }
+    }
+  }
   // Otherwise latexdiff can consume a following TeX group as another argument
   // of the last guard, even when the group spans many other review entries.
   // The separator is part of the exact token checked by restoreComparison.
@@ -763,9 +973,8 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
 // A large braced paragraph can make latexdiff spend minutes matching a
 // single unchanged argument. Only isolate complete, standalone body groups.
 // Keep dependencies visible to the snapshot builder and to --flatten.
-function largeContextGroups(source: string) {
-  const minimum = 8 * 1024;
-  const groups: {at: number; original: string; boundary: number}[] = [];
+function largeContextGroups(source: string, minimum: number) {
+  const groups: ContextGroup[] = [];
   if (source.length < minimum) return groups;
   const code = maskNonCode(source);
   const document = /\\begin\s*\{document\}/.exec(code);
@@ -816,11 +1025,19 @@ function markComparison(source: string, tokens: ComparisonToken[]): string {
 function restoreComparison(body: string, tokens: ComparisonToken[]): {text: string; invalid?: number} {
   if (!tokens.length) return {text: body};
   const active = maskNonCode(body);
+  // Even an intact guard cannot be expanded inside a latexdiff command,
+  // macro argument or partial formula. Recheck its output context.
+  const blockPositions = new Set<number>();
+  if (tokens.some(t => t.marked.startsWith('\\RRpdfguard{block'))) recoveryContext(body, [], 1, blockPositions);
   const parts: string[] = [];
   let start = 0;
   for (const token of tokens) {
     const at = body.indexOf('\\RRpdfguard', start) - token.marked.indexOf('\\RRpdfguard');
     if (at < start || !active.startsWith(token.marked, at)) return {text: body, invalid: token.entry};
+    if (token.marked.startsWith('\\RRpdfguard{block') &&
+        (!blockPositions.has(at) || body.startsWith(token.marked, at + token.marked.length))) {
+      return {text: body, invalid: token.entry};
+    }
     // Never expand a shared paragraph inside a deletion, insertion or other macro.
     if (token.marked.startsWith('\\RRpdfguard{context') &&
         (!/^[ \t]*$/.test(body.slice(body.lastIndexOf('\n', at - 1) + 1, at)) ||
@@ -834,14 +1051,43 @@ function restoreComparison(body: string, tokens: ComparisonToken[]): {text: stri
 
 /** Prepare only the disposable comparison copies. Validate the generated text
  * before adapting the markup or passing it to any TeX engine. */
-export function prepareLatexdiffComparison(marked: {before: string; after: string}, entries: PdfReviewSourceEntry[]) {
+export function prepareLatexdiffComparison(marked: {before: string; after: string}, entries: PdfReviewSourceEntry[],
+  recoveryAttempt = 0, recoveryEntry?: number, priorFailures: number[] = []) {
+  if (!Number.isInteger(recoveryAttempt) || recoveryAttempt < 0 || recoveryAttempt > 3) {
+    throw new Error('Invalid PDF comparison recovery attempt.');
+  }
   const prepare = (source: string) => normalizeMathForDiff(neutralizeReviewInk(source, maskNonCode(source)));
   const {text: before, args: oldArgs} = positionMathMarkers(prepare(marked.before));
   const {text: after, args: newArgs} = positionMathMarkers(prepare(marked.after));
   // Compact request fragments may omit delimiters on the same physical line.
   const hasMath = /\$|\\[()\[\]]|\\begin\s*\{(?:equation|align|gather|multline|displaymath|math|eqnarray|flalign)/;
-  const groups = largeContextGroups(before);
-  const protect = groups.length || oldArgs.size || newArgs.size || hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
+  const minimum = recoveryAttempt ? 1024 : 8 * 1024;
+  const groups = largeContextGroups(before, minimum);
+  const other = groups.length || recoveryAttempt ? largeContextGroups(after, minimum) : [];
+  // Diagnostics use the original request index, which may skip resolved
+  // entries. Only expand the retry around short gaps in the pending list.
+  const focus = recoveryEntry === undefined ? undefined : new Set<number>();
+  if (focus) {
+    const at = entries.findIndex(entry => entry.index === recoveryEntry);
+    if (at < 0) throw new Error('The failed PDF entry is no longer pending.');
+    // A newly isolated formula can reveal another failure far away.
+    // Keep all previously identified changes protected in the same build.
+    const previous = new Set(priorFailures);
+    for (const [index, entry] of entries.entries()) if (previous.has(entry.index)) focus.add(index);
+    focus.add(at);
+    for (const direction of [-1, 1]) {
+      for (let step = 1; step < recoveryAttempt; step++) {
+        const index = at + direction * step;
+        const neighbor = entries[index], prior = entries[index - direction];
+        if (!neighbor || (direction > 0 ? neighbor.start - prior.end : prior.start - neighbor.end) > 512) break;
+        focus.add(index);
+      }
+    }
+  }
+  const recovery = recoveryAttempt ? {attempt: recoveryAttempt, focus,
+    old: recoveryContext(before, groups, recoveryAttempt), next: recoveryContext(after, other, recoveryAttempt)} : undefined;
+  const protect = recovery || /\\RRpdfanchor\{[\w-]+\}\s*\\item\b/.test(before) ||
+    /\\RRpdfanchor\{[\w-]+\}\s*\\item\b/.test(after) || groups.length || oldArgs.size || newArgs.size || hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
     entries.some(entry => [entry.before, entry.after].some(side => /^\s*(?:\\begin\s*\{|[\[{])/.test(side)));
   const left = protect ? comparisonTokens(before, entries.length) : [];
   const right = protect ? comparisonTokens(after, entries.length) : [];
@@ -850,11 +1096,10 @@ export function prepareLatexdiffComparison(marked: {before: string; after: strin
     token.original === right[i]!.original && token.marked === right[i]!.marked);
   const labelEntries = new Map<number, LabelRename>();
   if (matched) guardMathArguments(before, after, left, right, oldArgs, newArgs);
-  const [from, to, labels] = matched ? isolateBlocks(before, after, left, right, labelEntries) : [[], [], undefined];
+  const [from, to, labels] = matched ? isolateBlocks(before, after, left, right, labelEntries, recovery) : [[], [], undefined];
   // Pair by occurrence and by review boundary, including repeated passages.
   // Reuse the ordered guard checks for loss, duplication and commented tokens.
   if (matched && groups.length) {
-    const other = largeContextGroups(after);
     if (groups.length === other.length) {
       for (const [i, a] of groups.entries()) {
         const b = other[i]!;
@@ -876,8 +1121,9 @@ export function prepareLatexdiffComparison(marked: {before: string; after: strin
     restore(body: string) {
       const {text, invalid} = restoreComparison(body, from);
       const code = maskNonCode(text);
-      const misplaced = misplacedReviewBoundary(code, entries) ??
-        (invalid === undefined ? undefined : entries[invalid] ?? entries[0]);
+      // An invalid guard leaves every compacted entry unrestored. Diagnose
+      // the broken guard itself, not the first intentionally hidden ID.
+      const misplaced = invalid === undefined ? misplacedReviewBoundary(code, entries) : entries[invalid] ?? entries[0];
       return {text, code, misplaced, labels};
     },
   };
@@ -894,7 +1140,7 @@ function attachReviewAnchors(tex: string, code: string): string {
   // Keep the validated boundary in place, but emit its destination at the
   // beginning of the first math row, including inside a deleted display.
   const anchor = /\\RRpdfanchor\{[A-Za-z0-9_-]+\}/g;
-  const display = /\s*(?:\\DIF(?:add|del)begin\s*)?(?:\\(?:RRadd|RRdelblock|DIFadd)\{\s*)?\\begin\s*\{(?:equation\*?|align\*?|multline\*?|gather\*?|displaymath)\}/y;
+  const display = /\s*(?:\\DIF(?:add|del)begin\s*)?(?:\\(?:RRadd|RRdelblock|DIFadd)\{\s*)?(?:\\begin\s*\{(?:equation\*?|align\*?|multline\*?|gather\*?|displaymath)\}|\\\[)/y;
   const prose = /[ \t]*(?:\\DIF(?:add|del)begin[ \t]*)?(?:\\(?:DIF(?:add|del)|RRdelblock)\{\s*)?\p{L}{2}/uy;
   const pieces: string[] = [];
   let start = 0;
@@ -961,13 +1207,31 @@ export async function findFastLatexdiff(env: NodeJS.ProcessEnv, signal?: AbortSi
   return {command, env: {...env, [key]: dirs.join(path.delimiter)}};
 }
 
+class ComparisonFailure extends Error {
+  constructor(message: string, readonly entryIndex?: number, readonly related: number[] = []) { super(message); }
+}
+
+// A comparison can lose delimiters in several distant changes. Collect all
+// affected IDs in the same pass while the boundary order is still verified.
+function damagedMathEntries(text: string, code: string, entries: PdfReviewSourceEntry[]): number[] {
+  const failed = new Set<string>();
+  let active: string | undefined;
+  for (const match of text.matchAll(/\\RRpdf(anchor|end)\{([\w-]+)\}|%DIFDELCMD/g)) {
+    if (match[1]) {
+      if (code.startsWith(match[0], match.index)) active = match[1] === 'anchor' ? match[2] : undefined;
+    } else if (active && lostMathGrouping(text, match.index)) failed.add(active);
+  }
+  return entries.filter(entry => failed.has(entry.id)).map(entry => entry.index);
+}
+
 async function reviewComparison(before: string, after: string, output: string, preamble: string,
   input: LatexReviewPdfInput, build: BuildContext,
   command: string, env: NodeJS.ProcessEnv, restore: RestoreComparison): Promise<string> {
   // Fine markup can match fragments of separate deleted and retained displays.
   // Coarse markup compares each display as a unit before diffing its contents.
-  for (const mode of ['fine', 'coarse']) {
-    build.report({stage: 'diffing', message: mode === 'fine' ? 'Generating the marked-up LaTeX comparison…' :
+  for (const mode of input.recoveryAttempt ? ['coarse'] : ['fine', 'coarse']) {
+    build.report({stage: 'diffing', message: input.recoveryAttempt ? 'Recovering the comparison (step ' + input.recoveryAttempt + ' of 3)…' :
+      mode === 'fine' ? 'Generating the marked-up LaTeX comparison…' :
       'Comparing equations separately to preserve their structure and review positions…'});
     const {stdout} = await run(command, ['--encoding=utf8', '--no-label', '--flatten', '--math-markup=' + mode,
       '--graphics-markup=both', '--exclude-safecmd=RRpdfanchor,RRpdfend', '--append-context2cmd=RRpdfanchor,RRpdfend',
@@ -978,30 +1242,39 @@ async function reviewComparison(before: string, after: string, output: string, p
       // including any paired delimiters in its arguments.
       '--append-safecmd=(?:cite|citep|citet|citealt|citealp|citenum|citeauthor|citefullauthor|citeyear|citeyearpar|citetalias|citepalias|Citep|Citet|Citealt|Citealp|Citeauthor)\\*?,(?:ref|pageref|autoref)\\*' +
         ',widehat,widetilde,hat,vec,tilde,bar,dot,ddot,dddot,ddddot,frac,dfrac,tfrac',
-      '--config=MINWORDSBLOCK=0', before, after], output, build, 120000, env);
+      '--config=MINWORDSBLOCK=0', before, after], output, build, input.recoveryAttempt ? 30000 : 120000, env);
     const code = maskNonCode(stdout);
     const bodyStart = code.search(/\\begin\s*\{document\}/);
     if (bodyStart < 0) throw new Error('latexdiff did not produce a complete LaTeX document.');
-    const {text, code: body, misplaced, labels} = restore(stdout.slice(bodyStart));
+    const {text, code: body, misplaced: invalid, labels} = restore(stdout.slice(bodyStart));
     const adapted = adaptLatexReviewMarkup(text, labels);
+    const misplaced = invalid ?? (adapted.text === text ? undefined :
+      misplacedReviewBoundary(maskNonCode(adapted.text), input.entries));
     const unsafeAt = adapted.unsafeAt ?? splitFractionAt(body);
     if (!misplaced && unsafeAt === undefined) {
       const marked = attachReviewAnchors(adapted.text, maskNonCode(adapted.text));
       return stdout.slice(0, bodyStart) + preamble + '\n' + marked;
     }
-    if (mode === 'coarse') {
-      if (!misplaced && unsafeAt !== undefined) {
-        const markers = body.slice(0, unsafeAt).matchAll(/\\RRpdfanchor\{([A-Za-z0-9_-]+)\}/g);
-        let id: string | undefined;
-        for (const marker of markers) id = marker[1];
-        const entry = input.entries.find(entry => entry.id === id) ?? input.entries[0]!;
-        const line = input.source.slice(0, entry.start).split('\n').length;
-        throw new Error('latexdiff split a LaTeX environment or math delimiter in change ' + (entry.index + 1) +
-          ' at source line ' + line + '. Review this change in the source preview.');
+    let entry = misplaced;
+    if (!entry && unsafeAt !== undefined) {
+      // A broken delimiter between changes belongs to neither neighbor.
+      // Never attribute it to the previous closed change or the first entry.
+      let active: string | undefined;
+      for (const marker of body.slice(0, unsafeAt).matchAll(/\\RRpdf(anchor|end)\{([\w-]+)\}/g)) {
+        active = marker[1] === 'anchor' ? marker[2] : undefined;
       }
-      const line = input.source.slice(0, misplaced!.start).split('\n').length;
-      throw new Error('latexdiff could not preserve the review boundaries for change ' + (misplaced!.index + 1) +
-        ' at source line ' + line + '. Review this change in the source preview.');
+      entry = input.entries.find(candidate => candidate.id === active);
+    }
+    const reason = misplaced ? 'latexdiff could not preserve the review boundaries for'
+      : 'latexdiff split a LaTeX environment or math delimiter in';
+    const location = entry ? 'change ' + (entry.index + 1) + ' at source line ' +
+      input.source.slice(0, entry.start).split('\n').length : 'an unmarked region';
+    const message = reason + ' ' + location + '.';
+    build.onLog?.('[' + mode + '] Comparison validation failed. ' + message);
+    if (mode === 'coarse') {
+      const related = misplaced ? [] : damagedMathEntries(text, body, input.entries);
+      if (related.length > 1) build.onLog?.('Damaged math in changes ' + related.map(index => index + 1).join(', ') + '.');
+      throw new ComparisonFailure(message + ' Review the source preview.', entry?.index, related);
     }
   }
   throw new Error('latexdiff could not produce a valid review comparison.');
@@ -1010,13 +1283,19 @@ async function reviewComparison(before: string, after: string, output: string, p
 async function writeReviewComparison(before: string, after: string, output: string, preamble: string,
   input: LatexReviewPdfInput, restore: RestoreComparison, build: BuildContext): Promise<string> {
   const env = toolEnvironment();
-  const fast = await findFastLatexdiff(env, build.signal);
+  // Targeted retries follow a failed standard comparison. Do not replay
+  // the fast tool (or a missing Windows diff dependency) on every pass.
+  const fast = input.recoveryAttempt && input.recoveryEntry !== undefined
+    ? undefined : await findFastLatexdiff(env, build.signal);
   let tex: string | undefined;
   if (fast) {
     try { tex = await reviewComparison(before, after, output, preamble, input, build, fast.command, fast.env, restore); }
-    catch {
+    catch (error) {
       build.signal?.throwIfAborted();
-      build.onLog?.('Fast comparison failed. Retrying with latexdiff.');
+      if (input.recoveryAttempt && error instanceof ToolTimeoutError) throw error;
+      build.onLog?.(error instanceof ComparisonFailure
+        ? 'Fast comparison output failed validation. Retrying with standard latexdiff.'
+        : 'Fast comparison failed. Retrying with latexdiff.');
     }
   }
   tex ??= await reviewComparison(before, after, output, preamble, input, build, 'latexdiff', env, restore);
@@ -1097,6 +1376,38 @@ function duplicateLabelWarnings(log: string): string[] {
 }
 
 /** Build a disposable project. Never write to the target, request, or their dependencies. */
+// A compiler line is in the disposable review, not in the original. Only
+// report an entry when exactly one active interval touches that line.
+function compilerLocation(error: unknown, tex: string, input: LatexReviewPdfInput) {
+  if (!(error instanceof Error)) return error;
+  const number = Number(/(?:^|\s)(?:\.\/)?review\.tex:(\d+):/im.exec(error.message)?.[1]);
+  if (!Number.isSafeInteger(number) || number < 1) return error;
+  const code = maskNonCode(tex);
+  let start = 0;
+  for (let line = 1; line < number; line++) {
+    start = code.indexOf('\n', start) + 1;
+    if (!start) return error;
+  }
+  const end = code.indexOf('\n', start);
+  let active: string | undefined, match: string | undefined;
+  for (const marker of code.matchAll(/\\RRpdf(anchor|end)\{([\w-]+)\}/g)) {
+    if (end >= 0 && marker.index > end) break;
+    if (marker.index >= start) {
+      // An end marker can start the next unchanged sentence on the same
+      // physical line. Never attribute a failure in that sentence to a change.
+      if ((match && match !== marker[2]) || (active && active !== marker[2])) return error;
+      if (marker[1] === 'anchor' && !/^\s*(?:\\RRpdf(?:withtext|withdisplay|deletedequation)\{)*$/.test(code.slice(start, marker.index))) return error;
+      if (marker[1] === 'end' && code.slice(marker.index + marker[0].length, end < 0 ? undefined : end).trim()) return error;
+      match = marker[2];
+    }
+    active = marker[1] === 'anchor' ? marker[2] : undefined;
+  }
+  const entry = input.entries.find(item => item.id === (match ?? active));
+  if (!entry) return error;
+  const line = input.source.slice(0, entry.start).split('\n').length;
+  return new Error('Compiler error in change ' + (entry.index + 1) + ' at source line ' + line + '. ' + error.message);
+}
+
 export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgress?:PdfCompilationProgressReporter,
   signal?:AbortSignal,onLog?:(text:string)=>void):Promise<CompiledReviewPdf>{
   const build: BuildContext = {
@@ -1121,12 +1432,50 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const frozenInputs=new Map<string,Buffer>([[root,rootBytes]]),epsConversions=new Map<string,Buffer>();
   const rootText=rootBytes.toString('utf8');
   if(/\\(?:newcommand|renewcommand|providecommand)\s*\{?\\DIF(?:add|del)/.test(rootText))throw new Error('An existing latexdiff document cannot be used as a fresh review source.');
-  const comparison = prepareLatexdiffComparison(marked, input.entries);
-  const before=await makeSnapshot(root,normalized,comparison.before,path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions,signal);
-  const after=await makeSnapshot(root,normalized,comparison.after,path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,signal,new Set([target,...frozenInputs.keys()]));
   const preamble=(await Promise.all(['review-preamble.tex', 'review-markup.tex'].map(file=>
     fs.readFile(path.join(__dirname,'..','media',file),'utf8')))).join('\n');
-  const reviewTex = await writeReviewComparison(before, after, output, preamble + '\n' + comparison.aliases.preamble, input, comparison.restore, build);
+  // A manual build owns one queue slot, consent, frozen dependency set and
+  // cancellation signal. MCP submits its bounded retryOf chain separately.
+  let attempt = input.recoveryAttempt ?? 0, focus = input.recoveryEntry;
+  const failed = input.failedComparisons ?? new Map<string, number[]>();
+  let comparison: ReturnType<typeof prepareLatexdiffComparison>;
+  let lastFailure: ComparisonFailure | undefined;
+  let reviewTex: string;
+  let allowed: Set<string> | undefined;
+  for (;;) {
+    signal?.throwIfAborted();
+    comparison = prepareLatexdiffComparison(marked, input.entries, attempt, focus, [...failed.values()].flat());
+    const fingerprint = createHash('sha256').update(comparison.before).update('\0').update(comparison.after).digest('hex');
+    if (failed.has(fingerprint)) {
+      build.onLog?.('[recovery ' + attempt + '] Skipped unchanged comparison inputs.');
+      if (++attempt <= 3) continue;
+      if (lastFailure) throw lastFailure;
+      build.report({stage: 'diffing', message: 'Checking remaining comparison options…'});
+      throw new Error('No distinct safe comparison remains. Review the failed change in the source preview.');
+    }
+    if (attempt) {
+      const strategy = ['plain prose and complete display bodies', 'inline mathematics and nearby changes', 'complete equations and surrounding changes'];
+      const location = focus === undefined ? '' : ' near change ' + (focus + 1);
+      build.onLog?.('[recovery ' + attempt + '] Protecting ' + strategy[attempt - 1] + location +
+        '. Comparison timeout: 30 s per command.');
+    }
+    const before=await makeSnapshot(root,normalized,comparison.before,path.join(output,'before'),path.join(output,'assets'),frozenInputs,epsConversions,signal,allowed);
+    allowed ??= new Set([target,...frozenInputs.keys()]);
+    const after=await makeSnapshot(root,normalized,comparison.after,path.join(output,'after'),path.join(output,'assets'),frozenInputs,epsConversions,signal,allowed);
+    try {
+      reviewTex = await writeReviewComparison(before, after, output, preamble + '\n' + comparison.aliases.preamble,
+        {...input, recoveryAttempt: attempt, recoveryEntry: focus}, comparison.restore, build);
+      break;
+    } catch (error) {
+      signal?.throwIfAborted();
+      // Do not retry tool errors, compilation failures or missing anchors.
+      if (!(error instanceof ComparisonFailure)) throw error;
+      failed.set(fingerprint, error.entryIndex === undefined ? error.related : [...error.related, error.entryIndex]);
+      if (!input.autoRecover || input.recoveryAttempt || ++attempt > 3) throw error;
+      lastFailure = error;
+      focus = error.entryIndex;
+    }
+  }
   const program=/^\s*%\s*!TEX\s+(?:program|TS-program)\s*=\s*([\w-]+)/im.exec(rootText)?.[1]?.toLowerCase()??'pdflatex';
   const engine=program==='xelatex'||program==='lualatex'?program:program==='pdflatex'||program==='latexmk'?'pdflatex':undefined;
   if(!engine)throw new Error('PDF review supports pdflatex, xelatex, or lualatex root directives.');
@@ -1144,7 +1493,11 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   let log = '', previousFeedback: string | undefined;
   for (let pass = 1; pass <= 3; pass++) {
     build.report({stage: 'compiling', message: 'Compiling PDF — pass '+pass+'…'});
-    const built=await run(engine,options,output,build);log=built.stdout+'\n'+built.stderr;
+    const built = await run(engine, options, output, build).catch(error => {
+      signal?.throwIfAborted();
+      throw compilerLocation(error, reviewTex, input);
+    });
+    log=built.stdout+'\n'+built.stderr;
     if(pass===1 && !useExistingBibliography){
       const aux = path.join(output, 'review.aux');
       const bibliography = await exists(path.join(output, 'review.bcf')) ? 'biber' :

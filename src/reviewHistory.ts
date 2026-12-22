@@ -47,6 +47,15 @@ async function archive(dir: string, key: string, value: unknown): Promise<Refere
   return ref;
 }
 
+// A dry run can inspect an inactive review without moving any snapshots.
+export async function readReviewValue<T>(context: vscode.ExtensionContext, prefix: string, key: string): Promise<T | undefined> {
+  const value = context.workspaceState.get<T | Reference>(key);
+  if (!reference(value)) return value;
+  const dir = directory(context, prefix);
+  if (!dir) throw new Error('Open the original workspace to load its archived review.');
+  return readArchive(dir, key, value);
+}
+
 // VS Code serializes the entire extension workspace memento on each write.
 // Keep just the active pair inline. Move old pairs to workspace-private storage,
 // preserving their exact keys for requests reopened after an edit or restart.

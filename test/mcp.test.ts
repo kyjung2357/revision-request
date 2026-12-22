@@ -367,6 +367,51 @@ async function multiWorkspaceClient(t: TestContext, directory: string) {
   return client;
 }
 
+test('stdio binds review PDF jobs, recovery and diagnostics to the selected workspace without decision permissions', async t => {
+  const directory = await registry(t);
+  const calls: {method: BridgeMethod; args: Record<string, unknown>}[] = [];
+  const buildId = randomUUID(), retryId = randomUUID();
+  const original = {requestId: 'proposal', revision: 'b'.repeat(64)};
+  const revised = {requestId: 'revised', revision: 'c'.repeat(64), retryOf: buildId};
+  const handler: McpHandler = async (method, args, uri) => {
+    if (method === 'capabilities') return {workspaceUri: uri, allowAgentDecisions: false,
+      features: uri === workspace ? ['review-pdf'] : [], automaticPdfBuilds: uri === workspace ? 'allowed' : undefined};
+    assert.equal(uri, workspace);
+    assert.equal(Object.hasOwn(args, 'workspaceUri'), false);
+    calls.push({method, args});
+    if (method === 'generate_pdf') return {buildId: args.retryOf ? retryId : buildId, status: 'running'};
+    if (method === 'get_pdf_build') return args.buildId === buildId
+      ? {status: 'failed', log: 'synthetic compiler error', diagnostic: {action: 'inspect_tex', entryIndex: 1}}
+      : {status: 'created', anchorCount: 2};
+    if (method === 'open_pdf_review') return {opened: true};
+    if (method === 'cancel_pdf_build') return {cancelled: false};
+    throw new Error('Unexpected job call ' + method);
+  };
+  await bridge(t, directory, handler, workspace);
+  await bridge(t, directory, handler, otherWorkspace);
+  const client = await multiWorkspaceClient(t, directory);
+  const tools = (await client.listTools()).tools;
+  assert.ok(tools.some(tool => tool.name === 'rr_generate_pdf'));
+  assert.ok(!tools.some(tool => tool.name === 'rr_decide'));
+  const diagnosis = await client.callTool({name: 'rr_diagnose', arguments: {workspaceUri: workspace}});
+  assert.equal((diagnosis.structuredContent as {extension: {automaticPdfBuilds: string}}).extension.automaticPdfBuilds, 'allowed');
+  const jobs = [
+    {name: 'rr_generate_pdf', args: original, expected: {buildId, status: 'running'}},
+    {name: 'rr_get_pdf_build', args: {buildId}, expected: {status: 'failed', log: 'synthetic compiler error', diagnostic: {action: 'inspect_tex', entryIndex: 1}}},
+    {name: 'rr_generate_pdf', args: revised, expected: {buildId: retryId, status: 'running'}},
+    {name: 'rr_get_pdf_build', args: {buildId: retryId}, expected: {status: 'created', anchorCount: 2}},
+    {name: 'rr_open_pdf_review', args: {buildId: retryId}, expected: {opened: true}},
+    {name: 'rr_cancel_pdf_build', args: {buildId}, expected: {cancelled: false}},
+  ];
+  for (const {name, args, expected} of jobs) {
+    toolError(await client.callTool({name, arguments: args}), 'WORKSPACE_REQUIRED');
+    toolError(await client.callTool({name, arguments: {...args, workspaceUri: otherWorkspace}}), 'UNSUPPORTED_FEATURE');
+    const response = await client.callTool({name, arguments: {...args, workspaceUri: workspace}});
+    assert.deepEqual(response.structuredContent, {...expected, workspaceUri: workspace});
+  }
+  assert.deepEqual(calls, jobs.map(({name, args}) => ({method: name.slice(3), args})));
+});
+
 test('multi-workspace stdio routes concurrent requests independently and isolates unavailable or ambiguous roots', async t => {
   const directory = await registry(t);
   const calls: {owner: string; method: BridgeMethod; args: Record<string, unknown>}[] = [];

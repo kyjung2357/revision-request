@@ -12,6 +12,7 @@ import { findDirtyFile, findRevisionRequests } from './workspaceFiles';
 import type { CompletionBinding, ReviewService } from './extension';
 import { McpBridgeError, type McpHandler, type McpStatus, type McpClientStatus } from './mcpTypes';
 
+import { McpPdfBuilds } from './mcpPdfBuilds';
 import { CURRENT_COMPATIBILITY, parsePluginMetadata } from './mcpCompatibility';
 
 const REGISTRY_KEY = 'mcp.requestRegistry.v1';
@@ -54,12 +55,14 @@ export class McpHost {
   private readonly lastClients = new Map<string, McpClientStatus>();
   private registryQueue: Promise<unknown> = Promise.resolve();
   readonly handler: McpHandler;
+  readonly pdfBuilds: McpPdfBuilds;
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly service: ReviewService,
     private readonly openPreview: (uri: vscode.Uri) => Promise<void>,
     private readonly agentDecisionsAllowed: () => boolean,
   ) {
+    this.pdfBuilds = new McpPdfBuilds(context.workspaceState, service);
     this.handler = (method, args, workspaceUri, signal) => this.handle(method, args, workspaceUri, signal);
     service.setCompletionRecorder((uri, event, binding) => this.recordCompletion(uri, event, binding),
       (uri, binding) => this.recordCompletion(uri, 'reopened', binding));
@@ -94,8 +97,13 @@ export class McpHost {
     this.registryQueue = pending.catch(() => undefined);
     return pending;
   }
-  private async rejectDirty(uri: vscode.Uri, real: string) {
-    if (await findDirtyFile(uri.fsPath, real)) throw new McpBridgeError('DIRTY_DOCUMENT', 'Save or undo unsaved edits before reading or proposing changes to this file.');
+  private async rejectDirty(uri: vscode.Uri, ...aliases: string[]) {
+    const dirty = await findDirtyFile(uri.fsPath, ...aliases);
+    if (!dirty) return;
+    const folder = vscode.workspace.getWorkspaceFolder(dirty.uri);
+    const name = folder ? path.relative(folder.uri.fsPath, dirty.uri.fsPath).split(path.sep).join('/') : path.basename(dirty.uri.fsPath);
+    throw new McpBridgeError('DIRTY_DOCUMENT', 'Unsaved edits in ' + JSON.stringify(name) +
+      '. Wait for the user to save, then read the current source hash and request revision before retrying.');
   }
   private async resolveTarget(folder: vscode.WorkspaceFolder, filePath: string) {
     const uri = vscode.Uri.file(path.resolve(folder.uri.fsPath, validatePath(filePath)));
@@ -370,9 +378,7 @@ export class McpHost {
       if (!generated.request.length) throw new McpBridgeError('NO_CHANGES', 'The modified copy is identical to the original.');
       const verifyCopy = async () => {
         const output = path.resolve(folder.uri.fsPath, filePath + '.rr');
-        if (await findDirtyFile(sourcePath.real,copyPath.real,output)) {
-          throw new McpBridgeError('DIRTY_DOCUMENT', 'Save or undo unsaved edits in the input files or request before comparing the files.');
-        }
+        await this.rejectDirty(sourcePath.uri, sourcePath.real, copyPath.real, output);
         const checked = await this.resolveTarget(folder, proposedPath);
         const info = await fs.stat(checked.real);
         if (!samePath(checked.real, copyPath.real) || info.dev !== copyInfo.dev || info.ino !== copyInfo.ino ||
@@ -418,7 +424,7 @@ export class McpHost {
       await this.rejectDirty(uri, writePath);
       const existing = await this.existingRequestPaths(folder, filePath, true);
       const conflict = (paths: string[]) => new McpBridgeError('REQUEST_EXISTS',
-        `An existing request for ${filePath} must be handled first: ${JSON.stringify(paths)}. Tell the user and ask how to proceed. Keep a single .rr for this target.`);
+        `An existing request for ${filePath} must be handled first: ${JSON.stringify(paths)}. Report the paths. Ask only for an unresolved choice or multiple matches. Keep a single .rr for this target.`);
       if (existing.length) throw conflict(existing);
       // Exclusive creation prevents replacing a request, including a symlink.
       const latest = await this.readTarget(folder, filePath);
@@ -467,7 +473,7 @@ export class McpHost {
       const proposal = parseProposal(filePath,args.request);
       const {text,resolved} = serializeProposal(proposal,source.content);
       const paths = await this.existingRequestPaths(folder,filePath,true);
-      const errors = paths.length ? [{code:'REQUEST_EXISTS',message:'Ask whether to revise the existing request.',existingRequestPaths:paths}] : [];
+      const errors = paths.length ? [{code:'REQUEST_EXISTS',message:'Use rr_validate_update for the chosen request. Ask only for an unresolved choice or multiple matches.',existingRequestPaths:paths}] : [];
       return {valid: !errors.length, errors, warnings:groupingWarnings(resolved), serializedBytes:Buffer.byteLength(text), hash:source.hash};
     } catch (error) {
       return {valid:false, errors:[validationIssue(error,source.content,args.request)], warnings:[],hash:source.hash};
@@ -533,6 +539,7 @@ export class McpHost {
     }
     switch (method) {
       case 'capabilities': return {workspaceUri, allowAgentDecisions: this.agentDecisionsAllowed(),
+        automaticPdfBuilds: this.pdfBuilds.permission(workspaceUri),
         extensionVersion: CURRENT_COMPATIBILITY.version, features: CURRENT_COMPATIBILITY.features,
         formatGuideSha256: CURRENT_COMPATIBILITY.formatGuideSha256, lastClient: this.lastClients.get(workspaceUri)};
       case 'client_status': {
@@ -559,8 +566,39 @@ export class McpHost {
       case 'search_target': return searchTarget(await this.readTarget(folder,validatePath(args.path)),args);
       case 'validate_request': return this.validateRequest(folder,args);
       case 'get_request':
+      case 'validate_update':
       case 'update_request': {
         const record = this.recordFor(folder,args.requestId), uri = vscode.Uri.parse(record.uri);
+        if (!record.superseded && record.receipt?.cleanup !== 'deleted') {
+          await this.rejectDirty(uri, path.resolve(folder.uri.fsPath, record.path));
+        }
+        if (method === 'validate_update') {
+          // Status refresh can migrate cached history. Inspect the saved request
+          // directly so validation never writes history, a journal or either file.
+          if (record.superseded || record.receipt?.cleanup === 'deleted') {
+            throw new McpBridgeError('REQUEST_UNAVAILABLE', 'List requests again and inspect the current proposal.');
+          }
+          const current = await this.inspectRequest(folder,uri);
+          if (current.fingerprint !== record.fingerprint || current.stamp !== record.stamp) {
+            throw new McpBridgeError('REQUEST_CHANGED','Read the current request again.');
+          }
+          const revision = requiredString(args.revision,'revision',64);
+          try {
+            if (!current.request.request.some(entry => entry.status === 'pending') &&
+                (current.request.request.length || record.receipt?.revision === revision)) {
+              throw new McpBridgeError('NOT_PENDING','Choose Start new review in the preview to preserve completed decisions.');
+            }
+            const entries = pendingChanges(current.request,args);
+            const {review, serializedBytes} = await this.service.validatePending(uri,record.path,revision,entries,signal);
+            const warnings = groupingWarnings({...review, hunks: review.hunks.filter(hunk => review.decisions[hunk.id] === 'pending')});
+            return {valid:true, revision, errors:[], warnings, serializedBytes};
+          } catch (error) {
+            signal?.throwIfAborted();
+            const issue = validationIssue(error,'',undefined);
+            if (/request changed/i.test(issue.message)) issue.code = 'REQUEST_CHANGED';
+            return {valid:false, revision, errors:[issue], warnings:[]};
+          }
+        }
         const status = await this.status(record);
         if (status.cleanup === 'deleted' || status.status === 'unavailable') {
           throw new McpBridgeError('REQUEST_UNAVAILABLE','The original request is unavailable. List requests again or check its completion receipt.');
@@ -577,8 +615,13 @@ export class McpHost {
           return {...status,hunks,entries,offset,total,nextOffset:offset+limit < total ? offset+limit : undefined};
         }
         if (requiredString(args.revision,'revision',64) !== status.revision) throw new McpBridgeError('REQUEST_CHANGED','Read the current proposal and review revision again.');
-        if (status.status !== 'pending') throw new McpBridgeError('NOT_PENDING','Only a verified pending request can be revised.');
-        const entries = pendingChanges(current.request,args);
+        if (status.status !== 'pending') throw new McpBridgeError('NOT_PENDING', status.status === 'completed'
+          ? 'Choose Start new review in the preview to preserve completed decisions.'
+          : 'Only a verified pending request can be revised. Check the current saved review.');
+        const {repairOf, ...edits} = args;
+        const entries = pendingChanges(current.request,edits);
+        const repaired = repairOf === undefined ? undefined :
+          this.pdfBuilds.prepareRepair(workspaceUri, status, current.request, repairOf, edits);
         try { await this.service.amendPending(uri,record.path,status.revision,entries,signal); }
         catch (error) {
           if (error instanceof McpBridgeError) throw error;
@@ -586,8 +629,27 @@ export class McpHost {
         }
         this.invalidateRequest(uri);
         this.service.changed();
-        return this.status(await this.registerRequest(folder,uri));
+        const amended = await this.status(await this.registerRequest(folder,uri));
+        repaired?.(amended);
+        return amended;
       }
+      case 'generate_pdf': {
+        onlyKeys(args, ['requestId', 'revision', 'retryOf']);
+        const record = this.recordFor(folder, args.requestId);
+        const status = await this.status(record);
+        signal?.throwIfAborted();
+        if (requiredString(args.revision, 'revision', 64) !== status.revision) {
+          throw new McpBridgeError('REQUEST_CHANGED', 'Read the current proposal and review revision before generating the PDF.');
+        }
+        return this.pdfBuilds.start(folder, vscode.Uri.parse(record.uri), status, args.retryOf);
+      }
+      case 'get_pdf_build':
+      case 'cancel_pdf_build':
+        onlyKeys(args, ['buildId']);
+        return this.pdfBuilds.status(workspaceUri, args.buildId, method === 'cancel_pdf_build');
+      case 'open_pdf_review':
+        onlyKeys(args, ['buildId']);
+        return this.pdfBuilds.open(workspaceUri, args.buildId, id => this.status(this.recordFor(folder, id)));
       case 'list_requests': return this.listRequests(folder,args,signal);
       case 'get_request_status': return this.status(this.recordFor(folder, args.requestId));
       case 'open_preview': {

@@ -23,7 +23,7 @@ Try the [examples](examples/README.md). For Jupyter notebooks, you can [review c
 
 ### Buttons
 
-- **Accept all / Ignore all** decides the remaining changes.
+- **Accept all** defaults to pending changes. If you also have ignored changes, you can choose to include them. **Don't ask again** saves your choice in **Accept All Scope**. **Ignore all** only affects pending changes.
 - **Undo** returns one decision to pending. **Pending all** undoes all decisions when each can be reversed safely.
 - **Quick Review** lets you switch between Accept and Ignore with the Left and Right arrow keys. Press Tab to confirm and advance, or Escape to exit.
 - **⋯ → Show change explanation** opens the reason for a change, when provided. See [other review actions](docs/REVIEW_ACTIONS.md#change-menu).

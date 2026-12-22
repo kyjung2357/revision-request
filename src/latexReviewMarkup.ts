@@ -1,4 +1,4 @@
-import {fractionArgumentDelta, fractionScriptDelta, maxBlockLength} from './latexMathDelta';
+import {completeReviewMath, fractionArgumentDelta, fractionScriptDelta, maxBlockLength} from './latexMathDelta';
 
 /** Adapt complete deleted structures without changing ordinary latexdiff fragments.
  * This is a bounded lexical pass, not a general TeX parser. Macro arguments are
@@ -76,7 +76,7 @@ function paragraphAt(source: string, i: number, end: number): boolean {
 }
 // A well-formed TeX document can still print a different product if latexdiff
 // turns its grouping delimiters into comments. Retry rather than render it.
-function lostMathGrouping(source: string, at: number): boolean {
+export function lostMathGrouping(source: string, at: number): boolean {
   return source.startsWith('%DIFDELCMD', at) &&
     /^%DIFDELCMD\s*<[^\r\n]*\\(?:(?:left|right|middle|[bB]igg?[lrm]?|[dt]?frac)(?![A-Za-z])|(?:begin|end)\s*\{cases\})/.test(
       source.slice(at, commentEnd(source, at)));
@@ -185,7 +185,7 @@ function inspectDeleted(source: string, group: Group, mode: 'fragment' | 'enviro
   return {block: block && !unknown && (mode !== 'passage' || hasDisplay), unsafe: stack.length > 0 || inline !== '', numbered};
 }
 
-function completeBlock(body: string, mode: 'environment' | 'passage') {
+function completeBlock(body: string, mode: 'environment' | 'passage' | 'fragment') {
   if (/\\(?:verb|lstinline|RRpdf\w*)\b/.test(body)) return;
   const source = '{' + body + '}', group = groupAt(source, 0);
   if (!group || group.end !== source.length) return;
@@ -198,6 +198,13 @@ export function isReviewStatement(text: string): boolean {
   const body = text.trim();
   return /^\\begin\{(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)\}/.test(body) &&
     !!completeBlock(body, 'environment');
+}
+
+/** Only protect complete list fragments that can pass through the block scanner. */
+export function isReviewItemRun(text: string): boolean {
+  return text.length <= maxBlockLength && /^\s*\\item\b/.test(text) &&
+    !/\\(?:DIF\w*|setcounter|addtocounter|stepcounter|refstepcounter|includegraphics|tag)\b/.test(text) &&
+    !!completeBlock(text.trim(), 'fragment');
 }
 
 export function reviewDisplayKind(text: string): string | undefined {
@@ -336,7 +343,7 @@ function renameDeletedReferences(text: string, labels: ReadonlyMap<string, strin
 
 // A \left cannot be closed by a \right in a different argument or group.
 // The delimiters themselves may differ, as in \left. ... \right|.
-function balancedDelimiters(text: string) {
+export function balancedDelimiters(text: string) {
   const depth = [0];
   for (const match of text.matchAll(/\\([A-Za-z@]+)|\\[\s\S]|[{}]/g)) {
     const level = depth.length - 1;
@@ -369,10 +376,23 @@ function displayGroups(text: string) {
   return groups;
 }
 
-export function displayTailReplacement(old: string, next: string): string | undefined {
-  if (!/\\(?:left|[bB]igg?l)\b/.test(old)) return;
-  const from = displayGroups(old), to = displayGroups(next);
-  if (!from || to === undefined || from === to) return;
+// The recovery path can compare an entire display body when both delimiters
+// are outside the edit. Normalize only for validation, never for typesetting.
+export function completeDisplayBody(text: string) {
+  if (text.length > maxBlockLength || !isReviewMathAtom(text) || !balancedDelimiters(text)) return false;
+  const checked = text.replace(/\\(?:left|right|middle|[bB]igg?[lr]?)\s*(?:\\[|{}]|[()[\]|.])/g, '|')
+    .replace(/(\\[dt]?frac)\s*(\d)\s*(\d)/g, '$1{$2}{$3}');
+  return completeReviewMath(checked);
+}
+
+export function displayTailReplacement(old: string, next: string, wholeDisplay = false): string | undefined {
+  if (wholeDisplay) {
+    if (!completeDisplayBody(old) || !completeDisplayBody(next)) return;
+  } else {
+    if (!/\\(?:left|[bB]igg?l)\b/.test(old)) return;
+    const from = displayGroups(old), to = displayGroups(next);
+    if (!from || to === undefined || from === to) return;
+  }
   // Keep shared terms, numbering and the review destination outside the
   // two rows. Wide expressions would run into the margin side by side.
   return '\\begin{array}[t]{@{}l@{}}\\displaystyle\\RRdelmath{' + old.trim() +

@@ -19,7 +19,7 @@ const runName = new Date().toISOString().replace(/[:.]/g, '-');
 const runDir = path.join(scratchRoot, runName);
 const results = [];
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
-let browser, server, cdp, computeInlineChanges, computeFileInlineChanges, parseRequestDocument, resolveRequest, createRequestViewHtml, applyReviewAction, getReviewActions, browserLog = '', runCreated = false;
+let browser, server, cdp, computeInlineChanges, computeFileInlineChanges, parseRequestDocument, resolveRequest, pendingProposalRange, createRequestViewHtml, applyReviewAction, getReviewActions, browserLog = '', runCreated = false;
 
 async function findBrowser() {
   const candidates = [
@@ -86,7 +86,7 @@ function mockScript() {
     `if (!file || message.revision !== next.revision) throw new Error('Invalid decision transport');\n` +
     `if (message.type === 'undoFile') { for (const hunk of file.hunks) hunk.decision = 'pending'; }\n` +
     `else if (message.type === 'undo') { const hunk = file.hunks.find(item => item.id === message.hunkId); if (!hunk || hunk.decision === 'pending') throw new Error('Invalid undo transport'); hunk.decision = 'pending'; }\n` +
-    `else for (const hunk of file.hunks) if (hunk.decision === 'pending' && (message.type === 'decideFile' || hunk.id === message.hunkId)) hunk.decision = message.decision;\n` +
+    `else for (const hunk of file.hunks) if (message.type === 'decideFile' ? (hunk.decision === 'pending' || (hunk.decision === 'ignored' && message.decision === 'accepted' && message.includeIgnored === true)) : (hunk.decision === 'pending' && hunk.id === message.hunkId)) hunk.decision = message.decision;\n` +
     `if (next.closed && file.hunks.some(hunk => hunk.decision === 'pending')) next.closed = false;\n` +
     `window.__setReview(next); if(message.quickDecisionId && !window.__deferQuickAck) queueMicrotask(()=>window.dispatchEvent(new MessageEvent("message",{data:{type:"quickDecisionResult",quickDecisionId:message.quickDecisionId,filePath:message.filePath,hunkId:message.hunkId,decision:message.decision,success:true}}))); }\n` +
     `} });\n`;
@@ -359,7 +359,7 @@ async function inlinePresentation() {
     const context = Array.from(document.querySelectorAll('.code-side.context .code-text'), node => ({
       right: node.closest('.code-side').classList.contains('right'), colorAlpha: alpha(getComputedStyle(node).color), opacity: effective(node)
     }));
-    return { sides, context, controls: document.querySelectorAll('input:not(#rr-find-input),select').length,
+    return { sides, context, controls: document.querySelectorAll('input:not(#rr-find-input,#rr-replace-input),select').length,
       rowHighlight: document.querySelector('.review-app').classList.contains('highlight-changed-lines'),
       onlyChanged: document.querySelector('.review-app').classList.contains('show-only-changed-text'),
       code: document.querySelector('.paired-document').textContent,
@@ -474,8 +474,8 @@ function assertSeamlessInput(snapshot) {
   }
 }
 async function nativeEditorKey(key, modifiers = 0) {
-  const keys = {Home:36,End:35,ArrowRight:39,ArrowLeft:37,ArrowUp:38,ArrowDown:40,PageUp:33,PageDown:34,f:70,F3:114,Backspace:8,Escape:27,Enter:13};
-  const event = {key,code:key==='f'?'KeyF':key,windowsVirtualKeyCode:keys[key],nativeVirtualKeyCode:keys[key],modifiers};
+  const keys = {Home:36,End:35,ArrowRight:39,ArrowLeft:37,ArrowUp:38,ArrowDown:40,PageUp:33,PageDown:34,f:70,h:72,Tab:9,F3:114,Backspace:8,Escape:27,Enter:13};
+  const event = {key,code:key==='f' || key==='h'?'Key'+key.toUpperCase():key,windowsVirtualKeyCode:keys[key],nativeVirtualKeyCode:keys[key],modifiers};
   await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',...event});
   await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',...event});
   await settle();
@@ -1301,7 +1301,7 @@ async function runFindTests(width) {
       await cdp.evaluate('window.__setReview('+JSON.stringify(paper)+')');await settle();
       await nativeEditorKey('f',2);
       assert.ok(await cdp.evaluate('!document.querySelector(".rr-find").hidden && document.activeElement==='+input));
-      assert.ok(await cdp.evaluate('[...document.querySelectorAll(".rr-find button,#rr-find-input")].every(node=>{const b=node.getBoundingClientRect();return b.width>0&&b.left>=0&&b.right<=innerWidth&&b.top>=0&&b.bottom<=innerHeight})'));
+      assert.ok(await cdp.evaluate('[...document.querySelectorAll(".rr-find button:not(#rr-find-replace,#rr-find-replace-all),#rr-find-input")].every(node=>{const b=node.getBoundingClientRect();return b.width>0&&b.left>=0&&b.right<=innerWidth&&b.top>=0&&b.bottom<=innerHeight})'));
       if (mode==='unified' && width===1200) {
         await nativeEditorKey('Backspace');await expectCount('');
         await captureBar('find-empty');
@@ -1396,6 +1396,111 @@ async function runFindTests(width) {
       await clickReviewSurface('#rr-find-case');await clickReviewSurface('#rr-find-word');
       await nativeEditorKey('Escape');
     });
+    await runTest(label+': Replace and Replace All change only literal matches inside pending .rr proposals',async()=>{
+      await resetFixture(width);
+      if ((await unifiedSnapshot()).unified !== (mode==='unified')) await toggleLayout();
+      const filePath='analysis/replace.tex', prefix='😀 term ', suffix=' term.';
+      const source='Context term.\n'+prefix+'old'+suffix+'\nDelete term.\nAccepted term.\nIgnored term.\nConflict term.\n';
+      // The first displayed row contains two more hits inherited from the original.
+      const stateFor=(revision,changed,added)=>{
+        const request={path:filePath,request:[
+          {line:2,before:'old',after:changed,status:'pending'},
+          {line:3,before:null,after:added,status:'pending'},
+          {line:3,before:'Delete term.',after:null,status:'pending'},
+          {line:4,before:'Accepted term.',after:'Kept term.',status:'accepted'},
+          {line:5,before:'Ignored term.',after:'Rejected term.',status:'ignored'},
+          {line:6,before:'Conflict term.',after:'Changed term.',status:'pending'}
+        ]};
+        const {hunks,entryIndexByHunkId}=resolveRequest(request,source,source);
+        return {...structuredClone(fixture),revision,files:[{path:filePath,before:source,hunks:hunks.map(hunk=>{
+          const entry=request.request[entryIndexByHunkId[hunk.id]];
+          return {...hunk,decision:entry.status,inlineChanges:computeInlineChanges(hunk,40,filePath),
+            ...(entry.line===6 ? {conflict:'Source overlap.'} : {proposalRange:pendingProposalRange(entry,hunk)})};
+        })}]};
+      };
+      const sent=()=>cdp.evaluate('window.__messages.filter(m=>m.type==="replacePending")');
+      const disabled=()=>cdp.evaluate('document.getElementById("rr-find-replace").disabled && document.getElementById("rr-find-replace-all").disabled');
+      const update=async state=>{await cdp.evaluate('window.__setReview('+JSON.stringify(state)+')');await settle();};
+      const finish=async message=>{
+        await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:'+JSON.stringify({type:'replaceResult',replaceId:message.replaceId,ok:true})+'}))');
+        await settle();
+      };
+      const added='Term term terms', initial=stateFor('replace-1','term term\nterm',added);
+      await update(initial);
+      await nativeEditorKey('f',2);
+      await clickReviewSurface('#rr-find-toggle');
+      await search('term','1 of 6');
+      assert.ok(await cdp.evaluate('document.querySelector("#rr-find-rr").ariaPressed==="true" && document.querySelector("#rr-find-rr").disabled'));
+      await search('term old','No results');
+      assert.ok(await disabled());
+      await clickReviewSurface('#rr-find-toggle');
+      assert.equal(await cdp.evaluate('document.querySelector("#rr-find-rr").ariaPressed'),'false');
+      await nativeEditorKey('Escape');
+      await nativeEditorKey('h',2);
+      assert.ok(await cdp.evaluate('document.activeElement==='+input));
+      await search('term','1 of 6');
+      await clickReviewSurface('#rr-find-word');await expectCount('1 of 5');
+      await clickReviewSurface('#rr-find-case');await expectCount('1 of 4');
+      await clickReviewSurface('#rr-find-next');await expectCount('2 of 4');
+      const value='$\\beta$ \\\\ $$x$$';
+      await nativeEditorKey('Tab');
+      assert.ok(await cdp.evaluate('document.activeElement.id==="rr-replace-input"'));
+      await cdp.send('Input.insertText',{text:value});await settle();
+      for (const size of width===620?[360,310,width]:[width]) {
+        await cdp.send('Emulation.setDeviceMetricsOverride',{width:size,height:850,deviceScaleFactor:1,mobile:false});
+        await settle();
+        const fits=await cdp.evaluate('('+(()=>{
+          const bar=document.querySelector('.rr-find').getBoundingClientRect();
+          return bar.left>=0 && bar.right<=innerWidth &&
+            [...document.querySelectorAll('.rr-find button,.rr-find input')].every(node=>{
+              const rect=node.getBoundingClientRect();
+              return rect.width>0 && rect.left>=bar.left && rect.right<=bar.right && rect.bottom<=bar.bottom;
+            }) && [...document.querySelectorAll('.comparison-header button')].every(node=>{
+              const rect=node.getBoundingClientRect();
+              return rect.right<=bar.left || rect.top>=bar.bottom;
+            });
+        }).toString()+')()');
+        if (!fits || mode==='unified') await captureBar('replace-'+mode+'-'+size);
+        assert.ok(fits,'Replace and header actions fit at '+size+'px');
+      }
+      await clickReviewSurface('#rr-find-replace');
+      const [one]=await sent();
+      assert.equal(one.revision,initial.revision);assert.equal(one.filePath,filePath);
+      assert.ok(typeof one.replaceId==='string' && one.replaceId.length>0);
+      const changed='term '+value+'\nterm';
+      assert.deepEqual(one.edits,[{hunkId:initial.files[0].hunks[0].id,draft:prefix+changed+suffix}]);
+      assert.ok(await disabled(),'An in-flight replacement blocks another write');
+      const next=stateFor('replace-2',changed,added);
+      await update(next);await finish(one);
+      assert.match(await cdp.evaluate('document.getElementById("rr-find-count").textContent'),/^[123] of 3$/);
+      await clickReviewSurface('#rr-find-replace-all');
+      const messages=await sent(), all=messages[1];
+      assert.equal(messages.length,2,'Replace All must send one batch');
+      assert.equal(all.revision,next.revision);assert.notEqual(all.replaceId,one.replaceId);
+      const final=value+' '+value+'\n'+value, insertion='Term '+value+' terms';
+      assert.deepEqual(all.edits,[
+        {hunkId:next.files[0].hunks[0].id,draft:prefix+final+suffix},
+        {hunkId:next.files[0].hunks[1].id,draft:insertion}
+      ]);
+      await update(stateFor('replace-3',final,insertion));await finish(all);
+      await expectCount('No results');assert.ok(await disabled());
+      await search('beta','1 of 4');
+      await nativeEditorKey('Tab');await nativeEditorKey('Backspace');
+      await nativeEditorKey('Enter',2);await settle();
+      const empty=(await sent())[2];
+      assert.equal(empty.revision,'replace-3');
+      assert.equal(empty.edits[0].draft,prefix+final.replaceAll('beta','')+suffix);
+      await finish(one);assert.ok(await disabled(),'An old acknowledgement cannot unlock replacement');
+      await update(stateFor('replace-4',final,insertion));
+      await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:'+JSON.stringify({
+        type:'replaceResult',replaceId:empty.replaceId,ok:false,error:'The request changed.'
+      })+'}))');await settle();
+      assert.equal(await cdp.evaluate('document.querySelector(".rr-replace-note").textContent'),'The request changed.');
+      assert.equal(await disabled(),false);
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>["decide","decideFile","editPending","editAndAccept","ignoreEdited"].includes(m.type))'),false);
+      await clickReviewSurface('#rr-find-case');await clickReviewSurface('#rr-find-word');
+      await clickReviewSurface('#rr-find-toggle');await nativeEditorKey('Escape');
+    });
     await runTest(label+': Cmd+F searches an unsaved multiline draft exactly once and Escape preserves its selection',async()=>{
       await resetFixture(width);
       if ((await unifiedSnapshot()).unified !== (mode==='unified')) await toggleLayout();
@@ -1410,6 +1515,10 @@ async function runFindTests(width) {
       await search('searchneedle','1 of 1');
       assert.ok(await cdp.evaluate(active+'[0].startContainer.parentElement.closest(".pending-editor")!==null'));
       await clickReviewSurface('#rr-find-rr');await expectCount('1 of 1');
+      await clickReviewSurface('#rr-find-toggle');
+      assert.ok(await cdp.evaluate('document.getElementById("rr-find-replace-all").disabled && document.querySelector(".rr-replace-note").textContent.includes("Finish editing")'));
+      await nativeEditorKey('Enter',2);
+      assert.ok(await cdp.evaluate('!window.__messages.some(m=>m.type==="replacePending")'));
       await nativeEditorKey('Escape');
       assert.ok(await cdp.evaluate('document.querySelector(".rr-find").hidden'));
       const editor=await editSnapshot();
@@ -2012,9 +2121,9 @@ async function runReviewActionTests(width) {
 }
 
 
-function quickFixture() {
-  const filePath='examples/quick-review.tex',positions=[5,45,90,130];
-  const lines=Array.from({length:150},(_,index)=>'Context line '+String(index+1).padStart(3,'0')+'.');
+function quickFixture(positions = [5,45,90,130], lineCount = 150) {
+  const filePath='examples/quick-review.tex';
+  const lines=Array.from({length:lineCount},(_,index)=>'Context line '+String(index+1).padStart(3,'0')+'.');
   for(const line of positions)lines[line-1]='Original item '+line+'.';
   const baseline=lines.join('\n')+'\n';
   const request=parseRequestDocument(JSON.stringify({path:filePath,request:positions.map(line=>({
@@ -2365,6 +2474,37 @@ async function runCoveredOverviewTests(width) {
         assert.deepEqual(undone.map(node=>({x:node.rect.x,width:node.rect.width})),pending.map(node=>({x:node.rect.x,width:node.rect.width})), 'Undo restores the two half-width channels');
       }
       await cdp.evaluate('document.documentElement.style.removeProperty("--vscode-scrollbarSlider-background");document.documentElement.style.removeProperty("--vscode-scrollbarSlider-hoverBackground")');
+    });
+    await runTest(width+'px '+(unified?'unified':'side-by-side')+': Accept all keeps overlapping ignored and accepted markers separately clickable', async () => {
+      const dense = quickFixture([220,221,222,500,501,999,1000], 1000);
+      const hunks = dense.files[0].hunks;
+      for (const i of [0,1,6]) hunks[i].decision = 'ignored';
+      await cdp.evaluate('window.__setReview('+JSON.stringify(dense)+')');
+      await settle();
+      const pending = (await overviewSnapshot()).markers.filter(marker => marker.id === hunks[2].id);
+      const half = pending[0].rect.width;
+      await clickReviewSurface('[data-focus-key$=":acceptFile"]');
+      await clickReviewSurface('[data-focus-key="scope:pending"]');
+      await cdp.evaluate('window.__setReview({...window.__review,closed:true})');
+      await settle();
+      const {markers} = await overviewSnapshot();
+      assert.deepEqual(markers.map(m => m.kind), ['removed','removed','added','added','added','added','removed']);
+      assert.deepEqual(markers.map(m => m.rect.width), [half,half,half,2*half,2*half,half,half]);
+      // Check both paint orders, including two markers clamped to the bottom of the rail.
+      for (const [left,right] of [[1,2],[6,5]]) {
+        const red = markers[left].rect, green = markers[right].rect;
+        assert.equal(red.right, green.x);
+        const y = (Math.max(red.y,green.y) + Math.min(red.bottom,green.bottom)) / 2;
+        assert.ok(y < Math.min(red.bottom,green.bottom));
+        for (const index of [left,right]) {
+          const x = markers[index].rect.x + half / 2;
+          assert.equal(await cdp.evaluate('document.elementFromPoint('+x+','+y+').dataset.overviewTarget'), hunks[index].id);
+        }
+      }
+      await cdp.send('Emulation.setDeviceMetricsOverride',{width,height:4200,deviceScaleFactor:1,mobile:false});
+      await settle();
+      assert.ok((await overviewSnapshot()).markers.every(m => m.rect.width === 2*half), 'Separated markers regain their full width after resize');
+      await resetFixture(width);
     });
   }
 }
@@ -3496,7 +3636,21 @@ async function runUnifiedTests(width) {
     await toggleLayout();let edit=await editSnapshot();assert.equal(edit.draft,draft);assert.deepEqual(edit.selection,[1,8]);assert.equal(edit.direction,'backward');assert.equal(edit.focused,'edit:draft');
     await assertViewportPreserved(before);
     await toggleLayout();edit=await editSnapshot();assert.equal(edit.draft,draft);assert.deepEqual(edit.selection,[1,8]);assert.equal(edit.direction,'backward');
-    await assertViewportPreserved(before);await editorKey('Escape');await resetFixture(width);
+    await assertViewportPreserved(before);
+    assert.equal((await viewportSnapshot()).top, before.top, 'A round trip must not gain a wrapped line');
+    for (let turn = 0; turn < 2; turn++) {
+      await toggleLayout(); await assertViewportPreserved(before);
+      await toggleLayout(); await assertViewportPreserved(before);
+    }
+    await toggleLayout();
+    await cdp.evaluate("document.querySelector('[data-scroll-area]').scrollTop += 158"); await settle();
+    const moved = await viewportSnapshot();
+    assert.notEqual(moved.key, before.key);
+    // The split row contains both sides of the corresponding unified change.
+    await toggleLayout(); await assertViewportPreserved({...moved, key: moved.key.replace(/:after$/, '')});
+    await toggleLayout(); await assertViewportPreserved(moved);
+    assert.equal((await editSnapshot()).draft, draft);
+    await toggleLayout(); await editorKey('Escape'); await resetFixture(width);
   });
 }
 
@@ -4610,6 +4764,22 @@ async function runCleanTests(width) {
       assert.deepEqual(await sent(),[]);assert.ok(await editSnapshot());
       await editorKey('Escape');assert.equal(await editSnapshot(),null);
     });
+    await runTest(label+': Start new review appears only for completed and empty requests',async()=>{
+      const start = '[data-focus-key$=":startNewReview"]';
+      await show(mixed);
+      assert.equal(await cdp.evaluate('!!document.querySelector('+JSON.stringify(start)+')'),false);
+      const done = structuredClone(mixed);
+      done.closed = true;
+      for(const hunk of done.files[0].hunks) if(hunk.decision==='pending') hunk.decision='ignored';
+      for (const next of [done,{...done,closed:false,revision:'empty',files:[{...file,hunks:[]}]}]) {
+        await show({...next,trusted:false});
+        assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(start)+').disabled'),true);
+        await show(next);
+        await clickReviewSurface(start);
+        assert.deepEqual(await cdp.evaluate('window.__messages.filter(m=>m.type==="startNewReview")'),
+          [{type:'startNewReview',filePath:file.path,revision:next.revision}]);
+      }
+    });
     await runTest(label+': a retained completed review can be emptied without deleting the request or changing the source',async()=>{
       const done=structuredClone(mixed);
       done.closed=true;
@@ -4621,6 +4791,136 @@ async function runCleanTests(width) {
       await show({...done,revision:'empty',files:[{...file,before:saved,hunks:[]}]});
       assert.ok(await cdp.evaluate('document.querySelector(".unchanged-note") && !document.querySelector(".hunk,.clean-request")'));
       assert.equal(await originalProjection(),saved);
+    });
+  }
+}
+
+async function runManualGroupTests(width) {
+  const sent = () => cdp.evaluate('window.__messages.filter(m => m.type === "decideGroup")');
+  const action = name => clickReviewSurface('[data-focus-key="group:'+name+'"]');
+  const select = id => clickReviewSurface('.group-option input[value="'+id+'"]');
+  const show = async next => {
+    await cdp.evaluate('window.__messages=[];window.__setReview('+JSON.stringify(next)+')');
+    await settle();
+  };
+  for (const unified of [false,true]) {
+    const label = width+'px '+(unified?'unified':'side-by-side')+' manual group';
+    await resetQuick(width,unified);
+    const mixed = structuredClone(fixture), file = mixed.files[0];
+    file.hunks[0].decision='ignored';
+    await runTest(label+': filter, preview and decide two pending changes, then undo the exact group',async()=>{
+      for (const decision of ['accepted','ignored']) {
+        await show(mixed);
+        await clickReviewSurface('.group-open');
+        assert.equal(await cdp.evaluate('document.querySelectorAll(".group-option").length'),3);
+        assert.equal(await cdp.evaluate('document.querySelector(".group-option input[value=grow]")'),null);
+        await select('shrink');
+        assert.ok(await cdp.evaluate('document.querySelector("[data-focus-key=\\"group:preview\\"]").disabled'));
+        await cdp.evaluate('(()=>{const filter=document.querySelector(".group-filter"); filter.value="inserted";filter.dispatchEvent(new Event("input"));})()');
+        assert.equal(await cdp.evaluate('document.querySelectorAll(".group-option:not([hidden])").length'),1);
+        await select('insert'); await action('preview');
+        assert.deepEqual(await sent(),[]);
+        const chosen = file.hunks.slice(2);
+        let expected = file.before;
+        for (const h of [...chosen].reverse()) expected = expected.slice(0,h.start) + h.after + expected.slice(h.end);
+        assert.equal(await cdp.evaluate('document.querySelector(".group-result pre").textContent'),expected);
+        assert.equal(await cdp.evaluate('document.querySelectorAll(".group-change").length'),2);
+        assert.ok(await cdp.evaluate('!window.__xss && !document.querySelector(".group-preview svg,.group-option img")'));
+        assert.ok(await cdp.evaluate('(()=>{const d=document.querySelector(".group-review-dialog");return d.scrollWidth<=d.clientWidth && d.getBoundingClientRect().right<=innerWidth;})()'));
+        if (decision==='accepted') await screenshot('group-preview-'+width+'-'+(unified?'unified':'split'));
+        await action('back'); await action('preview');
+        await action(decision==='accepted'?'accept':'ignore');
+        const common={type:'decideGroup',filePath:file.path};
+        assert.deepEqual(await sent(),[{...common,revision:mixed.revision,decision,hunkIds:['insert','shrink']}]);
+        const done = structuredClone(mixed);
+        for (const h of done.files[0].hunks.slice(2)) h.decision=decision;
+        done.revision='decided'; done.lastGroup={id:'host-group',count:2,decision};
+        await show(done);
+        await clickReviewSurface('.group-undo');
+        assert.deepEqual(await sent(),[{...common,revision:'decided',decision:'pending',groupId:'host-group'}]);
+      }
+    });
+    await runTest(label+': conflict, cancellation and a changed review never apply a partial choice',async()=>{
+      const blocked = structuredClone(mixed);
+      blocked.files[0].hunks[1].conflict='Manual edit';
+      await show(blocked);
+      await clickReviewSurface('.group-open');
+      assert.ok(await cdp.evaluate('document.querySelector(".group-option input[value=delete]").disabled'));
+      await quickKey('Escape');
+      assert.deepEqual(await sent(),[]);
+      await clickReviewSurface('.group-open');
+      await select('insert'); await select('shrink'); await action('preview');
+      await cdp.evaluate('window.__oldGroup=document.querySelector("[data-focus-key=\\"group:accept\\"]")');
+      await show({...mixed,revision:'stale'});
+      await cdp.evaluate('window.__oldGroup.click();delete window.__oldGroup');
+      assert.deepEqual(await sent(),[]);
+      assert.equal(await cdp.evaluate('!!document.querySelector(".group-review-dialog")'),false);
+    });
+  }
+}
+
+async function runAcceptAllTests(width) {
+  const accept = '[data-focus-key$=":acceptFile"]', dialog = '.accept-scope-dialog';
+  const open = () => cdp.evaluate('!!document.querySelector(".accept-scope-dialog:modal")');
+  const sent = () => cdp.evaluate('window.__messages.filter(m => m.type === "decideFile")');
+  const decisions = () => cdp.evaluate('window.__review.files[0].hunks.map(h=>h.decision)');
+  const show = async next => {
+    await cdp.evaluate('window.__messages=[];window.__setReview('+JSON.stringify(next)+')');
+    await settle();
+  };
+  for (const unified of [false,true]) {
+    const label = width+'px '+(unified?'unified':'side-by-side')+' Accept all';
+    await resetQuick(width, unified);
+    const mixed = structuredClone(fixture), file = mixed.files[0];
+    file.hunks[0].decision='accepted'; file.hunks[1].decision='ignored';
+    const expected={type:'decideFile',filePath:file.path,decision:'accepted',revision:mixed.revision};
+    await runTest(label+': Enter keeps ignored decisions and the prompt defaults to pending',async()=>{
+      await show(mixed); await clickReviewSurface(accept);
+      assert.ok(await open()); assert.deepEqual(await sent(),[]);
+      assert.equal(await cdp.evaluate('document.activeElement.dataset.focusKey'),'scope:pending');
+      assert.match(await cdp.evaluate('document.querySelector(".accept-scope-dialog p").textContent'),/2 changes are pending.*ignored 1 change/);
+      assert.ok(await cdp.evaluate('(() => {const d=document.querySelector(".accept-scope-dialog");return d.scrollWidth<=d.clientWidth && d.getBoundingClientRect().right<=innerWidth;})()'));
+      await screenshot('accept-scope-'+width+'-'+(unified?'unified':'split'));
+      await quickKey('Enter');
+      assert.deepEqual(await sent(),[expected]); assert.equal(await open(),false);
+      assert.deepEqual(await decisions(),['accepted','ignored','accepted','accepted']);
+    });
+    await runTest(label+': cancellation, Escape and stale buttons never approve or persist a choice',async()=>{
+      await show(mixed); await clickReviewSurface(accept); await clickReviewSurface(dialog+' input');
+      await quickKey('Escape'); assert.equal(await open(),false);
+      assert.equal(await cdp.evaluate('document.activeElement.dataset.focusKey'),file.path+':acceptFile');
+      await clickReviewSurface(accept); await clickReviewSurface('[data-focus-key="scope:cancel"]');
+      assert.equal(await open(),false);assert.deepEqual(await sent(),[]);
+      await clickReviewSurface(accept);
+      await cdp.evaluate('window.__oldScope=document.querySelector("[data-focus-key=\\"scope:include\\"]")');
+      await show({...mixed,revision:'another-review'});
+      await cdp.evaluate('window.__oldScope.click();delete window.__oldScope');
+      assert.equal(await open(),false);assert.deepEqual(await sent(),[]);
+    });
+    await runTest(label+': inclusion is explicit and either choice can be remembered',async()=>{
+      for(const include of [false,true]) {
+        await show(mixed); await clickReviewSurface(accept);
+        await clickReviewSurface(dialog+' input');
+        await clickReviewSurface('[data-focus-key="scope:'+(include?'include':'pending')+'"]');
+        const action=include?{...expected,includeIgnored:true}:expected;
+        assert.deepEqual(await sent(),[{...action,rememberScope:true}]);
+        assert.deepEqual(await decisions(),['accepted',include?'accepted':'ignored','accepted','accepted']);
+        await show({...mixed,acceptAllScope:include?'includeIgnored':'pending'});
+        if(include)assert.match(await cdp.evaluate('document.querySelector(".file-actions .button-accept").title'),/pending and ignored/);
+        await clickReviewSurface(accept);
+        assert.equal(await open(),false);assert.deepEqual(await sent(),[action]);
+      }
+    });
+    await runTest(label+': pending alone requires no prompt, ignored alone cannot be bulk accepted',async()=>{
+      await show(fixture);await clickReviewSurface(accept);
+      assert.equal(await open(),false);assert.deepEqual(await sent(),[expected]);
+      const done=structuredClone(mixed); done.closed=true; done.acceptAllScope='includeIgnored';
+      for(const hunk of done.files[0].hunks)if(hunk.decision==='pending')hunk.decision='ignored';
+      await show(done);
+      assert.equal(await cdp.evaluate('document.querySelector(".file-actions .button-accept").disabled'),true);
+      await clickReviewSurface(accept);assert.deepEqual(await sent(),[]);assert.equal(await open(),false);
+      await show(mixed);await clickReviewSurface('[data-focus-key$=":ignoreFile"]');
+      assert.deepEqual(await sent(),[{...expected,decision:'ignored'}]);assert.equal(await open(),false);
     });
   }
 }
@@ -4795,8 +5095,21 @@ async function runNotebookTests(width) {
       await reset();
       for(const [key,type,decision] of [['acceptFile','decideFile','accepted'],['ignoreFile','decideFile','ignored'],['undoFile','undoFile',undefined]]) {
         const next=await set();await click('[data-focus-key="'+next.files[0].path+':'+key+'"]');
+        if(key==='acceptFile') {
+          assert.deepEqual(await decisions(),[]);
+          await click('[data-focus-key="scope:pending"]');
+        }
         assert.deepEqual(await decisions(),[{type,filePath:next.files[0].path,...(decision?{decision}:{}),revision:next.revision}]);
       }
+      const mixed=await set(state=>{
+        const groups=state.files[0].notebook.groups;
+        Object.assign(groups[0],{decision:'mixed',pendingCount:2,acceptedCount:1,ignoredCount:1});
+        groups[3].decision='accepted';
+      });
+      await click('.file-actions .button-accept');
+      assert.match(await cdp.evaluate('document.querySelector(".accept-scope-dialog p").textContent'),/4 changes are pending.*ignored 1 change/);
+      await click('[data-focus-key="scope:include"]');
+      assert.deepEqual(await decisions(),[{type:'decideFile',filePath:mixed.files[0].path,decision:'accepted',includeIgnored:true,revision:mixed.revision}]);
       const next=await set(state=>{state.closed=true;for(const group of state.files[0].notebook.groups)group.decision='accepted';});
       assert.equal(await cdp.evaluate('document.querySelector('+JSON.stringify(control('math','pending'))+').disabled'),false);
       await click(control('math','pending'));
@@ -4992,7 +5305,7 @@ async function main() {
   await require('esbuild').build({entryPoints:[path.join(root,'src','notebookMarkdown.ts')],outfile:path.join(runDir,'notebook-markdown.js'),
     bundle:true,platform:'browser',format:'iife',globalName:'rrNotebookMarkdown',logLevel:'silent'});
   ({computeInlineChanges, computeFileInlineChanges} = require(corePath));
-  ({parseRequestDocument,resolveRequest} = require(requestPath));
+  ({parseRequestDocument,resolveRequest,pendingProposalRange} = require(requestPath));
   ({applyReviewAction,getReviewActions} = require(actionsPath));
   const load = Module._load;
   Module._load = function(name,parent,main){return name==='vscode'?{Uri:{joinPath:(uri,...parts)=>({fsPath:path.join(uri.fsPath,...parts)})}}:load.call(this,name,parent,main);};
@@ -5019,6 +5332,10 @@ async function main() {
     for (const width of [1200,620]) await runFindTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'clean') {
     for (const width of [1200,620,450]) await runCleanTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'groups') {
+    for (const width of [1200,620,390]) await runManualGroupTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'accept-all') {
+    for (const width of [1200,620,390]) await runAcceptAllTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'pending-all') {
     for (const width of [1200,620]) {await runPendingAllTests(width);await runQuickReviewTests(width);}
   } else if (process.env.RR_UI_TEST_GROUP === 'header') {
@@ -5060,6 +5377,8 @@ async function main() {
     for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}
     for (const width of [1200,620]) await runFindTests(width);
     for (const width of [1200,620,450]) await runCleanTests(width);
+    for (const width of [1200,620,390]) await runManualGroupTests(width);
+    for (const width of [1200,620,390]) await runAcceptAllTests(width);
     for (const width of [1200,620]) await runPendingAllTests(width);
     await runDefaultLayoutTests();
     await runLayoutTests();

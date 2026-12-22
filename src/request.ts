@@ -383,6 +383,65 @@ export function ensureRequestTime(text: string, time: string): string {
   const inserted = text.slice(0, token.end) + ',' + separator + '"time": ' + JSON.stringify(checked) + text.slice(token.end);
   parseRequestDocument(inserted); return inserted;
 }
+/** Only .rr's after belongs to the proposal. A compact edit may appear in
+ * a reconstructed line containing identical text on either side of it. */
+export function pendingProposalRange(entry: RequestEntry, hunk: Hunk) {
+  if (entry.status !== 'pending' || !entry.after) return undefined;
+  const start = entry.before === null ? 0 : hunk.before.replace(/\r\n|\r/g, '\n').indexOf(entry.before);
+  const end = start + entry.after.length;
+  if (start < 0 || hunk.draftAfter?.slice(start, end) !== entry.after) return undefined;
+  return {start, end};
+}
+
+/** Plan one atomic replacement, retaining the original JSON tokens around each
+ * after field and the old hunk ids in saved entry order for tracking. */
+export function replacePendingDrafts(
+  snapshot: {savedText: string; resolved: {request: RevisionRequest; review: ResolvedRequest}},
+  edits: {hunkId: string; draft: string}[],
+) {
+  const {savedText: text, resolved: {request, review}} = snapshot;
+  if (!Array.isArray(edits) || !edits.length || edits.length > request.request.length) throw new Error('Choose pending proposals to replace.');
+  const byId = new Map(review.hunks.map(hunk => [hunk.id, hunk]));
+  const changes = new Map<number, string>();
+  let size = 0;
+  for (const edit of edits) {
+    if (!edit || typeof edit.hunkId !== 'string' || typeof edit.draft !== 'string' ||
+        Object.keys(edit).some(key => key !== 'hunkId' && key !== 'draft')) throw new Error('Invalid proposal replacement.');
+    const hunk = byId.get(edit.hunkId), index = review.entryIndexByHunkId[edit.hunkId];
+    if (!hunk || index === undefined || changes.has(index)) throw new Error('Each replacement must identify a distinct pending proposal.');
+    const range = pendingProposalRange(request.request[index]!, hunk);
+    if (!range) throw new Error('Only pending .rr proposal text can be replaced.');
+    const displayed = hunk.draftAfter!, suffix = displayed.slice(range.end);
+    const draft = textValue(edit.draft, 'Replacement');
+    size += draft.length;
+    if (size > MAX_REQUEST) throw new Error('Replacement exceeds the request size limit.');
+    if (draft.length < range.start + suffix.length || !draft.startsWith(displayed.slice(0, range.start)) || !draft.endsWith(suffix)) {
+      throw new Error('Replacement cannot change surrounding original text.');
+    }
+    changes.set(index, draft.slice(range.start, draft.length - suffix.length));
+  }
+
+  const entries = requestEntries(text), previousIds: string[] = [];
+  const oldIds: string[] = [];
+  for (const hunk of review.hunks) oldIds[review.entryIndexByHunkId[hunk.id]!] = hunk.id;
+  const parts = [text.slice(0, entries[0]!.start)];
+  entries.forEach(({start, end}, index) => {
+    const after = changes.get(index), entry = request.request[index]!;
+    // A replacement that restores the original no longer needs a decision.
+    if (after !== undefined && after !== entry.after && after === entry.before) return;
+    if (previousIds.length) parts.push(text.slice(entries[index - 1]!.end, start));
+    previousIds.push(oldIds[index]!);
+    if (after === undefined || after === entry.after) parts.push(text.slice(start, end));
+    else {
+      const token = property(text, start, 'after');
+      if (!token) throw new Error('The selected entry has no after field.');
+      parts.push(text.slice(start, token.start), JSON.stringify(after), text.slice(token.end, end));
+    }
+  });
+  parts.push(text.slice(entries.at(-1)!.end));
+  return {text: parts.join(''), previousIds};
+}
+
 /** Edit one displayed block, keeping other entries and the target unchanged. */
 export function editPendingRequest(text: string, baseline: string, hunkId: string, draft: string): {text: string; request: RevisionRequest; review: ResolvedRequest; changed: boolean} {
   const request = parseRequestDocument(text), review = resolveRequest(request, baseline, baseline);

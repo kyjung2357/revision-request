@@ -48,6 +48,8 @@ export interface PdfGenerationResult {
   log?: string;
   error?: string;
   warnings?: string[];
+  anchorCount?: number;
+  pdfHash?: string;
 }
 
 export interface LatexReviewPdfInput {
@@ -56,6 +58,11 @@ export interface LatexReviewPdfInput {
   source: string; // exact current target text
   entries: PdfReviewSourceEntry[]; // pending entries only, in display order
   outputDirectory: string;
+  /** UI builds retry unsafe comparisons in one job. MCP schedules one attempt per job. */
+  autoRecover?: boolean;
+  recoveryAttempt?: number;
+  recoveryEntry?: number; // original request index, not the position in pending entries
+  failedComparisons?: Map<string, number[]>; // each failed comparison and its affected request indices, scoped to one retry chain
 }
 export interface CompiledReviewPdf {
   pdf: Uint8Array;

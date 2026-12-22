@@ -21,6 +21,8 @@ Opening a request or using **Open Preview** moves to its first pending change, s
 
 Press **Ctrl+F** (**Cmd+F** on macOS) or select **Find in Review** in the preview title bar to search the original and proposed text in either layout. Turn on **.rr** beside **ab** to search only the visible change blocks, including both versions and any unsaved draft. Turn it off to include the surrounding text again. **Match Case** and **Match Whole Word** work in either scope. In the search box, press **Enter** or **F3** for the next match and **Shift+Enter** or **Shift+F3** for the previous match. Press **Esc** to close the search.
 
+Press **Ctrl+H** or expand the arrow beside the search box to replace text. **Tab** moves to the replacement field. **Replace** (**Enter**) changes the selected match. **Replace All** (**Ctrl+Enter**) saves all matches together. The count includes only text stored in the `after` field of pending `.rr` proposals. Original text, accepted and ignored entries, and conflicts stay untouched. Finish editing any open draft first. A replacement that restores the original removes the redundant proposal.
+
 The 15px scrollbar marks pending removals in red and additions in green. Accepted blocks keep only a green marker and ignored blocks keep only a red one. Undo restores the pending markers. Click a marker to jump to its block, or drag the thumb to scroll. In side-by-side view, drag the divider immediately left of the scrollbar to resize the columns; double-click it to restore equal widths. Both code areas keep the same wrapping width.
 
 Use **TeX** or **PDF** to open the original beside the preview. For replacements and deletions, these buttons appear on the first removed row. For an insertion, they sit below **Accept** and **Ignore** and jump to the line that will follow the new text, or to the last source line for an append. The preview keeps its focus and both buttons reuse the group on its right. **TeX** centers the original line. **PDF** opens the compiled document in a read-only viewer and briefly highlights that line using SyncTeX. It leaves the TeX editor closed and never starts a build. Other file types show **Source** and disable **PDF**.
@@ -28,6 +30,14 @@ Use **TeX** or **PDF** to open the original beside the preview. For replacements
 PDF navigation needs a trusted workspace and a compiled PDF inside it. It uses the document root and the LaTeX Workshop output directory, job name, and auxiliary directory settings. For line jumps, compile the original with `-synctex=1` and make `synctex` available on PATH. If the position is unavailable, the PDF opens with a notice.
 
 Earlier accepted changes and tracked manual insertions and deletions are included when locating the current line. Both buttons work in either layout and while editing a proposal; they do not apply or discard the draft. Insertions without original rows have no navigation buttons. Unsaved source edits must be saved or undone first; navigation is unavailable for a conflicting or unverifiable entry.
+
+## Review related changes together
+
+In a text review, choose **Group…** beside the status counts. Select two or more pending changes, such as a moved list item and all its references. Filter by line, text or explanation to find related edits. Selections survive filtering. Choose **Preview group** to compare every selected change in source order. Expand **Full text after acceptance** to see the resulting document with earlier decisions and saved edits preserved.
+
+**Accept group** applies the selection together. **Ignore group** keeps the source unchanged. Both leave unrelated decisions alone. If the review changes, reopen the chooser and check the new selection. Resolve any conflicts before including those entries.
+
+**Undo group** returns only the last group to pending while the source and request remain at that revision in the current extension session. Keep the `.rr` when prompted at completion if you want to undo the group. Automatic deletion also removes this option. Individual review controls remain available.
 
 ## Notebook review
 
@@ -72,6 +82,12 @@ Click proposed code to edit it in place, in either layout. Multiline blocks rema
 | **Ignore** | Discard the draft and ignore that proposal without changing the original. |
 | **Escape** | Return multiple cursors to one; with one cursor, discard the draft. |
 | Editor undo shortcut | Undo typing or a menu transformation within the draft. |
+
+## Start new review
+
+On a completed or empty text request, select **Start new review** and confirm. Revision Request saves an exact copy of the previous `.rr` beside it with a timestamp and the suffix `.rr-history`. The copy records the proposals and decisions for reference. The active `.rr` starts empty from the current saved source, including manual edits. Earlier decisions no longer have Undo in this new review. Cancel to keep working with the old review. Save unsaved edits before trying again.
+
+## Clean and reset
 
 **Clean**, next to **Quick Review**, permanently removes accepted and ignored entries from the saved `.rr` in one click. It keeps the current source, including accepted edits, and updates pending line numbers to match it. If all entries were reviewed, the request file stays with an empty list. **Undo** and **Pending all** cannot restore removed entries. Regenerate any review PDF for the cleaned request.
 

@@ -7,15 +7,16 @@ import { TextDecoder } from 'node:util';
 import { parseTree } from 'jsonc-parser';
 import { computeHunks, computeFileInlineChanges, renderAccepted, requestFingerprint, type Decision, type RequestFile, type InlineChangeLine, type TexInlineCache } from './core';
 import { getReviewHtml, getReviewRestoreErrorHtml } from './webview';
-import {selectReviewHistory, clearReviewHistory} from './reviewHistory';
+import {selectReviewHistory, clearReviewHistory, readReviewValue} from './reviewHistory';
 import { findDirtyFile, findRevisionRequests } from './workspaceFiles';
 import {SourcePdfViewer} from './latexNavigation';
 import {ReviewPdfEditor, PDF_REVIEW_VIEW} from './reviewPdfEditor';
 import {checkPdfReplacementSupport} from './reviewPdfDocument';
 import { createTrackedReview, rebaseTrackedReview, reconfigureTrackedReview, transitionTrackedReview, projectTrackedReview, validateTrackedReview, refreshPendingOriginal, cleanPendingReview, type TrackedReview } from './reviewRebase';
-import { parseRequestDocument, proposalIdentity, resolveRequest, patchRequestStatuses, editResolvedPendingRequest, ensureRequestTime, type RevisionRequest } from './request';
+import { parseRequestDocument, proposalIdentity, resolveRequest, patchRequestStatuses, editResolvedPendingRequest, pendingProposalRange, replacePendingDrafts, ensureRequestTime, type RevisionRequest } from './request';
 import {registerMcpManagement} from './mcpManagement';
 import { McpHost } from './mcpHost';
+import type {AutomaticPdfBuild} from './mcpPdfBuilds';
 import type { PendingEntry } from './mcpTypes';
 import { startMcpBridge, type McpBridge } from './mcpBridge';
 import { installMcpAdapter, createMcpConfiguration } from './mcpSetup';
@@ -47,6 +48,7 @@ async function confirmPdfBuild(requestName: string, targetPath: string, replacin
 }
 interface PdfExportRecord {
   manifest: PdfReviewManifest; generation: string;
+  exportedHash?: string;
   application?: {decisions: Record<string, Decision>; sourceHash: string; requestHash: string};
 }
 
@@ -67,6 +69,12 @@ function assertDecisionOrigin(origin: DecisionOrigin) {
 }
 export interface CompletionPrompt {
   completionId: string; revision: string; requestName: string;
+}
+function validGroupChoice(decision: unknown, selection: unknown) {
+  if (decision === 'pending') return typeof selection === 'string' && selection.length > 0;
+  return (decision === 'accepted' || decision === 'ignored') && Array.isArray(selection) &&
+    selection.length >= 2 && selection.length <= 10000 && selection.every(id => typeof id === 'string' && id) &&
+    new Set(selection).size === selection.length;
 }
 interface ReviewTransaction {
   generation: string; baseline: string; newBaseline?: string; oldRequest: string; newRequest: string;
@@ -92,8 +100,9 @@ interface ReviewFile {
   notebook?: ReturnType<typeof buildNotebookReview>;
   hunks: (ReturnType<typeof computeHunks>[number] & {
     decision: Decision; explanation?: string; inlineChanges?: InlineChangeLine[]; conflict?: string; undoBlocked?: string;
+    proposalRange?: {start: number; end: number};
     entryIndex: number; originalLine: number; operation: 'insert' | 'delete' | 'replace';
-    originalLineCount: number; proposedLineCount: number; editedInReview?: true;
+    originalLineCount: number; proposedLineCount: number; editedInReview?: true; applyAfter?: string;
   })[];
 }
 export interface ReviewState {
@@ -101,6 +110,8 @@ export interface ReviewState {
   requestName: string; files: ReviewFile[]; trusted: boolean; busy: boolean; unchangedOpacity: number;
   highlightChangedLines: boolean; showOnlyChangedText: boolean; defaultLayout: 'unified' | 'sideBySide'; error?: string;
   acceptShortcut: 'ctrlEnter' | 'altEnter' | 'tab' | 'shiftTab' | 'none';
+  acceptAllScope: 'ask' | 'pending' | 'includeIgnored';
+  lastGroup?: {id: string; count: number; decision: 'accepted' | 'ignored'};
   requestIdentity?: string; verified: boolean;
   verificationIssue?: string; verifiedTargetHash?: string; closed?: boolean; pdfReview?: PdfReviewState;
 }
@@ -175,6 +186,7 @@ export class ReviewService implements vscode.Disposable {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly trackingQueues = new Map<string, Promise<unknown>>();
   private readonly completionPrompts = new Map<string, CompletionPrompt>();
+  private readonly lastGroups = new Map<string, CompletionBinding & {id: string; decision: 'accepted' | 'ignored'; hunkIds: string[]}>();
   private readonly attemptedPreparation = new Map<string, string>();
   // Cache pure parsing/resolution only. Every action still rereads and checks both files.
   private readonly parsedRequests: {text: string; request: RevisionRequest}[] = [];
@@ -206,7 +218,7 @@ export class ReviewService implements vscode.Disposable {
     this.navigation++;
     this.sourcePdfs.dispose();
     for (const job of this.pdfGenerations.values()) if (job.progress.cancellable) job.controller.abort();
-    this.texInlineCache.clear(); this.pdfImports.clear(); this.pdfGenerations.clear();
+    this.texInlineCache.clear(); this.pdfImports.clear(); this.pdfGenerations.clear(); this.lastGroups.clear();
     this.parsedRequests.length = 0; this.resolvedRequests.length = 0;
     this.emitter.dispose(); this.completed.dispose(); this.pdfProgress.dispose(); this.pdfFinished.dispose();
   }
@@ -329,15 +341,15 @@ export class ReviewService implements vscode.Disposable {
   private load(uri: vscode.Uri, raw?: Awaited<ReturnType<ReviewService['readRequest']>>) {
     return this.withTracking(uri, () => this.loadReview(uri, raw));
   }
-  private async loadReview(uri: vscode.Uri, raw?: Awaited<ReturnType<ReviewService['readRequest']>>) {
+  private async loadReview(uri: vscode.Uri, raw?: Awaited<ReturnType<ReviewService['readRequest']>>, persist = true) {
     for (let attempt = 0; ; attempt++) {
-      try { return await this.loadReviewSnapshot(uri, attempt === 0 ? raw : undefined); }
+      try { return await this.loadReviewSnapshot(uri, attempt === 0 ? raw : undefined, persist); }
       catch (error) {
         if (attempt >= 2 || !(error instanceof ResolutionError) || !error.originalChanged) throw error;
       }
     }
   }
-  private async loadReviewSnapshot(uri: vscode.Uri, prepared?: Awaited<ReturnType<ReviewService['readRequest']>>) {
+  private async loadReviewSnapshot(uri: vscode.Uri, prepared?: Awaited<ReturnType<ReviewService['readRequest']>>, persist = true) {
     // Reuse only the caller's initial read. Both files are rechecked below.
     const raw = prepared ?? await this.readRequest(uri);
     const request = raw.request;
@@ -346,9 +358,10 @@ export class ReviewService implements vscode.Disposable {
       const identity = proposalIdentity(request);
       const key = this.baselineKey(uri, raw.generation, identity);
       const sourceKey = this.trackingKey(uri, raw.generation, identity);
-      if (vscode.workspace.isTrusted) await selectReviewHistory(this.context, this.reviewPrefix(uri), key, sourceKey);
+      if (persist && vscode.workspace.isTrusted) await selectReviewHistory(this.context, this.reviewPrefix(uri), key, sourceKey);
       const gitOriginal = this.context.workspaceState.get<{path: string; hash: string; commit: string}>(this.gitOriginalKey(uri, raw.generation));
-      let cached = this.context.workspaceState.get<string>(key);
+      let cached = persist ? this.context.workspaceState.get<string>(key)
+        : await readReviewValue<string>(this.context, this.reviewPrefix(uri), key);
       if (gitOriginal && cached !== undefined && requestFingerprint(requestModelText(cached)) !== gitOriginal.hash) cached = undefined;
       const target = await this.targetUri(uri, {path: request.path, before: '', after: ''});
       const current = decode(await vscode.workspace.fs.readFile(target));
@@ -357,7 +370,8 @@ export class ReviewService implements vscode.Disposable {
         throw new Error('This request uses Git commit ' + gitOriginal.commit.slice(0, 8) +
           ' as its original. Review it in a workspace whose target matches that version.');
       }
-      const savedTracking = this.context.workspaceState.get<TrackedReview>(sourceKey);
+      const savedTracking = persist ? this.context.workspaceState.get<TrackedReview>(sourceKey)
+        : await readReviewValue<TrackedReview>(this.context, this.reviewPrefix(uri), sourceKey);
       let tracking: TrackedReview | undefined;
       let trackingChanged = false;
       const dirty = await findDirtyFile(target.fsPath);
@@ -388,8 +402,8 @@ export class ReviewService implements vscode.Disposable {
       }
       await this.assertRawRequest(uri, raw);
       if (decode(await vscode.workspace.fs.readFile(target)) !== current) throw new OriginalChangedError('The original keeps changing while refreshing this review. Try again after saving.');
-      if (cached === undefined) await this.context.workspaceState.update(key, review.baseline);
-      if (tracking && trackingChanged) await this.context.workspaceState.update(sourceKey, tracking);
+      if (persist && cached === undefined) await this.context.workspaceState.update(key, review.baseline);
+      if (persist && tracking && trackingChanged) await this.context.workspaceState.update(sourceKey, tracking);
       const decisions: Decisions = {};
       for (const [hunk, decision] of Object.entries(review.decisions)) decisions[keyFor(request.path, hunk)] = decision;
       return {...raw, revision: this.trackedRevision(raw.fingerprint, tracking), tracking,
@@ -580,6 +594,7 @@ export class ReviewService implements vscode.Disposable {
         const outcome = await this.recoverReviewUnlocked(uri).catch(() => undefined);
         if (outcome !== 'new') throw error;
       }
+      this.lastGroups.delete(uri.toString());
       if (this.reopenRecorder && next.request.request.some(entry => entry.status === 'pending') &&
           loaded.resolved.request.request.every(entry => entry.status !== 'pending')) {
         try { await this.reopenRecorder(uri, loaded); }
@@ -704,7 +719,7 @@ export class ReviewService implements vscode.Disposable {
     this.pdfProgress.fire({uri, progress: {...job.progress}});
     return true;
   }
-  async generateReviewPdf(uri: vscode.Uri, revision: string, buildId: string = randomUUID()) {
+  async generateReviewPdf(uri: vscode.Uri, revision: string, buildId: string = randomUUID(), automation?: AutomaticPdfBuild) {
     const key = uri.toString(), startedAt = Date.now();
     const running = this.getPdfGenerationProgress(uri);
     if (running) {
@@ -739,7 +754,7 @@ export class ReviewService implements vscode.Disposable {
       report({stage: 'preparing', message: 'Waiting for the review queue…'});
       result = await this.runExclusive(async () => {
         report({stage: 'preparing', message: 'Checking request and source…'});
-        return this.generateReviewPdfNow(uri, revision, report, signal, append);
+        return this.generateReviewPdfNow(uri, revision, report, signal, append, automation);
       }, signal);
     } catch (error) {
       if (signal.aborted) {
@@ -751,18 +766,24 @@ export class ReviewService implements vscode.Disposable {
       append('Build failed during ' + stage + '. ' + reason);
       result = {outcome: 'failed', stage, error: reason.length > 1200 ? reason.slice(0, 1200) + '…' : reason,
         log: (truncated ? '[Earlier build output omitted]\n' : '') + log.trimEnd()};
-      throw error;
+      if (!automation) throw error;
     } finally {
       this.pdfGenerations.delete(key);
       this.pdfProgress.fire({uri, progress: null});
       this.pdfFinished.fire({uri, buildId, ...result});
     }
+    if (automation) return result;
   }
   private async generateReviewPdfNow(uri: vscode.Uri, revision: string,
-    report: PdfCompilationProgressReporter, signal: AbortSignal, append: (text: string) => void): Promise<PdfGenerationResult> {
+    report: PdfCompilationProgressReporter, signal: AbortSignal, append: (text: string) => void,
+    automation?: AutomaticPdfBuild): Promise<PdfGenerationResult> {
     signal.throwIfAborted();
     if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before generating a review PDF.');
-    await this.prepareReview(uri);
+    // An agent export must never recover a transaction or backfill the .rr time.
+    if (!automation) await this.prepareReview(uri);
+    else if (this.context.workspaceState.get(this.journalKey(uri))) {
+      throw new Error('Finish the previous review action in VS Code before generating a PDF.');
+    }
     const loaded = await this.load(uri);
     if (loaded.revision !== revision) throw new Error('The request changed. Review its refreshed contents before generating a PDF.');
     if (!/\.(?:tex|ltx|latex)$/i.test(loaded.resolved.request.path)) throw new Error('Review PDF generation currently supports LaTeX files.');
@@ -777,19 +798,30 @@ export class ReviewService implements vscode.Disposable {
     if (entries.some(entry => entry.conflict)) throw new Error('Resolve pending source conflicts before generating a review PDF.');
     const target = await this.inspectTarget(uri, file, loaded.decisions, tracking);
     const prior = await this.companionPdf(uri);
+    if (automation && prior.bytes) {
+      // Only replace the exact untouched output of this extension. A returned
+      // PDF may have comments, signatures or edits even if no button is set.
+      const record = this.context.workspaceState.get<PdfExportRecord>(this.pdfExportKey(uri));
+      if (!record?.exportedHash || record.exportedHash !== prior.hash) {
+        throw new Error('The existing PDF has changed or cannot be verified. Keep it and review it in VS Code before replacing it.');
+      }
+    }
     signal.throwIfAborted();
-    report({stage: 'confirming', message: 'Confirm the build in VS Code or press Esc to cancel.'});
+    report({stage: 'confirming', message: automation ? 'Checking automatic PDF permission in VS Code…'
+      : 'Confirm the build in VS Code or press Esc to cancel.'});
     signal.throwIfAborted();
     // VS Code owns the native dialog. A late answer must never restart a stopped build.
     let stopWaiting!: () => void;
     const stopped = new Promise<false>(resolve => { stopWaiting = () => resolve(false); });
     signal.addEventListener('abort', stopWaiting, {once: true});
     try {
-      const consent = this.confirmBuild(path.basename(uri.fsPath), loaded.resolved.request.path, prior.bytes !== undefined);
+      const consent = automation ? automation.confirm(signal)
+        : this.confirmBuild(path.basename(uri.fsPath), loaded.resolved.request.path, prior.bytes !== undefined);
       if (!await Promise.race([consent, stopped])) return {outcome: 'cancelled'};
     } finally { signal.removeEventListener('abort', stopWaiting); }
     signal.throwIfAborted();
     report({stage: 'preparing', message: 'Preparing the LaTeX review…'});
+    automation?.assertAllowed();
     // Consent applies only to the exact request/source the user was shown.
     // The prompt can stay open while files or workspace trust change.
     await this.assertRawRequest(uri, loaded);
@@ -814,8 +846,11 @@ export class ReviewService implements vscode.Disposable {
     await fs.mkdir(outputDirectory, {recursive: true});
     try {
       signal.throwIfAborted();
+      automation?.assertAllowed();
       const compiled = await this.pdfTools.compile({workspaceRoot: folder.uri.fsPath, targetPath: target.uri.fsPath,
         source: target.current, outputDirectory,
+        autoRecover: !automation, failedComparisons: automation?.failedComparisons,
+        ...(automation?.recoveryAttempt ? {recoveryAttempt: automation.recoveryAttempt, recoveryEntry: automation.recoveryEntry} : {}),
         entries: entries.map(entry => { const index = loaded.resolved.review.entryIndexByHunkId[entry.hunk.id]!;
           return {id: entry.hunk.id, index, start: entry.start, end: entry.end,
             before: target.current.slice(entry.start, entry.end), after: entry.hunk.after,
@@ -829,10 +864,13 @@ export class ReviewService implements vscode.Disposable {
       await this.assertRawRequest(uri, loaded);
       const current = await this.inspectTarget(uri, file, loaded.decisions, tracking);
       if (current.current !== target.current || !vscode.workspace.isTrusted) throw new Error('The source or workspace trust changed during PDF generation. Nothing was exported.');
+      if (automation && prior.bytes) await this.flushPdfReview(vscode.Uri.file(prior.filename));
+      automation?.assertAllowed();
       const latest = await this.companionPdf(uri);
       if (latest.hash !== prior.hash) throw new Error('The companion PDF changed during generation. Its saved review was kept.');
       const key = this.pdfExportKey(uri), previous = this.context.workspaceState.get<PdfExportRecord>(key);
-      const record: PdfExportRecord = {manifest, generation: loaded.generation};
+      const exportedHash = createHash('sha256').update(bytes).digest('hex');
+      const record: PdfExportRecord = {manifest, generation: loaded.generation, exportedHash};
       // Sibling staging keeps displacement and exclusive installation on one
       // filesystem even when extension storage is on another disk. No source
       // or persistent project configuration is changed by this transaction.
@@ -852,6 +890,7 @@ export class ReviewService implements vscode.Disposable {
         if ((await this.companionPdf(uri)).hash !== prior.hash || !vscode.workspace.isTrusted) {
           throw new Error('The companion PDF or workspace trust changed before export. Its saved review was kept.');
         }
+        automation?.assertAllowed();
         await this.context.workspaceState.update(key, record);
         const displaced = path.join(stageDirectory, 'previous.pdf');
         let hasDisplaced = false;
@@ -861,6 +900,7 @@ export class ReviewService implements vscode.Disposable {
           if ((await this.companionPdf(uri)).hash !== prior.hash || !vscode.workspace.isTrusted) {
             throw new Error('The companion PDF or workspace trust changed before export. Its saved review was kept.');
           }
+          automation?.assertAllowed();
           if (prior.bytes) {
             // Verify the exact file displaced, closing the final check/rename
             // race. A returned review arriving at the live path is never replaced.
@@ -874,6 +914,7 @@ export class ReviewService implements vscode.Disposable {
           }
           // Atomic exclusive installation also refuses a PDF copied into the
           // gap after displacement. Rename-overwrite would silently lose it.
+          automation?.assertAllowed();
           await fs.link(staged, latest.filename);
         } catch (error) {
           let detail = failure(error);
@@ -895,15 +936,19 @@ export class ReviewService implements vscode.Disposable {
         if (!retainStage && path.dirname(path.resolve(stageDirectory)) === stageParent) await fs.rm(stageDirectory, {recursive: true, force: true}).catch(() => undefined);
       }
       this.pdfImports.delete(this.pdfFileKey(uri.fsPath + '.pdf'));
-      return {outcome: 'created', warnings: compiled.warnings};
+      return {outcome: 'created', warnings: compiled.warnings,
+        ...(automation ? {anchorCount: compiled.anchors.length, pdfHash: exportedHash} : {})};
     } finally {
       // This UUID directory is owned by this operation, outside the source project.
       if (path.dirname(path.resolve(outputDirectory)) === storage) await fs.rm(outputDirectory, {recursive: true, force: true}).catch(() => undefined);
     }
   }
 
-  async openPdfReview(uri: vscode.Uri) {
+  async openPdfReview(uri: vscode.Uri, expectedHash?: string) {
     if (!(await this.companionPdfInfo(uri)).stat) throw new Error('No companion review PDF was found.');
+    if (expectedHash && ((await this.companionPdf(uri)).hash !== expectedHash || !vscode.workspace.isTrusted)) {
+      throw new Error('The PDF or workspace trust changed since this build. Open the current review in VS Code.');
+    }
     await vscode.commands.executeCommand('vscode.openWith', vscode.Uri.file(uri.fsPath + '.pdf'), PDF_REVIEW_VIEW, {preview: false});
   }
   async importPdfReview(uri: vscode.Uri, revision: string) {
@@ -1065,12 +1110,15 @@ export class ReviewService implements vscode.Disposable {
   }
   async getState(uri: vscode.Uri, includeInlineChanges = true, mode: 'review' | 'observe' = 'review', sourceRetry = 0): Promise<ReviewState> {
     const configuredShortcut = vscode.workspace.getConfiguration('revisionRequest', uri).get<ReviewState['acceptShortcut']>('acceptShortcut', 'ctrlEnter');
+    // Only a user's own setting may expand the scope of a bulk approval.
+    const scope = vscode.workspace.getConfiguration('revisionRequest').inspect<string>('acceptAllScope')?.globalValue;
     const base: ReviewState = {
       type: 'state', revision: '', title: 'Revision Request', requestName: path.basename(uri.fsPath),
       files: [], trusted: vscode.workspace.isTrusted, busy: this.busy, verified: false,
       unchangedOpacity: Math.max(0, Math.min(100, vscode.workspace.getConfiguration('revisionRequest', uri).get<number>('unchangedOpacity', 20))),
       highlightChangedLines: vscode.workspace.getConfiguration('revisionRequest', uri).get<boolean>('highlightChangedLines', true),
       showOnlyChangedText: vscode.workspace.getConfiguration('revisionRequest', uri).get<boolean>('showOnlyChangedText', false),
+      acceptAllScope: scope === 'pending' || scope === 'includeIgnored' ? scope : 'ask',
       acceptShortcut: ['ctrlEnter', 'altEnter', 'tab', 'shiftTab', 'none'].includes(configuredShortcut) ? configuredShortcut : 'ctrlEnter',
       defaultLayout: vscode.workspace.getConfiguration('revisionRequest', uri).get<unknown>('defaultLayout', 'unified') === 'sideBySide' ? 'sideBySide' : 'unified'
     };
@@ -1093,6 +1141,10 @@ export class ReviewService implements vscode.Disposable {
       base.revision = loaded.revision; base.rawRevision = fingerprint;
       base.title = request.title;
       base.requestIdentity = loaded.resolved.identity;
+      const group = this.lastGroups.get(uri.toString());
+      if (mode === 'review' && group && group.revision === loaded.revision && group.generation === loaded.generation) {
+        base.lastGroup = {id: group.id, decision: group.decision, count: group.hunkIds.length};
+      }
       base.closed = loaded.resolved.request.request.length > 0 && loaded.resolved.request.request.every(entry => entry.status !== 'pending');
       base.verified = true;
       base.pdfReview = (await this.pdfReview(uri, loaded)).state;
@@ -1128,11 +1180,14 @@ export class ReviewService implements vscode.Disposable {
             // An insertion after an unterminated final row needs a physical
             // separator, but its preview and editable draft contain only the new row.
             const preview = {...hunk, start: Math.max(0, hunk.start - bomLength), end: Math.max(0, hunk.end - bomLength),
-              after: hunk.displayAfter ?? hunk.after};
+              after: hunk.displayAfter ?? hunk.after,
+              ...(hunk.displayAfter === undefined ? {} : {applyAfter: hunk.after})};
             const entryIndex = loaded.resolved.review.entryIndexByHunkId[hunk.id]!;
             const entry = loaded.resolved.request.request[entryIndex]!;
             const original = originalHunks.get(hunk.id)!;
             return {...preview, entryIndex, originalLine: entry.line,
+              proposalRange: issue || notebook || trackedEntries.get(hunk.id)?.conflict
+                ? undefined : pendingProposalRange(entry, original),
               operation: entry.before === null ? 'insert' : entry.after === null ? 'delete' : 'replace',
               originalLineCount: original.oldLines, proposedLineCount: original.newLines,
               ...(trackedEntries.get(hunk.id)?.editedInReview ? {editedInReview: true as const} : {}),
@@ -1191,8 +1246,12 @@ export class ReviewService implements vscode.Disposable {
     return document.getText();
   }
   async decide(uri: vscode.Uri, filePath: string, hunkId: string | undefined, decision: 'accepted' | 'ignored', revision: string,
-    origin: DecisionOrigin = 'user', signal?: AbortSignal) {
+    origin: DecisionOrigin = 'user', signal?: AbortSignal, scope?: {includeIgnored: boolean; rememberScope: boolean}) {
     assertDecisionOrigin(origin);
+    if (scope && (origin !== 'user' || hunkId !== undefined || decision !== 'accepted' ||
+        typeof scope.includeIgnored !== 'boolean' || typeof scope.rememberScope !== 'boolean')) {
+      throw new Error('Only Accept all in the request preview can include ignored changes.');
+    }
     return this.runExclusive(async () => {
       assertDecisionOrigin(origin);
       const prepared = origin === 'user' ? await this.prepareReview(uri) : undefined;
@@ -1204,13 +1263,29 @@ export class ReviewService implements vscode.Disposable {
       const file = loaded.request.files.find(candidate => candidate.path === filePath);
       if (!file) throw new Error('This file is not part of the request.');
       const hunks = computeHunks(file);
-      const selected = hunks.filter(hunk => (!hunkId || hunk.id === hunkId) &&
+      const selected = hunks.filter(hunk => (hunkId === undefined || hunk.id === hunkId) &&
         (loaded.decisions[keyFor(file.path, hunk.id)] ?? 'pending') === 'pending');
       if (!selected.length) throw new Error('There are no pending changes for this action.');
+      if (scope) {
+        const ignored = hunks.filter(hunk => loaded.decisions[keyFor(file.path, hunk.id)] === 'ignored');
+        if (!ignored.length) throw new Error('The ignored changes are no longer available. Review the refreshed request.');
+        if (scope.includeIgnored) selected.push(...ignored);
+      }
       this.completionPrompts.delete(uri.toString());
       const updates: Record<number, Decision> = {};
       for (const hunk of selected) updates[loaded.resolved.review.entryIndexByHunkId[hunk.id]!] = decision;
-      const committed = await this.commitReview(uri, loaded, patchRequestStatuses(loaded.savedText, updates), origin, {signal});
+      // Reset only the selected ignored entries in memory. Source and .rr stay
+      // in a single transaction, including the checks for manual edits.
+      const committed = await this.commitReview(uri, loaded, patchRequestStatuses(loaded.savedText, updates), origin,
+        {signal, replaceReviewed: scope?.includeIgnored});
+      if (scope?.rememberScope) {
+        try {
+          await vscode.workspace.getConfiguration('revisionRequest').update('acceptAllScope',
+            scope.includeIgnored ? 'includeIgnored' : 'pending', vscode.ConfigurationTarget.Global);
+        } catch (error) {
+          void vscode.window.showWarningMessage('Changes were accepted, but the Accept all preference could not be saved. ' + failure(error));
+        }
+      }
       const completionPrompt = await this.finishCompletedReview(uri, committed, origin);
       if (completionPrompt) return {completionPrompt};
     }, signal);
@@ -1219,91 +1294,109 @@ export class ReviewService implements vscode.Disposable {
    * independent of the source order used by the preview. New entries append. */
   async amendPending(uri: vscode.Uri, filePath: string, revision: string, entries: PendingEntry[], signal?: AbortSignal): Promise<void> {
     return this.runExclusive(async () => {
-      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before amending a proposal.');
-      const loaded = await this.load(uri);
-      signal?.throwIfAborted();
-      if (loaded.revision !== revision || loaded.resolved.request.path !== filePath) {
-        throw new Error('The request changed. Read its current status before amending.');
-      }
-      if (!loaded.tracking) throw new Error('A verified original is required before amending a proposal.');
-      const prior = loaded.resolved.request.request;
-      if (!prior.some(entry => entry.status === 'pending') || !entries.length) {
-        throw new Error('An amendment must start and end with at least one pending entry.');
-      }
-      const retained = new Map<number, PendingEntry>(), added: PendingEntry[] = [];
-      for (const entry of entries) {
-        const index = entry.entryIndex;
-        if (index === undefined) { added.push(entry); continue; }
-        if (!Number.isSafeInteger(index) || prior[index]?.status !== 'pending' || retained.has(index)) {
-          throw new Error('Each retained entryIndex must identify a distinct pending entry.');
-        }
-        retained.set(index, entry);
-      }
-      const saved = loaded.savedText, bom = saved.startsWith('\uFEFF') ? 1 : 0;
-      const arrays = parseTree(saved.slice(bom))?.children?.filter(node => node.children?.[0]?.value === 'request');
-      const nodes = arrays?.length === 1 ? arrays[0]!.children?.[1]?.children : undefined;
-      if (!nodes || nodes.length !== prior.length) throw new Error('The request entries could not be located safely.');
-      const start = bom + nodes[0]!.offset, last = nodes[nodes.length - 1]!;
-      const indent = saved.slice(saved.lastIndexOf('\n', start - 1) + 1, start);
-      const separator = /^[\t ]*$/.test(indent) ? (saved.includes('\r\n') ? '\r\n' : '\n') + indent : '';
-      const serialize = ({line, before, after, reason}: PendingEntry, original = {}) =>
-        JSON.stringify({...original, line, before, after, reason, status: 'pending'}, null,
-          separator ? (indent.includes('\t') ? '\t' : '  ') : undefined).replace(/\n/g, separator);
-      const previousByIndex = new Map(loaded.tracking.entries.map(entry => [loaded.resolved.review.entryIndexByHunkId[entry.hunk.id]!, entry]));
-      const oldIndices: number[] = [], output: string[] = [], replaced = new Set<number>();
-      prior.forEach((entry, index) => {
-        const node = nodes[index]!, raw = saved.slice(bom + node.offset, bom + node.offset + node.length);
-        const replacement = retained.get(index);
-        const unchanged = entry.status !== 'pending' || (replacement && entry.line === replacement.line &&
-          entry.before === replacement.before && entry.after === replacement.after && entry.reason === replacement.reason);
-        if (!unchanged && previousByIndex.get(index)?.conflict) {
-          throw new Error('Refresh or ignore the conflicting entry in the preview before amending it.');
-        }
-        if (!unchanged && !replacement) return;
-        // Changing only the explanation preserves the reviewer's draft marker.
-        if (replacement && (entry.line !== replacement.line || entry.before !== replacement.before ||
-          entry.after !== replacement.after)) replaced.add(index);
-        oldIndices.push(index);
-        output.push(unchanged ? raw : serialize(replacement!, JSON.parse(raw)));
-      });
-      for (const entry of added) output.push(serialize(entry));
-      const text = saved.slice(0, start) + output.join(',' + separator) + saved.slice(bom + last.offset + last.length);
-      const {review} = this.projection(text, loaded.resolved.review.baseline);
-      if (review.identity === loaded.resolved.identity) throw new Error('The amendment does not change this proposal.');
-      if (review.expectedTarget !== loaded.resolved.review.expectedTarget) throw new Error('Amending cannot change previous review decisions.');
-      if (!review.hunks.some(hunk => review.decisions[hunk.id] === 'pending' && hunk.before !== hunk.after)) {
-        throw new Error('An amendment must leave a pending change to review.');
-      }
-
-      // Reconstruct new positions from the immutable original and then apply
-      // any saved manual edits. A surviving range keeps its recorded conflict
-      // and Undo history, even if an edit was subsequently reverted by hand.
-      const tracking = rebaseTrackedReview(createTrackedReview(review.file, review.decisions), loaded.tracking.text);
-      tracking.entries = tracking.entries.map(candidate => {
-        const {hunk} = candidate;
-        const oldIndex = oldIndices[review.entryIndexByHunkId[hunk.id]!];
-        const previous = oldIndex === undefined ? undefined : previousByIndex.get(oldIndex);
-        if (previous && previous.hunk.start === hunk.start && previous.hunk.end === hunk.end && previous.hunk.before === hunk.before) {
-          if (candidate.decision !== previous.decision || (previous.decision !== 'pending' && previous.hunk.after !== hunk.after)) {
-            throw new Error('Amending cannot change a reviewed block.');
-          }
-          const carried = {...previous, hunk};
-          if (replaced.has(oldIndex!)) delete carried.editedInReview;
-          return carried;
-        }
-        if (candidate.decision !== 'pending' || candidate.conflict) {
-          throw new Error('The original changed at a new or moved entry. Check its original line or create a fresh request.');
-        }
-        return candidate;
-      });
-      if (isNotebookPath(filePath)) {
-        validateNotebookText(review.file.before);
-        validateNotebookText(review.file.after);
-        validateNotebookText(projectTrackedReview(tracking).file.after);
-      }
-      signal?.throwIfAborted();
+      const {loaded, text, tracking} = await this.planPending(uri, filePath, revision, entries, false, signal);
       await this.commitReview(uri, loaded, text, 'amendment', {restructuredTracking: tracking, signal});
     }, signal);
+  }
+  async validatePending(uri: vscode.Uri, filePath: string, revision: string, entries: PendingEntry[], signal?: AbortSignal) {
+    const {loaded, text, review} = await this.planPending(uri, filePath, revision, entries, true, signal);
+    await this.inspectTarget(uri, loaded.request.files[0]!, loaded.decisions, loaded.tracking);
+    await this.assertRawRequest(uri, loaded);
+    signal?.throwIfAborted();
+    return {review, serializedBytes: Buffer.byteLength(text)};
+  }
+  private async planPending(uri: vscode.Uri, filePath: string, revision: string, entries: PendingEntry[], dryRun: boolean, signal?: AbortSignal) {
+    if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before amending a proposal.');
+    const loaded = dryRun
+      ? await this.withTracking(uri, () => this.loadReview(uri, undefined, false))
+      : await this.load(uri);
+    signal?.throwIfAborted();
+    if (loaded.revision !== revision || loaded.resolved.request.path !== filePath) {
+      throw new Error('The request changed. Read its current status before amending.');
+    }
+    if (!loaded.tracking) throw new Error('A verified original is required before amending a proposal.');
+    const prior = loaded.resolved.request.request;
+    if ((prior.length && !prior.some(entry => entry.status === 'pending')) || !entries.length) {
+      throw new Error('Keep at least one pending entry. For a completed request, choose Start new review in the preview.');
+    }
+    if (!prior.length && loaded.tracking.text !== loaded.resolved.review.baseline) {
+      throw new Error('The original changed. Choose Start new review to use the current saved original.');
+    }
+    const retained = new Map<number, PendingEntry>(), added: PendingEntry[] = [];
+    for (const entry of entries) {
+      const index = entry.entryIndex;
+      if (index === undefined) { added.push(entry); continue; }
+      if (!Number.isSafeInteger(index) || prior[index]?.status !== 'pending' || retained.has(index)) {
+        throw new Error('Each retained entryIndex must identify a distinct pending entry.');
+      }
+      retained.set(index, entry);
+    }
+    const saved = loaded.savedText, bom = saved.startsWith('\uFEFF') ? 1 : 0;
+    const arrays = parseTree(saved.slice(bom))?.children?.filter(node => node.children?.[0]?.value === 'request');
+    const array = arrays?.length === 1 ? arrays[0]!.children?.[1] : undefined;
+    const nodes = array?.children;
+    if (!array || !nodes || nodes.length !== prior.length) throw new Error('The request entries could not be located safely.');
+    const start = bom + (nodes[0]?.offset ?? array.offset + 1), last = nodes.at(-1);
+    const end = bom + (last ? last.offset + last.length : array.offset + array.length - 1);
+    const indent = saved.slice(saved.lastIndexOf('\n', start - 1) + 1, start);
+    const separator = /^[\t ]*$/.test(indent) ? (saved.includes('\r\n') ? '\r\n' : '\n') + indent : '';
+    const serialize = ({line, before, after, reason}: PendingEntry, original = {}) =>
+      JSON.stringify({...original, line, before, after, reason, status: 'pending'}, null,
+        separator ? (indent.includes('\t') ? '\t' : '  ') : undefined).replace(/\n/g, separator);
+    const previousByIndex = new Map(loaded.tracking.entries.map(entry => [loaded.resolved.review.entryIndexByHunkId[entry.hunk.id]!, entry]));
+    const oldIndices: number[] = [], output: string[] = [], replaced = new Set<number>();
+    prior.forEach((entry, index) => {
+      const node = nodes[index]!, raw = saved.slice(bom + node.offset, bom + node.offset + node.length);
+      const replacement = retained.get(index);
+      const unchanged = entry.status !== 'pending' || (replacement && entry.line === replacement.line &&
+        entry.before === replacement.before && entry.after === replacement.after && entry.reason === replacement.reason);
+      if (!unchanged && previousByIndex.get(index)?.conflict) {
+        throw new Error('Refresh or ignore the conflicting entry in the preview before amending it.');
+      }
+      if (!unchanged && !replacement) return;
+      // Changing only the explanation preserves the reviewer's draft marker.
+      if (replacement && (entry.line !== replacement.line || entry.before !== replacement.before ||
+        entry.after !== replacement.after)) replaced.add(index);
+      oldIndices.push(index);
+      output.push(unchanged ? raw : serialize(replacement!, JSON.parse(raw)));
+    });
+    for (const entry of added) output.push(serialize(entry));
+    const text = saved.slice(0, start) + output.join(',' + separator) + saved.slice(end);
+    const {review} = this.projection(text, loaded.resolved.review.baseline);
+    if (review.identity === loaded.resolved.identity) throw new Error('The amendment does not change this proposal.');
+    if (review.expectedTarget !== loaded.resolved.review.expectedTarget) throw new Error('Amending cannot change previous review decisions.');
+    if (!review.hunks.some(hunk => review.decisions[hunk.id] === 'pending' && hunk.before !== hunk.after)) {
+      throw new Error('An amendment must leave a pending change to review.');
+    }
+
+    // Reconstruct new positions from the immutable original and then apply
+    // any saved manual edits. A surviving range keeps its recorded conflict
+    // and Undo history, even if an edit was subsequently reverted by hand.
+    const tracking = rebaseTrackedReview(createTrackedReview(review.file, review.decisions), loaded.tracking.text);
+    tracking.entries = tracking.entries.map(candidate => {
+      const {hunk} = candidate;
+      const oldIndex = oldIndices[review.entryIndexByHunkId[hunk.id]!];
+      const previous = oldIndex === undefined ? undefined : previousByIndex.get(oldIndex);
+      if (previous && previous.hunk.start === hunk.start && previous.hunk.end === hunk.end && previous.hunk.before === hunk.before) {
+        if (candidate.decision !== previous.decision || (previous.decision !== 'pending' && previous.hunk.after !== hunk.after)) {
+          throw new Error('Amending cannot change a reviewed block.');
+        }
+        const carried = {...previous, hunk};
+        if (replaced.has(oldIndex!)) delete carried.editedInReview;
+        return carried;
+      }
+      if (candidate.decision !== 'pending' || candidate.conflict) {
+        throw new Error('The original changed at a new or moved entry. Check its original line or create a fresh request.');
+      }
+      return candidate;
+    });
+    if (isNotebookPath(filePath)) {
+      validateNotebookText(review.file.before);
+      validateNotebookText(review.file.after);
+      validateNotebookText(projectTrackedReview(tracking).file.after);
+    }
+    signal?.throwIfAborted();
+    return {loaded, text, review, tracking};
   }
   private splitNotebookSource(loaded: Awaited<ReturnType<ReviewService['load']>>, file: RequestFile, parentId: string, childIndex: number) {
     const parent = loaded.resolved.review.hunks.find(hunk => hunk.id === parentId);
@@ -1418,6 +1511,46 @@ export class ReviewService implements vscode.Disposable {
       const committed = await this.commitReview(uri, loaded, patchRequestStatuses(text, updates), 'user', {restructuredTracking: restructured});
       this.completionPrompts.delete(uri.toString());
       if (decision !== 'pending') {
+        const completionPrompt = await this.finishCompletedReview(uri, committed, 'user');
+        if (completionPrompt) return {completionPrompt};
+      }
+    });
+  }
+  async decideGroup(uri: vscode.Uri, filePath: string, decision: Decision, selection: string[] | string, revision: string) {
+    if (!validGroupChoice(decision, selection)) throw new Error('Invalid group selection.');
+    const requested = typeof selection === 'string' ? selection : [...selection];
+    return this.runExclusive(async () => {
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before reviewing a group.');
+      const loaded = await this.load(uri, await this.prepareReview(uri));
+      if (loaded.revision !== revision || loaded.resolved.request.path !== filePath || !loaded.tracking || isNotebookPath(filePath)) {
+        throw new Error('The group is no longer available. Check the current text review and select again.');
+      }
+      const key = uri.toString(), previous = this.lastGroups.get(key);
+      // Undo membership is owned by the host. Even a stale or malformed webview
+      // cannot substitute a separately accepted or ignored change.
+      if (typeof requested === 'string' && (!previous || previous.id !== requested ||
+          previous.revision !== revision || previous.generation !== loaded.generation)) {
+        throw new Error('This decision group is no longer current.');
+      }
+      const ids = typeof requested === 'string' ? previous!.hunkIds : requested;
+      const entries = new Map(loaded.tracking.entries.map(entry => [entry.hunk.id, entry]));
+      const updates: Record<number, Decision> = {};
+      for (const id of ids) {
+        const entry = entries.get(id);
+        if (!entry || entry.decision !== (decision === 'pending' ? previous!.decision : 'pending')) {
+          throw new Error('A selected decision changed. No part of the group was applied.');
+        }
+        const issue = decision === 'pending' ? entry.undoBlocked : entry.conflict;
+        if (issue) throw new Error(issue);
+        updates[loaded.resolved.review.entryIndexByHunkId[id]!] = decision;
+      }
+      // Pin the exact projection shown in the group preview. A concurrent source
+      // edit must invalidate the entire selection instead of silently rebasing it.
+      const committed = await this.commitReview(uri, loaded, patchRequestStatuses(loaded.savedText, updates), 'user',
+        {restructuredTracking: loaded.tracking});
+      this.completionPrompts.delete(key);
+      if (decision !== 'pending') {
+        this.lastGroups.set(key, {id: randomUUID(), revision: committed.revision, generation: loaded.generation, decision, hunkIds: ids});
         const completionPrompt = await this.finishCompletedReview(uri, committed, 'user');
         if (completionPrompt) return {completionPrompt};
       }
@@ -1573,6 +1706,48 @@ export class ReviewService implements vscode.Disposable {
       this.completionPrompts.delete(uri.toString());
     }, signal);
   }
+  async startNewReview(uri: vscode.Uri, filePath: string, revision: string) {
+    if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before starting a new review.');
+    const action = 'Start new review';
+    const chosen = await vscode.window.showWarningMessage('Start a new review of ' + path.basename(filePath) + '?', {
+      modal: true,
+      detail: 'Keep an exact copy of the current request beside it as a .rr-history file. The active .rr will start empty from the saved original. Earlier decisions will no longer have Undo in the new review.'
+    }, action);
+    if (chosen !== action) return;
+    return this.runExclusive(async () => {
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before starting a new review.');
+      const loaded = await this.load(uri);
+      if (loaded.revision !== revision || loaded.resolved.request.path !== filePath) {
+        throw new Error('The request changed. Check the current review before starting another.');
+      }
+      if (!loaded.tracking || isNotebookPath(filePath) || loaded.resolved.request.request.some(entry => entry.status === 'pending')) {
+        throw new Error('Start a new review only from a verified completed or empty text request.');
+      }
+      const {current: baseline} = await this.inspectTarget(uri, loaded.request.files[0]!, loaded.decisions, loaded.tracking);
+      const time = new Date().toISOString();
+      const newline = loaded.savedText.includes('\r\n') ? '\r\n' : '\n';
+      const text = (loaded.savedText.startsWith('\uFEFF') ? '\uFEFF' : '') +
+        JSON.stringify({path: filePath, time, request: []}, null, 2).replace(/\n/g, newline) + newline;
+      const {review} = this.projection(text, baseline);
+      const tracking = createTrackedReview(review.file, review.decisions);
+      // A distinct suffix keeps this immutable snapshot out of *.rr discovery.
+      // Preserve the archive even if a subsequent race prevents the reset.
+      await this.assertRawRequest(uri, loaded);
+      if ((await fs.lstat(uri.fsPath)).isSymbolicLink()) throw new Error('Start a new review from the original request path.');
+      const history = loaded.realRequest.slice(0, -3) + '.' + time.replace(/[:.]/g, '-') + '.rr-history';
+      const handle = await fs.open(history, 'wx', 0o600);
+      try {
+        await handle.writeFile(loaded.savedText, 'utf8');
+        await handle.sync();
+      } finally { await handle.close(); }
+      if (await fs.readFile(history, 'utf8') !== loaded.savedText) {
+        throw new Error('The review history could not be verified. The current request was kept.');
+      }
+      await this.commitReview(uri, loaded, text, 'user', {refreshedOriginal: {baseline, tracking}});
+      this.completionPrompts.delete(uri.toString());
+      return history;
+    });
+  }
   async cleanRequest(uri: vscode.Uri, filePath: string, revision: string): Promise<void> {
     await this.runExclusive(async () => {
       if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before cleaning a request.');
@@ -1686,6 +1861,38 @@ export class ReviewService implements vscode.Disposable {
       return {changed: true, revision: committed.revision};
     });
   }
+  async replacePending(uri: vscode.Uri, filePath: string, revision: string, edits: {hunkId: string; draft: string}[]) {
+    return this.runExclusive(async () => {
+      if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before replacing proposal text.');
+      await this.prepareReview(uri, false);
+      const loaded = await this.load(uri);
+      if (loaded.revision !== revision || loaded.resolved.request.path !== filePath) {
+        throw new Error('The request changed. Review its refreshed contents before replacing.');
+      }
+      if (!loaded.tracking || isNotebookPath(filePath)) throw new Error('Choose a verified text proposal to replace.');
+      const {text, previousIds} = replacePendingDrafts(loaded, edits);
+      const conflicts = new Map(loaded.tracking.entries.filter(entry => entry.conflict).map(entry => [entry.hunk.id, entry.conflict]));
+      for (const edit of edits) if (conflicts.has(edit.hunkId)) throw new Error(conflicts.get(edit.hunkId));
+      if (text === loaded.savedText) return;
+
+      // Removed proposals and same-position inserts can change indices and IDs.
+      // Keep tracking tied to each surviving JSON entry, even after manual edits.
+      const {review} = this.projection(text, loaded.resolved.review.baseline);
+      const mapping: Record<string, string> = {};
+      for (const hunk of review.hunks) {
+        const previous = previousIds[review.entryIndexByHunkId[hunk.id]!]!;
+        if (previous !== hunk.id && loaded.resolved.review.decisions[previous] !== 'pending') {
+          throw new Error('Replacement would change an accepted or ignored block.');
+        }
+        mapping[hunk.id] = previous;
+      }
+      const tracking = reconfigureTrackedReview(loaded.tracking, review.file, review.decisions, mapping);
+      if (tracking.text !== loaded.tracking.text || review.expectedTarget !== loaded.resolved.review.expectedTarget) {
+        throw new Error('Replacement must preserve the current original.');
+      }
+      await this.commitReview(uri, loaded, text, 'user', {restructuredTracking: tracking});
+    });
+  }
   async refreshOriginal(uri: vscode.Uri, filePath: string, hunkId: string, rawRevision: string): Promise<void> {
     await this.runExclusive(async () => {
       if (!vscode.workspace.isTrusted) throw new Error('Trust this workspace before refreshing a proposal.');
@@ -1767,6 +1974,7 @@ export class ReviewService implements vscode.Disposable {
       throw new Error('The .rr request changed while preparing deletion, so it was kept.');
     }
     await vscode.workspace.fs.delete(uri, {recursive: false, useTrash: true});
+    this.lastGroups.delete(uri.toString());
     this.completionPrompts.delete(uri.toString());
     this.attemptedPreparation.delete(uri.toString());
     try {
@@ -2296,6 +2504,23 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
           return; // A local draft must not trigger a preview refresh or any file write.
         }
         const deliveriesBeforeAction = deliveries;
+        if (message.type === 'replacePending') {
+          const {replaceId, filePath, revision, edits} = message;
+          let error: string | undefined;
+          try {
+            if (typeof replaceId !== 'string' || !replaceId || replaceId.length > 128 ||
+                typeof filePath !== 'string' || typeof revision !== 'string' ||
+                Object.keys(message).some(key => !['type', 'replaceId', 'filePath', 'revision', 'edits'].includes(key))) {
+              throw new Error('Invalid proposal replacement.');
+            }
+            actionError = undefined;
+            await this.service.replacePending(uri, filePath, revision, edits);
+          } catch (reason) { error = failure(reason); }
+          // Refresh the offsets and hunk ids before enabling the next replacement.
+          await update(false, deliveries === deliveriesBeforeAction);
+          if (!disposed) await panel.webview.postMessage({type: 'replaceResult', replaceId, ok: error === undefined, error});
+          return;
+        }
         const hadError = Boolean(actionError || pdfActionError);
         let editResult: Awaited<ReturnType<ReviewService['editPending']>> | undefined;
         let decisionResult: Awaited<ReturnType<ReviewService['decide']>>;
@@ -2339,9 +2564,30 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
                   (message.decision !== 'accepted' && message.decision !== 'ignored') ||
                   (message.type === 'decide' && typeof message.hunkId !== 'string') ||
                   (message.quickDecisionId !== undefined && (message.type !== 'decide' || !validQuickDecisionId))) throw new Error('Invalid review action.');
-              decisionResult = await this.service.decide(uri, message.filePath, message.type === 'decide' ? message.hunkId : undefined, message.decision, message.revision);
+              if (message.includeIgnored !== undefined || message.rememberScope !== undefined) {
+                if (message.type !== 'decideFile' || message.decision !== 'accepted' ||
+                    (message.includeIgnored !== undefined && message.includeIgnored !== true) ||
+                    (message.rememberScope !== undefined && message.rememberScope !== true) ||
+                    Object.keys(message).some(key => !['type','filePath','decision','revision','includeIgnored','rememberScope'].includes(key))) {
+                  throw new Error('Invalid Accept all scope.');
+                }
+                decisionResult = await this.service.decide(uri, message.filePath, undefined, 'accepted', message.revision, 'user', undefined,
+                  {includeIgnored: message.includeIgnored === true, rememberScope: message.rememberScope === true});
+              } else {
+                decisionResult = await this.service.decide(uri, message.filePath, message.type === 'decide' ? message.hunkId : undefined, message.decision, message.revision);
+              }
               quickDecisionSucceeded = true;
               break;
+            case 'decideGroup': {
+              const field = message.decision === 'pending' ? 'groupId' : 'hunkIds';
+              if (typeof message.filePath !== 'string' || !message.filePath || typeof message.revision !== 'string' || !message.revision ||
+                  !validGroupChoice(message.decision, message[field]) ||
+                  Object.keys(message).some(key => !['type', 'filePath', 'revision', 'decision', field].includes(key))) {
+                throw new Error('Invalid group selection.');
+              }
+              decisionResult = await this.service.decideGroup(uri, message.filePath, message.decision, message[field], message.revision);
+              break;
+            }
             case 'decideNotebookCell':
               if (typeof message.filePath !== 'string' || !message.filePath || typeof message.groupId !== 'string' || !message.groupId ||
                   typeof message.revision !== 'string' || !message.revision ||
@@ -2400,6 +2646,13 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
               await this.service.undo(uri, message.filePath, message.hunkId, message.revision);
               quickDecisionSucceeded = true;
               break;
+            case 'startNewReview': {
+              if (typeof message.filePath !== 'string' || !message.filePath || typeof message.revision !== 'string' || !message.revision ||
+                  Object.keys(message).some(key => !['type', 'filePath', 'revision'].includes(key))) throw new Error('Invalid new review action.');
+              const history = await this.service.startNewReview(uri, message.filePath, message.revision);
+              if (history) void vscode.window.showInformationMessage('New review started. Previous request saved as ' + path.basename(history));
+              break;
+            }
             case 'cleanRequest':
               if (typeof message.filePath !== 'string' || !message.filePath || typeof message.revision !== 'string' || !message.revision ||
                   Object.keys(message).some(key => !['type', 'filePath', 'revision'].includes(key))) throw new Error('Invalid Clean action.');
@@ -2680,6 +2933,7 @@ export async function activate(context: vscode.ExtensionContext) {
   };
   context.subscriptions.push(
     service, tree, requests, targets, reviewPdfs, editor, pdfEditor,
+    vscode.commands.registerCommand('revisionRequest.manageAutomaticPdfBuilds', () => mcpHost.pdfBuilds.manage()),
     vscode.window.registerCustomEditorProvider(PDF_REVIEW_VIEW, pdfEditor, {webviewOptions: {retainContextWhenHidden: true}, supportsMultipleEditorsPerDocument: false}),
     {dispose: () => {
       void mcp.dispose().catch(error => console.error('Revision Request MCP shutdown:', error));
@@ -2712,6 +2966,7 @@ export async function activate(context: vscode.ExtensionContext) {
           event.affectsConfiguration('revisionRequest.highlightChangedLines') ||
           event.affectsConfiguration('revisionRequest.showOnlyChangedText') ||
           event.affectsConfiguration('revisionRequest.defaultLayout') ||
+          event.affectsConfiguration('revisionRequest.acceptAllScope') ||
           event.affectsConfiguration('revisionRequest.acceptShortcut')) service.changed();
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {tree.refresh(); service.changed(); publishWorkspaces();}),

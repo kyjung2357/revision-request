@@ -77,6 +77,12 @@ function atoms(source: string, aligned: boolean, depth: number): Atom[] | undefi
   return result;
 }
 
+/** Whole-entry recovery may wrap only complete, bounded expressions.
+ * Use the same argument counts and depth limits as ordinary math deltas. */
+export function completeReviewMath(text: string): boolean {
+  return text.length <= maxBlockLength && !/^\s*[_^]/.test(text) && !!atoms(text, false, 0)?.length;
+}
+
 function mathDelta(before: string, after: string, aligned = false, depth = 0): string | undefined {
   const left = atoms(before, aligned, depth), right = atoms(after, aligned, depth);
   if (!left || !right) return;

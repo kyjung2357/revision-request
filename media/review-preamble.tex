@@ -43,6 +43,15 @@
   \ifdefined\hypertarget\hypertarget{rrreview.#1}{}\else\RRpdfdestination{#1}\fi}
 \newcommand{\RRpdfend}[1]{}
 \makeatletter
+% Typeset deleted items with the original list's formatting and step a
+% private register. LaTeX's own \item still builds the label and hyperlink.
+\newcount\RRdeleteditemcount
+\newcommand{\RRpdfdeleteditems}[2]{%
+  \begingroup
+    \RRdeleteditemcount=\numexpr\value{\@listctr}+(#1)\relax
+    \expandafter\let\csname c@\@listctr\endcsname\RRdeleteditemcount
+    #2%
+  \endgroup}
 % Number referenced, deleted-only equations independently of the live sequence.
 \newcounter{RRdeletedequation}
 \newcommand{\RRpdfdeletedequation}[1]{%

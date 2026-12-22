@@ -40,6 +40,8 @@ Update the extension and plugin separately, then reconnect. Older plugin launche
 
 > Check which suggestions I accepted and which are still pending.
 
+For LaTeX proposals, the agent can generate and open a [review PDF](https://github.com/kyjung2357/revision-request/blob/main/docs/PDF_REVIEW.md#automatic-builds-through-mcp). The first build asks permission in VS Code for the trusted folder. The agent checks the build log and can retry recoverable failures. Ask for the source preview only to skip the PDF.
+
 ## The user's review UI
 
 Open **⋯ → Show change explanation** to read a reason. Choose **Accept**, **Ignore**, or **Undo** in VS Code. Agent decisions through MCP are disabled by default. See [review actions](https://github.com/kyjung2357/revision-request/blob/main/docs/REVIEW_ACTIONS.md) and the [MCP tool reference](https://github.com/kyjung2357/revision-request/blob/main/docs/MCP.md#tools).

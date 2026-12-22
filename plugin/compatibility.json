@@ -7,9 +7,11 @@
     "target-ranges",
     "proposal-validation",
     "pending-amendments",
+    "amendment-validation",
     "request-summaries",
-    "reason-updates"
+    "reason-updates",
+    "review-pdf"
   ],
-  "formatGuideSha256": "0051c8adbf3f0c6142d5124e3837b484d8a0fa112e8aea0b0e39c3e89820ca29",
-  "extensionVersion": "1.1.2"
+  "formatGuideSha256": "1f47ed1c99c93158826d07cbad2232a23f6f20f7feba228bf42da1bba111185b",
+  "extensionVersion": "1.1.4"
 }

@@ -35,10 +35,10 @@ test('saved request schema accepts LF blocks, optional reasons, and multiline in
   assert.equal(validate(request({before: 'old', after: 'new', reason: null})).valid, false);
 });
 
-async function connected(t) {
+async function connected(t, features) {
   const calls = [];
   const server = createMcpServer({call: async (method, args) => {
-    if (method === 'capabilities') return {allowAgentDecisions: false};
+    if (method === 'capabilities') return {allowAgentDecisions: false, features};
     calls.push({method, args}); return {status: 'pending', input: args};
   }});
   const client = new Client({name: 'rr-source-schema-test', version: '1.0.0'});
@@ -82,6 +82,48 @@ test('authoring tools explain when to set reason and guard changes on older serv
     requestId:'saved', revision:'a'.repeat(64), reasons:[{entryIndex:0, reason:'Why it matters.'}]
   }});
   assert.equal(response.structuredContent.error.code, 'UNSUPPORTED_FEATURE');
+  assert.deepEqual(calls, []);
+});
+
+test('rr_validate_update is read-only, guards older hosts and excludes repair and extra fields', async t => {
+  const {client,calls}=await connected(t);
+  const name='rr_validate_update',args={requestId:'proposal',revision:'a'.repeat(64),add:[{line:1,before:'a',after:'b'}]};
+  const tools=(await client.listTools()).tools;
+  assert.equal(tools.find(tool=>tool.name===name).annotations.readOnlyHint,true);
+  assert.equal((await client.callTool({name,arguments:args})).structuredContent.error.code,'UNSUPPORTED_FEATURE');
+  for(const invalid of [{...args,repairOf:require('node:crypto').randomUUID()},{...args,revision:'stale'},{...args,force:true}]) {
+    assert.equal((await client.callTool({name,arguments:invalid})).structuredContent.error.code,'INVALID_ARGUMENTS');
+  }
+  assert.deepEqual(calls,[]);
+  assert.match(client.getInstructions(),/without asking again/);
+  const current=await connected(t,['amendment-validation']);
+  assert.notEqual((await current.client.callTool({name, arguments:args})).isError,true);
+  assert.deepEqual(current.calls,[{method:'validate_update',args}]);
+});
+
+test('review PDF tools require the correct identity, reject overrides and fail closed on legacy hosts', async t => {
+  const {client, calls} = await connected(t);
+  const tools = (await client.listTools()).tools;
+  const requestId = 'request', revision = 'b'.repeat(64), buildId = require('node:crypto').randomUUID();
+  const start = {requestId, revision};
+  const names = ['rr_generate_pdf', 'rr_get_pdf_build', 'rr_cancel_pdf_build', 'rr_open_pdf_review'];
+  assert.match(client.getInstructions(), /rr_generate_pdf.*rr_get_pdf_build.*rr_open_pdf_review/);
+  for (const name of names) {
+    const tool = tools.find(item => item.name === name);
+    assert.equal(tool.annotations.readOnlyHint, name === 'rr_get_pdf_build');
+    assert.equal(tool.annotations.idempotentHint, name !== 'rr_generate_pdf');
+    const args = name === 'rr_generate_pdf' ? start : {buildId};
+    const old = await client.callTool({name, arguments: args});
+    assert.equal(old.structuredContent.error.code, 'UNSUPPORTED_FEATURE');
+    const invalid = name === 'rr_generate_pdf'
+      ? [{requestId}, {revision}, {...start, revision: 'bad'}, {...start, retryOf: 'invalid'},
+        {...start, buildId}, {...start, force: true}, {...start, command: 'latex'}, {...start, automaticPdfBuilds: 'allowed'}]
+      : [{buildId: 'bad'}, {buildId: buildId + '\n'}, {buildId, requestId}, {buildId, retryOf: buildId}];
+    for (const bad of [{}, {...args, path: 'paper.tex'}, ...invalid]) {
+      const result = await client.callTool({name, arguments: bad});
+      assert.equal(result.structuredContent.error.code, 'INVALID_ARGUMENTS', name);
+    }
+  }
   assert.deepEqual(calls, []);
 });
 

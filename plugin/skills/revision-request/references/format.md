@@ -6,7 +6,7 @@ Each `.rr` file describes revisions to one existing UTF-8 text file. Name it by 
 
 Keep one `.rr` per original file in a workspace. Before proposing changes, check the original's `existingRequestPaths` from `rr_read_target`. When writing directly, check the intended output and the `path` field of existing workspace requests, including requests in other folders or with different filenames. A completed request still counts while its file exists.
 
-If a request already exists, tell the user its path and ask whether to keep it or revise that same request. Wait for their answer before changing anything. If several already exist, list their paths and ask which one to keep. Creating a numbered copy, moving the request aside, overwriting it, or deleting it on your own bypasses this rule.
+Report the existing request path. When the user already chose to revise that request, continue without asking again. Otherwise ask whether to keep or revise it and wait for the answer. If several already exist, list their paths and ask which one to keep. Creating a numbered copy, moving the request aside, overwriting it, or deleting it on your own bypasses this rule.
 
 ## Explain a change
 

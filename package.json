@@ -3,7 +3,7 @@
   "displayName": "Revision Request",
   "icon": "media/logo.png",
   "description": "Review revision requests before modifying your files, and choose whether to accept them.",
-  "version": "1.1.2",
+  "version": "1.1.4",
   "publisher": "kyjung2357",
   "private": true,
   "engines": {
@@ -64,6 +64,7 @@
       }
     ],
     "commands": [
+      {"command": "revisionRequest.manageAutomaticPdfBuilds", "title": "Revision Request: Manage Automatic PDF Builds"},
       {"command": "revisionRequest.manageMcpWorkspaces", "title": "Revision Request: Manage MCP Workspaces"},
       {"command": "revisionRequest.connectToCodex", "title": "Revision Request: Connect to Codex"},
       {"command": "revisionRequest.removeMcpWorkspace", "title": "Revision Request: Remove MCP Workspace"},
@@ -276,6 +277,18 @@
           "default": "unified",
           "scope": "resource",
           "description": "Initial layout for new previews. Each preview keeps its restored or toggled layout until it is closed."
+        },
+        "revisionRequest.acceptAllScope": {
+          "type": "string",
+          "enum": ["ask", "pending", "includeIgnored"],
+          "enumDescriptions": [
+            "Ask whether to include ignored changes when both pending and ignored changes exist.",
+            "Accept only pending changes. Keep ignored changes ignored.",
+            "Include ignored changes when accepting all pending changes in the preview."
+          ],
+          "default": "ask",
+          "scope": "application",
+          "description": "Choose how Accept all handles ignored changes in the request preview. Choose ask to restore the prompt."
         },
         "revisionRequest.acceptShortcut": {
           "type": "string",

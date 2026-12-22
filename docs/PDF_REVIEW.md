@@ -2,6 +2,16 @@
 
 A LaTeX request can be shared as a standalone `.tex.rr.pdf`. The PDF contains rendered removed text in red with strikethrough, added text in blue, and controls for its pending changes. The receiver does not need the original TeX project or Revision Request to read it.
 
+## Automatic builds through MCP
+
+When you ask the Revision Request agent to create or amend a LaTeX proposal, it can build the PDF, check that every pending change has a review control and open the result in VS Code. Ask for just the source preview to skip this step. You can also ask the agent to build a saved request.
+
+The first build in a trusted folder asks permission in VS Code. Allow automatic builds only if you trust the project and proposed LaTeX. This runs [local compilation tools](#generation-requirements) and lets the connected agent read diagnostics, which may include paths and source excerpts. Use **Revision Request: Manage Automatic PDF Builds** to change the folder permission. Accept, Ignore and Undo remain separate.
+
+Automatic builds can replace only a byte-for-byte copy of an untouched export verified by the extension. A returned PDF with annotations or decisions, or a PDF from an older version without a saved fingerprint, is preserved. Review that file before regenerating it manually.
+
+You can stop a build from the request preview or ask the agent to stop it. On failure, the agent can inspect the log itself and make up to three recovery attempts. It can retry a comparison without touching your proposal or correct a clear TeX syntax mistake in a pending change it was authorized to write. A request to build an existing proposal alone gives no editing permission. The agent reports any unresolved error and preserves the manuscript and saved review choices. See the [MCP workflow](MCP.md#build-a-latex-review-pdf).
+
 ## Generate, review, and return
 
 1. Open the original `.tex.rr` in a trusted local VS Code workspace. Save the original and request, then click **Generate PDF from RR**. Confirm **Build PDF** only if you trust the source and proposed LaTeX; generation runs local compilation tools. The extension builds a separate review copy and writes the companion beside the request. Neither the original nor its decisions change.
@@ -55,19 +65,25 @@ Install a LaTeX distribution with **latexdiff**, its Perl runtime, and the proje
 
 EPS figures require an existing `<name>-eps-converted-to.pdf` beside the EPS, at least as recent as the EPS file. If it is missing or older, compile the original document to update the conversion first. The review copy references that PDF directly; generation does not run an EPS converter or enable shell escape.
 
-The generator uses the TeX distribution's fast variant of latexdiff when a compatible diff tool is available. It compares auxiliary files and compiler warnings between passes to determine whether the document needs a third pass.
+The generator uses the TeX distribution's fast variant of latexdiff when a compatible diff tool is available. If the fast tool cannot run diff on Windows, the generator falls back to standard latexdiff. A successful exit still requires a separate check of every review boundary and math group. It compares auxiliary files and compiler warnings between passes to determine whether the document needs a third pass.
 
 The generator rebuilds the bibliography from the review copy when the project's bibliography database is available. When only a compiled bibliography (a `.bbl` file) is supplied, the generator uses it and reports this in the review preview.
 
 The generator copies needed project files into temporary storage, runs [latexdiff](https://github.com/ftilmann/latexdiff) with its locally generated preamble and math-display adjustments, and compiles the review copy. Existing manuscript macros and input paths are not rewritten in the original project. The review preamble does not force-load `hyperref` or `amsmath`, preserving package ordering such as `cleveref`. It uses existing hyperlinks or native LaTeX PDF destinations to locate changes. Shell escape is disabled, best-effort engine file restrictions are requested for the child process, and both sides use the original project’s frozen dependencies. Proposals that introduce file-loading commands, executable TeX primitives, or macro definitions must use source review instead. These checks do not make TeX an operating-system sandbox: existing macros can still execute complex code and read local files. Native file restrictions must not be relied on for confinement. Root directives and literal input dependencies are resolved; complex dynamic input paths or unsupported TeX constructs can prevent generation.
 
-Review markup protects complete citations and references, including starred forms and optional arguments. Deleted fractions keep their math size and baseline. When the comparison contains a complete supported display, theorem, proof, or list block, the renderer preserves that structure instead of passing it through a single text-strikethrough command. It preserves labels and numbering present in the comparison; latexdiff may omit deleted headings, labels, and numbers. These rules are bundled with the extension; no shared `review-macro.tex` is required or modified, and existing manuscript review commands remain intact. If latexdiff splits an environment or math delimiter, generation retries with whole-equation markup and reports the affected change and source line if that is still unsafe.
+Review markup protects complete citations and references, including starred forms and optional arguments. Deleted fractions keep their math size and baseline. When the comparison contains a complete supported display, theorem, proof, or list block, the renderer preserves that structure instead of passing it through a single text-strikethrough command. It preserves labels and numbering present in the comparison; latexdiff may omit deleted headings, labels, and numbers. These rules are bundled with the extension; no shared `review-macro.tex` is required or modified, and existing manuscript review commands remain intact.
 
 Preamble, macro-definition, comment-only and whitespace-only changes need source review. Separate entries that share a physical source line must be merged before PDF generation. Every exported entry must have a verifiable position in the compiled PDF.
 
 ### Labels in deleted passages
 
 If a proposal removes one of two statements with the same label, the review PDF keeps the original key on the surviving statement. The struck-out copy and its references use a separate destination. A standalone equation or a single labeled equation in a deleted passage cited only in deleted text can receive a review-only number such as `(D1)`. This leaves the numbering of the remaining equations unchanged.
+
+### Moving numbered items
+
+For a move submitted as deletion and insertion of complete `\item` blocks in an `enumerate` list, the struck-out items keep their former numbers. Only the surviving and inserted items advance the list counter. A deleted reference to a moved label points to its deleted copy. When two unique label names are swapped, a deleted reference follows the original owner and a live reference uses the proposed key.
+
+Use source preview to double-check partial list commands, custom counter changes and lists generated by macros.
 
 ### Renaming labels
 
@@ -78,6 +94,8 @@ The disposable comparison declares the proposed key once. If a unique old name d
 This rule covers literal keys made from ASCII letters, digits, underscores, periods, colons and hyphens. A fixed optional label type can be preserved. Use source review for label-only additions, removals, computed keys or several simultaneous key changes within one entry.
 
 ### Change boundaries and compiler warnings
+
+If several formulas lose delimiters during comparison, recovery keeps their original change IDs together across retries. A complete equation body can use separate rows for the old and new formulas. For a replacement of every row inside `align*`, this requires a complete expression in each nonempty cell. Partial rows and unsupported commands stay on the normal comparison path.
 
 When a change starts with a recognized display, its PDF destination is placed in the first row of the formula. This keeps a separate change to the preceding sentence from sharing the formula's margin cue.
 
@@ -91,11 +109,11 @@ When an edit changes the number of paired delimiters at the end of an equation o
 
 For a complete deleted display in a supported environment, the renderer preserves the math and removes active `\label` and `\tag` commands from the deleted copy. It uses an unnumbered environment to keep subsequent equation numbers stable. In supported `cases` blocks it strikes each expression and condition separately, keeping alignment tabs and row breaks outside the strikes.
 
-For simple inline formulas with identical surrounding text and for supported displays with matching rows, the renderer compares complete math tokens and arguments. A changed exponent or coefficient can receive its own strike and addition while a common left-hand side appears once. An equivalent change of layout, such as moving an equality to `align*`, can use the proposed layout alone. Unknown commands, complex alignment changes and large formulas fall back to the ordinary comparison. If latexdiff comments out a recognized grouping delimiter or splits a math accent from its argument, the generator retries with whole equations and stops if the result is still unsafe.
+For simple inline formulas with identical surrounding text and for supported displays with matching rows, the renderer compares complete math tokens and arguments. A changed exponent or coefficient can receive its own strike and addition while a common left-hand side appears once. An equivalent change of layout, such as moving an equality to `align*`, can use the proposed layout alone. Unknown commands, complex alignment changes and large formulas fall back to the ordinary comparison. If latexdiff comments out a recognized grouping delimiter or splits a math accent from its argument, the generator first retries with whole equations.
 
 In the disposable comparison copies only, a paragraph starting with `{\color{red}` or `{\color{blue}` and a standalone line containing either color declaration are treated as earlier correction marks. This convention can also suppress deliberate paragraph coloring in the review PDF. Inline `\textcolor`, literal text, and colors inside recognized math, figure and table environments are preserved. When the manuscript loads `hyperref`, the review preamble requests borderless links so link frames do not cover small edits.
 
-The temporary markers and inline delimiters must match in both comparison copies. The generator checks the returned markers and the ordered start and end of every change before compiling. If a whole-equation retry still leaves ambiguous boundaries, the error identifies the change number and source line. Review that entry in the source preview.
+The temporary markers and inline delimiters must match in both comparison copies. The generator checks the returned markers and the ordered start and end of every change before compiling. If the whole-equation comparison still loses a boundary or splits a formula, **Generate PDF from RR** tries up to three recovery strategies in the same build. They isolate supported prose and complete formulas near the affected change in temporary copies. Each change keeps its own control. MCP uses the same strategies through its existing retry limit. Both paths skip previously rejected comparisons. If validation still fails, use the source preview. The log gives the change number and source line when they can be identified.
 
 When TeX reports an overwide display on a line tagged with a verified change, the PDF places the controls farther right on that page. The extra space is capped at ten inches. Check long equations visually, especially if TeX could not associate the overflow with a tagged line.
 
@@ -106,11 +124,11 @@ The preview shows the first warning and lists the rest under **Additional compil
 
 ## Keep the export and source together
 
-If someone amends the proposal through MCP, even just a `reason`, the old PDF belongs to the previous proposal. Resolve any outstanding returned review before changing the proposal. Use **Generate PDF from RR** to export the current version for another review. An MCP amendment neither rebuilds the PDF nor imports saved choices. While a PDF build or confirmation is active, MCP writes can return `BUSY`.
+If someone amends the proposal through MCP, even just a `reason`, the old PDF belongs to the previous proposal. Resolve any outstanding returned review before changing the proposal. Export the current version with **Generate PDF from RR** or ask the agent to build it. The agent runs a separate build after an amendment. Neither action imports saved choices. While a PDF build or confirmation is active, MCP writes can return `BUSY`.
 
 Keep the exporting workspace and original `.rr`. The extension records the exported request, source fingerprint, and entry identities locally. The returned PDF must match that export exactly; modified proposals, later source changes, conflicting local decisions, missing fields, and flattened PDFs cannot authorize application. Ordinary local source tracking does not silently rebase a returned PDF onto a changed original.
 
-**Generate PDF from RR** and **Import review from PDF** remain separate buttons, regardless of which file was edited most recently. Generate rebuilds the PDF from the current pending entries. A successful build replaces the existing companion and its saved choices at the same path. Cancelling the build or a compilation error keeps the previous PDF. Import is disabled when no PDF exists or the workspace is untrusted. Import always checks the latest saved PDF against the local export and source before applying it. A file that arrives or changes during generation is protected, and import errors leave ordinary source review available.
+**Generate PDF from RR** and **Import review from PDF** remain separate buttons, regardless of which file was edited most recently. Generate rebuilds the PDF from the current pending entries. Confirming a replacement in the manual workflow replaces the existing companion and its saved choices once the build succeeds. Automatic builds protect saved review choices. Cancelling the build or a compilation error keeps the previous PDF. Import is disabled when no PDF exists or the workspace is untrusted. Import always checks the latest saved PDF against the local export and source before applying it. A file that arrives or changes during generation is protected, and import errors leave ordinary source review available.
 
 Companion PDFs are limited to 50 MiB. Generation also bounds copied dependencies, compiler output, and execution time. PDF parsing runs in a separate worker with time, heap, decompression, and object-tree limits. PDF scripts are never executed while importing; only the embedded request and field values are read. Export removes inherited scripts, external actions, attachments, and forms before adding the review controls. Internal document links are retained.
 

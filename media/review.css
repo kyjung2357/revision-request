@@ -167,6 +167,50 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .pending-editor-error { color: var(--vscode-errorForeground, #f48771); font-family: var(--vscode-font-family, system-ui, sans-serif); font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; padding: 5px 0; }
 .pending-editor-fallback { border-bottom: 1px solid var(--rr-border); margin-bottom: 8px; }
 
+.accept-scope-dialog {
+  width: min(432px, calc(100% - 24px)); max-width: none; max-height: calc(100% - 24px);
+  margin: auto; padding: 18px; border: 1px solid var(--vscode-editorWidget-border, var(--rr-border));
+  border-radius: 7px; color: var(--rr-fg); background: var(--vscode-editorWidget-background, var(--rr-panel));
+  box-shadow: 0 10px 32px var(--vscode-widget-shadow, rgba(0,0,0,.4));
+}
+.accept-scope-dialog::backdrop { background: rgba(0,0,0,.36); }
+.summary .group-open { height: 24px; padding: 0 6px; font-size: 11px; }
+.review-app:not(.layout-unified) .pane-banner.left > .summary { flex-wrap: wrap; }
+.group-review-dialog[open] { width: min(760px, calc(100% - 24px)); display: flex; flex-direction: column; padding: 16px; }
+.group-filter { flex: none; width: 100%; padding: 6px 8px; margin-bottom: 8px; color: var(--vscode-input-foreground, var(--rr-fg)); background: var(--vscode-input-background, var(--rr-bg)); border: 1px solid var(--rr-border); border-radius: 3px; font: inherit; }
+.group-filter:focus { outline: 1px solid var(--rr-focus); }
+.group-list, .group-preview { min-height: 0; max-height: 60vh; overflow: auto; overscroll-behavior: contain; background: var(--rr-bg); border: 1px solid var(--rr-border); border-radius: 4px; }
+.group-option:not([hidden]) { display: flex; gap: 7px; align-items: flex-start; padding: 9px; cursor: pointer; }
+.group-option + .group-option, .group-change { border-top: 1px solid var(--rr-border); }
+.group-option:hover { background: var(--rr-hover); }
+.group-option:has(:checked) { background: color-mix(in srgb, var(--rr-focus) 12%, transparent); }
+.group-option:has(:disabled) { opacity: .65; cursor: default; }
+.group-description { display: grid; min-width: 0; width: 100%; gap: 2px; }
+.group-description > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-description span { color: var(--rr-muted); }
+.group-description code, .group-preview pre { font-family: var(--vscode-editor-font-family, monospace); }
+.group-removed { color: var(--rr-red); }
+.group-added { color: var(--rr-green); }
+.group-removed::before { content: '− '; }
+.group-added::before { content: '+ '; }
+.group-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 0; }
+.group-change, .group-result, .group-list p { padding: 10px; }
+.group-result summary { color: var(--vscode-textLink-foreground, #3794ff); cursor: pointer; }
+.group-actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; margin-top: 12px; flex-wrap: wrap; }
+.group-actions > :first-child { margin-right: auto; }
+.group-undo { flex: none; margin-left: auto; }
+
+.accept-scope-dialog h2 { font-size: 15px; font-weight: 600; }
+.accept-scope-dialog p { margin: 5px 0 14px; color: var(--rr-muted); }
+.accept-scope-dialog .completion-remember { width: fit-content; font-size: 12px; }
+.accept-scope-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 7px; margin-top: 18px; }
+.accept-scope-actions .button { padding: 5px 10px; }
+.accept-scope-actions .button-ghost { margin-right: auto; }
+@media (max-width: 420px) {
+  .accept-scope-actions { flex-direction: column-reverse; align-items: stretch; }
+  .accept-scope-actions .button-ghost { margin-right: 0; }
+}
+
 .completion-overlay { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(0, 0, 0, .3); }
 .completion-dialog { width: min(510px, 100%); padding: 14px 16px 16px; border: 1px solid var(--vscode-editorWidget-border, var(--rr-border)); border-radius: 5px; background: var(--vscode-editorWidget-background, var(--rr-panel)); box-shadow: 0 6px 24px var(--vscode-widget-shadow, rgba(0,0,0,.4)); }
 .completion-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -196,7 +240,7 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .change-scrollbar-marker { position: absolute; z-index: 2; width: 50%; min-height: 3px; cursor: pointer; }
 .change-scrollbar-marker.removed { left: 0; background: var(--rr-red); }
 .change-scrollbar-marker.added { right: 0; background: var(--rr-green); }
-.change-scrollbar-marker.resolved { left: 0; right: 0; width: 100%; }
+.change-scrollbar-marker.resolved:not(.shared) { left: 0; right: 0; width: 100%; }
 .change-scrollbar-marker:hover { filter: brightness(1.35); }
 
 .why-unavailable, .why-unavailable:disabled { color: transparent; background: transparent; border-color: transparent; opacity: 1; pointer-events: none; }
@@ -417,7 +461,7 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 }
 .rr-find-field > svg { color: var(--rr-muted); }
 .rr-find-field:focus-within > svg { color: var(--find-accent); }
-#rr-find-input {
+.rr-find-input {
   flex: 1;
   width: 0;
   min-width: 0;
@@ -430,7 +474,7 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
   outline: none;
   background: transparent;
 }
-#rr-find-input::placeholder { color: var(--vscode-input-placeholderForeground, var(--rr-muted)); }
+.rr-find-input::placeholder { color: var(--vscode-input-placeholderForeground, var(--rr-muted)); }
 .rr-find-button {
   display: grid;
   place-items: center;
@@ -483,6 +527,41 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 @media (prefers-reduced-motion: no-preference) {
   .rr-find-button { transition: color 80ms, background-color 80ms, border-color 80ms; }
 }
+#rr-find-toggle { flex-basis: 20px; color: var(--rr-muted); }
+#rr-find-toggle[aria-expanded=true] svg { transform: rotate(90deg); }
+.rr-find:has(.rr-replace-row:not([hidden])) { flex-wrap: wrap; }
+.rr-replace-row:not([hidden]) {
+  display: flex;
+  flex: 0 0 calc(100% - 23px);
+  margin-left: auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.rr-replace-row .rr-find-button {
+  flex: 0 0 auto;
+  height: 28px;
+  padding-inline: 9px;
+  font-size: 12px;
+  border: 1px solid var(--find-border);
+  background: var(--vscode-button-secondaryBackground, var(--rr-hover));
+  color: var(--vscode-button-secondaryForeground, var(--rr-fg));
+}
+.rr-replace-row .rr-find-button:hover:enabled {
+  background: var(--vscode-button-secondaryHoverBackground, color-mix(in srgb, var(--rr-focus) 23%, var(--find-surface)));
+}
+.rr-replace-note {
+  flex: 0 0 100%;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--rr-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rr-replace-note.error { color: var(--find-error); }
+.rr-find #rr-find-rr:disabled { opacity: .85; }
+#app.rr-replacing { padding-top: 64px; }
 #rr-find-close { position: relative; margin-left: 7px; }
 #rr-find-close::before { content: ""; position: absolute; left: -6px; height: 16px; border-left: 1px solid var(--find-border); }
 .rr-finding .code-side.context .code-source.rr-find-active { opacity: 1; }
@@ -497,20 +576,24 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 }
 @media (max-width: 680px) {
   #app.rr-finding { padding-top: 52px; }
+  #app.rr-replacing { padding-top: 110px; }
   .rr-find { top: 6px; right: 8px; width: min(442px, calc(100vw - 16px)); }
 }
 @media (max-width: 420px) {
   .rr-find { gap: 1px; padding: 4px; }
   .rr-find-count { min-width: 48px; font-size: 11px; padding-inline: 3px; }
   .rr-find-field { padding-left: 4px; }
+  .rr-replace-row:not([hidden]) { flex-basis: calc(100% - 21px); }
+  .rr-replace-row .rr-find-button { padding-inline: 6px; }
   .rr-find-field > svg { display: none; }
   .rr-find-button { flex-basis: 24px; }
 }
-@media (max-width: 320px) {
+@media (max-width: 340px) {
   .rr-find { flex-wrap: wrap; justify-content: flex-end; gap: 2px; }
-  .rr-find-field { flex: 0 0 100%; }
+  .rr-find > .rr-find-field { flex: 1 0 calc(100% - 24px); }
   .rr-find-count { margin-right: auto; }
   #app.rr-finding { padding-top: 78px; }
+  #app.rr-replacing { padding-top: 136px; }
 }
 @media (forced-colors: active) {
   .rr-find-button[aria-pressed=true], .rr-find-field:focus-within { outline: 1px solid Highlight; }

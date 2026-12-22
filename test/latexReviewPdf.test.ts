@@ -246,6 +246,105 @@ test('literal label renames keep one guarded review entry and preserve the surro
   }
 });
 
+function reorderedList() {
+  const moved = [
+    '\\item\\label{part:move} First item.', '\\begin{displaymath} x=1 \\end{displaymath}',
+    '\\begin{enumerate}', '\\item\\label{nested:move} Inner.', '\\end{enumerate}',
+    '\\item\\label{part:second} Second item.', ''
+  ].join('\n');
+  const last = '\\item\\label{part:last} Last item.\n';
+  const cited = 'See \\cref{part:move,part:second} and \\ref{nested:move}.\n';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath,enumitem,hyperref,cleveref}', '\\begin{document}',
+    '\\begin{enumerate}[label=(\\alph*),start=3]', moved + '\\item\\label{part:keep} Keep this.',
+    last + '\\end{enumerate}', cited + 'Still here.', 'Live \\ref{part:move}.', '\\end{document}', ''].join('\n');
+  const at = source.indexOf(last);
+  const entries = [entry(source, moved, '', 'remove'), {id:'insert',start:at,end:at,before:'',after:moved},
+    entry(source,cited,'','removeRef')].map((item,index) => ({...item,index}));
+  return {source, entries};
+}
+
+test('enumerate moves protect complete items and their private references, never partial environments', () => {
+  const {source, entries} = reorderedList();
+  const compare = (changes: PdfReviewSourceEntry[]) => {
+    const prepared = prepareLatexdiffComparison(prepareReviewSources(source, changes), changes);
+    return prepared.restore(prepared.before);
+  };
+  const restored = compare(entries);
+  assert.match(restored.text, /\\RRpdfdeleteditems\{0\}\{\\DIFdel\{\\item/);
+  assert.match(restored.text, /\\RRadd\{\\item\\label\{part:move\}/);
+  assert.equal(restored.labels?.get('part:move'), 'rrdeleted:part:move');
+  assert.equal(restored.labels?.get('nested:move'), 'rrdeleted:nested:move');
+  assert.equal(restored.labels?.size, 3);
+  const partial = entry(source, entries[0].before.split('\\end{enumerate}')[0], '', 'split');
+  assert.doesNotMatch(compare([partial]).text, /\\RRpdfdeleteditems/);
+  const earlier = entries[0].start, last = '\\item\\label{part:last} Last item.\n';
+  const reversed = compare([{id:'up',index:0,start:earlier,end:earlier,before:'',after:last},
+    {...entry(source,last,'','down'),index:1}]);
+  assert.match(reversed.text, /\\RRpdfdeleteditems\{-1\}/);
+});
+
+test('real PDF keeps live enumerate numbers, old references and separate destinations after a move',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const {source, entries} = reorderedList();
+    const dir = await checkCompiledFixture(source, entries);
+    const aux = await fs.readFile(path.join(dir,'review.aux'),'utf8');
+    const destinations = new Set<string>();
+    for (const [key,num] of [['rrdeleted:part:move','c'],['rrdeleted:part:second','d'],
+      ['part:keep','c'],['part:move','d'],['part:second','e'],['part:last','f']]) {
+      const label = aux.split('\n').filter(line => line.startsWith('\\newlabel{'+key+'}'));
+      assert.equal(label.length, 1, key);
+      assert.ok(label[0].includes('('+num+')'), label[0]);
+      assert.ok(aux.split('\n').some(line => line.startsWith('\\newlabel{'+key+'@cref}') && line.includes('('+num+')')),key);
+      const link = /\{(Item[^{}]*)\}/.exec(label[0])?.[1];
+      assert.ok(link && !destinations.has(link), label[0]);
+      destinations.add(link);
+    }
+    const tex = await fs.readFile(path.join(dir,'review.tex'),'utf8');
+    assert.ok(tex.includes('\\cref{rrdeleted:part:move,rrdeleted:part:second}'));
+    assert.ok(tex.includes('\\ref{rrdeleted:nested:move}'));
+    assert.ok(tex.includes('Live \\ref{part:move}'));
+    assert.doesNotMatch(await fs.readFile(path.join(dir,'review.log'),'utf8'), /undefined references|multiply.defined|duplicate ignored/);
+  });
+
+test('moving a nested item earlier does not consume a live item or equation number',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const moved = '\\item\\label{inner:move} Last.\n\\begin{equation}\\label{eq:move}x=1\\end{equation}\n';
+    const source = ['\\documentclass{article}', '\\usepackage{amsmath,enumitem,hyperref,cleveref}', '\\begin{document}',
+      '\\begin{enumerate}', '\\item Outer.', '\\begin{enumerate}[label=(\\alph*),ref=(\\alph*)]',
+      '\\item\\label{inner:keep} First.', moved + '\\end{enumerate}', '\\item\\label{outer:keep} Next.',
+      '\\end{enumerate}', '\\begin{equation}\\label{eq:keep}x=2\\end{equation}', '\\end{document}', ''].join('\n');
+    const at = source.indexOf('\\item\\label{inner:keep}');
+    const entries = [{id:'insert',index:0,start:at,end:at,before:'',after:moved}, {...entry(source,moved,'','remove'),index:1}];
+    const dir = await checkCompiledFixture(source, entries);
+    const aux = await fs.readFile(path.join(dir,'review.aux'),'utf8');
+    for (const [key, value] of [['inner:move','(a)'],['inner:keep','(b)'],['rrdeleted:inner:move','(b)'],
+      ['outer:keep','2'],['eq:move','1'],['rrdeleted:eq:move','D1'],['eq:keep','2']]) {
+      const line = aux.split('\n').find(row => row.startsWith('\\newlabel{'+key+'}'));
+      // enumitem can wrap a custom reference format in an extra group.
+      const number = line?.slice(line.indexOf('}{{') + 3).split('}')[0].replace(/^\{+/, '');
+      assert.equal(number, value, key);
+    }
+    assert.doesNotMatch(await fs.readFile(path.join(dir,'review.log'),'utf8'), /undefined references|multiply.defined|duplicate ignored/);
+  });
+
+test('deleted references follow the original owners of swapped list keys', async () => {
+  const source = ['\\documentclass{article}', '\\begin{document}', '\\begin{enumerate}',
+    '\\item \\label{first} Alpha.', '\\item \\label{second} Beta.', '\\end{enumerate}',
+    'Old reference \\ref{first}.', 'Live reference \\ref{first}.', '\\end{document}', ''].join('\n');
+  const entries = [entry(source,'first','second','one'),entry(source,'second','first','two'),
+    entry(source,'Old reference \\ref{first}.\n','','old')].map((item,index) => ({...item,index}));
+  const prepared = prepareLatexdiffComparison(prepareReviewSources(source,entries),entries);
+  const restored = prepared.restore(prepared.before);
+  assert.equal(restored.labels?.get('first'),'second');
+  assert.equal(restored.labels?.get('second'),'first');
+  if (process.env.RR_TEST_LATEX === '1') {
+    const dir = await checkCompiledFixture(source, entries);
+    const tex = await fs.readFile(path.join(dir,'review.tex'),'utf8');
+    assert.match(tex, /\\DIFdel\{Old reference \\ref\{second\}/);
+    assert.ok(tex.includes('Live reference \\ref{first}'));
+  }
+});
+
 test('a reused key keeps its own reference number after consecutive label renames', () => {
   const source = '\\begin{document}\n\\label{a}\n\\label{b}\n\\end{document}';
   const edits = [entry(source, '\\label{a}', '\\label{b}', 'x'),
@@ -287,14 +386,14 @@ test('real LaTeX review keeps aligned cells valid and marks every pending block'
   await fs.writeFile(path.join(root,'last-pdf-path.txt'),path.join(workspace,'.codex-review-output','review.pdf'));
 });
 
-async function checkCompiledFixture(source: string, entries: PdfReviewSourceEntry[], expectedError?: RegExp) {
+async function checkCompiledFixture(source: string, entries: PdfReviewSourceEntry[], expectedError?: RegExp, recoveryAttempt?: number, recoveryEntry?: number) {
   const base = path.resolve('.codex-test-latex-review');
   await fs.mkdir(base, {recursive: true});
   const workspace = await fs.mkdtemp(path.join(base, 'boundary-'));
   const target = path.join(workspace, 'paper.tex');
   await fs.writeFile(target, source);
   const outputDirectory = path.join(workspace, '.codex-review-output');
-  const build = generateLatexReviewPdf({workspaceRoot: workspace, targetPath: target, source, entries, outputDirectory});
+  const build = generateLatexReviewPdf({workspaceRoot: workspace, targetPath: target, source, entries, outputDirectory, recoveryAttempt, recoveryEntry});
   if (expectedError) {
     await assert.rejects(build, expectedError);
     await assert.rejects(fs.access(path.join(outputDirectory, 'review.pdf')), {code: 'ENOENT'});
@@ -1246,6 +1345,247 @@ test('deleted display passages leave ambiguous fragments and active equation ref
   }
 });
 
+test('MCP comparison recovery protects only matching unchanged contexts and preserves ordered guards', async () => {
+  const group = '{' + 'Shorter braced context. '.repeat(60) + '}';
+  const paragraph = 'Ordinary repeated words. '.repeat(100);
+  const source = ['\\documentclass{article}', '\\begin{document}', 'Introduction.', '', group, '',
+    paragraph, '', 'Conclusion.', '\\end{document}', ''].join('\n');
+  const entries = [entry(source, 'Introduction.', 'Overview.', 'first'),
+    {...entry(source, 'Conclusion.', 'Summary.', 'last'), index: 1}];
+  const marked = prepareReviewSources(source, entries);
+  assert.equal(prepareLatexdiffComparison(marked, entries).before, marked.before);
+  const first = prepareLatexdiffComparison(marked, entries, 1);
+  assert.ok(first.before.includes(paragraph) && !first.before.includes(group));
+  const second = prepareLatexdiffComparison(marked, entries, 2);
+  assert.equal(second.before, second.after);
+  assert.doesNotMatch(second.before, /Shorter braced context|Ordinary repeated words|Introduction/);
+  const restored = second.restore(second.before);
+  assert.equal(restored.misplaced, undefined);
+  assert.ok(restored.text.includes(group) && restored.text.includes(paragraph));
+  assert.ok(restored.text.includes('\\DIFdel{Introduction.} \\RRadd{Overview.}'));
+  for (const token of ['\\RRpdfguard{context0}', '\\RRpdfguard{context1}', '\\RRpdfanchor{first}', '\\RRpdfend{last}']) {
+    assert.ok(second.before.includes(token));
+    for (const broken of ['', '%' + token, token + token]) assert.ok(second.restore(second.before.replace(token, broken)).misplaced);
+  }
+  for (const edit of ['Ordinary repeated words.', 'Shorter braced context.', '\\input{extra}']) {
+    const changed = prepareLatexdiffComparison({...marked, after: marked.after.replace('Ordinary repeated words.', edit + 'Different.')}, entries, 3);
+    assert.ok(changed.after.includes('Different.'));
+    assert.ok(changed.before.includes(paragraph));
+  }
+  assert.throws(() => prepareLatexdiffComparison(marked, entries, 4), /Invalid PDF/);
+  if (process.env.RR_TEST_LATEX !== '1') return;
+  const dir = await checkCompiledFixture(source, entries, undefined, 2);
+  const tex = await fs.readFile(path.join(dir, 'review.tex'), 'utf8');
+  assert.equal(tex.split(group).length - 1, 1);
+  assert.equal(tex.split(paragraph).length - 1, 1);
+  assert.doesNotMatch(tex, /\\RRpdfguard/);
+});
+
+test('MCP comparison recovery leaves incomplete math, macro arguments, restricted commands and labels visible to validation', () => {
+  const compare = (from: string, to: string, prefix = '', suffix = '', recovery = 3) => {
+    const source = ['\\documentclass{article}', '\\begin{document}', prefix, from, suffix, '\\end{document}'].join('\n');
+    const entries = [entry(source, from, to)];
+    return prepareLatexdiffComparison(prepareReviewSources(source, entries), entries, recovery);
+  };
+  for (const [old, next, prefix, suffix] of [
+    ['Old sentence.', 'New sentence.', '\\emph{', '}'],
+    ['Old sentence.', 'New sentence.', '\\begin{align}', '\\end{align}'],
+    ['Old $x$ here.', 'Replacement $y.'],
+    ['Old $x$ here.', 'Replacement $\\frac{y}$.'],
+    ['Old sentence.', 'New \\unknown{command}.'],
+    ['Old sentence.', 'New sentence. % trailing'],
+    ['\\begin{equation}\\label{a}x=1\\end{equation}', '\\begin{equation}\\label{b}x=2\\end{equation}'],
+    ['\\begin{equation}x=1\\end{equation}', '\\begin{equation}\\frac{1}\\end{equation}'],
+  ]) {
+    const diff = compare(old, next, prefix, suffix);
+    assert.ok(diff.before.includes(old) && diff.after.includes(next), next);
+  }
+  assert.throws(() => compare('Old sentence.', '\\input{extra}'), /file access/);
+  const old = 'Write $x$ here.', next = 'The point $\\frac{u}{v}$ is valid.';
+  const first = compare(old, next, '', '', 1);
+  assert.ok(first.before.includes(old));
+  const second = compare(old, next, '', '', 2);
+  assert.equal(second.before, second.after);
+  assert.ok(second.restore(second.after).text.includes('\\DIFdel{' + old + '} \\RRadd{' + next + '}'));
+  const common = compare('Let $a + b$ be positive.', 'Let $c + b$ stay positive.');
+  assert.ok(common.restore(common.after).text.includes('Let \\DIFdel{$a + b$ be} \\RRadd{$c + b$ stay} positive.'));
+});
+
+test('MCP comparison recovery preserves supported inline math and the equation label in a real PDF',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const old = 'Write $x$ here.', next = 'The point $\\frac{u}{v}$ is valid.';
+  const formula = '\\begin{equation}\\label{eq:test}x=1\\end{equation}';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}', old, formula,
+    'See \\eqref{eq:test}.', '\\end{document}', ''].join('\n');
+  const entries = [entry(source, old, next, 'prose'), {...entry(source, 'x=1', 'x=2', 'formula'), index: 1}];
+  const dir = await checkCompiledFixture(source, entries, undefined, 3);
+  const tex = await fs.readFile(path.join(dir, 'review.tex'), 'utf8');
+  assert.ok(tex.includes('\\DIFdel{' + old + '} \\RRadd{' + next + '}'));
+  assert.match(tex, /\\RRdelblock\{\\begin\{displaymath\}\\RRpdfplacedestination\s+x=1\\end\{displaymath\}/);
+  assert.ok(tex.includes('\\RRadd{' + formula.replace('x=1', 'x=2') + '\n}'));
+  assert.equal(tex.split('\\label{eq:test}').length - 1, 1);
+  assert.ok((await fs.readFile(path.join(dir, 'review.aux'), 'utf8')).includes('\\newlabel{eq:test}{{1}'));
+});
+
+function nearbyMathChanges() {
+  const prose = 'Earlier $x$ is positive.';
+  const deleted = '\\begin{displaymath}\na=b-c\n\\end{displaymath}\n';
+  const added = '\\begin{equation}\\label{eq:added}\n\\left(\\frac{x}{y}\\right)=z\n\\end{equation}\n';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath,xcolor}', '\\begin{document}',
+    'Far introduction.', 'Unchanged text. '.repeat(40), '{\\color{red}', prose, deleted.trimEnd(),
+    'Following $x$ remains.', '}', '\\begin{equation}\\label{eq:old}', 'a=2', '\\end{equation}',
+    'End of example.', '\\end{document}', ''].join('\n');
+  const at = source.indexOf('Following');
+  const entries = [
+    entry(source, 'Far introduction.', 'Updated introduction.', 'far'),
+    entry(source, prose, 'Now $y$ is negative.', 'prose'),
+    entry(source, deleted, '', 'removed'),
+    {id:'added', start:at, end:at, before:'', after:added},
+    entry(source, 'Following $x$ remains.', 'Following $x$ changes.', 'following'),
+    entry(source, '\\label{eq:old}', '\\label{eq:new}', 'label')
+  ].map((change, i) => ({...change, index: 2 * i + 1}));
+  return {source, entries, added};
+}
+
+test('targeted comparison recovery isolates neighboring math and ink without merging decisions', () => {
+  const {source, entries, added} = nearbyMathChanges();
+  const marked = prepareReviewSources(source, entries);
+  const target = entries[3].index;
+  const first = prepareLatexdiffComparison(marked, entries, 1, target);
+  assert.ok(first.after.includes('Now $y$') && !first.after.includes(added));
+  const retry = prepareLatexdiffComparison(marked, entries, 3, target);
+  assert.ok(retry.before.includes('Far introduction.') && retry.after.includes('Updated introduction.'));
+  assert.ok(!retry.after.includes('Now $y$') && !retry.before.includes('a=b-c'));
+  assert.ok(retry.labelEntries.has(5));
+  const {text, misplaced} = retry.restore(retry.after);
+  assert.equal(misplaced, undefined);
+  assert.deepEqual([...text.matchAll(/\\RRpdf(anchor|end)\{([\w-]+)\}/g)].map(m => m[1]+':'+m[2]),
+    entries.flatMap(e => ['anchor:'+e.id, 'end:'+e.id]));
+  assert.ok(text.includes('\\DIFdel{Earlier $x$ is positive.} \\RRadd{Now $y$ is negative.}'));
+  assert.ok(text.includes('\\RRadd{' + added + '}'));
+  assert.match(text, /\\DIFdel\{\\begin\{displaymath\}\s*a=b-c/);
+  assert.ok(text.includes('\\label{eq:new}') && !text.includes('\\label{eq:old}'));
+  const token = '\\RRpdfguard{block3}';
+  assert.ok(retry.after.includes(token));
+  for (const replacement of ['', '%' + token, token + token, '\\RRpdfguard{block1}',
+    '\\DIFdel{' + token + '}', '\\DIFaddbegin ' + token + '\\DIFaddend ', '$' + token + '$']) {
+    assert.equal(retry.restore(retry.after.replace(token, replacement)).misplaced?.id, 'added');
+  }
+  assert.throws(() => prepareLatexdiffComparison(marked, entries, 2, 4), /no longer pending/);
+});
+
+test('recovery retains separate failed display bodies and never swallows a partial argument', () => {
+  const one = '\\frac{x+y}{2} = \\left(z-\\frac12\\right)(x-y).';
+  const two = '\\left\\|x\\right\\|^2 + \\left\\|y\\right\\|^2 = 1.';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+    '\\begin{displaymath}', one, '\\end{displaymath}', 'Unchanged text. '.repeat(45),
+    '\\begin{equation}', two, '\\end{equation}', '\\end{document}', ''].join('\n');
+  const entries = [{...entry(source,one,'\\left(a-\\frac12\\right)b = c.','earlier'),index:6},
+    {...entry(source,two,'\\left\\|a\\right\\|^2 = \\left\\|b\\right\\|^2.','later'),index:16}];
+  const marked = prepareReviewSources(source, entries);
+  const first = prepareLatexdiffComparison(marked, entries, 1, 6);
+  assert.ok(!first.before.includes(one) && first.before.includes(two));
+  const second = prepareLatexdiffComparison(marked, entries, 2, 16, [6]);
+  assert.equal(second.before, second.after);
+  const restored = second.restore(second.after);
+  assert.equal(restored.misplaced, undefined);
+  for (const change of entries) {
+    assert.ok(restored.text.includes('\\RRdelmath{' + change.before + '}'));
+    assert.ok(restored.text.includes('\\RRadd{' + change.after + '}'));
+  }
+  for (const invalid of ['\\frac{a}', '\\left(a', 'x&y', '\\unknown{a}', '\\label{other}x', 'x^']) {
+    const partial = prepareLatexdiffComparison({...marked,after:marked.after.replace(entries[0].after,invalid)}, entries, 1, 6);
+    assert.ok(partial.after.includes(invalid));
+  }
+});
+
+test('recovery protects the entire body of a changed align* only when every cell is complete', async () => {
+  const old = 'x&=\\left(\\frac{u}{v}\\right)^2\\\\\ny&=z\n';
+  const next = 'x&=\\frac12\\\\\ny&=2z\n';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}', 'Before.',
+    '\\begin{align*}', old + '\\end{align*}', 'After.', '\\end{document}', ''].join('\n');
+  const entries = [entry(source,old,next,'rows')];
+  const marked = prepareReviewSources(source,entries);
+  const restored = prepareLatexdiffComparison(marked,entries,1,0);
+  assert.equal(restored.before, restored.after);
+  const result = restored.restore(restored.after);
+  assert.equal(result.misplaced, undefined);
+  assert.ok(result.text.includes('\\DIFdel{\\begin{align*}\n' + old + '\\end{align*}}'));
+  assert.ok(result.text.includes('\\RRadd{\\begin{align*}\n' + next + '\\end{align*}}'));
+  for (const invalid of ['x&=\\frac{a}\n','x&=\\left(3\\\\y&=v\\right)\n','x&=y\\label{unsafe}\n']) {
+    const broken = prepareLatexdiffComparison({...marked,after:marked.after.replace(next,invalid)},entries,1,0);
+    assert.ok(broken.after.includes(invalid));
+  }
+  const partial = entry(source,'y&=z','y&=2z','row');
+  const single = prepareLatexdiffComparison(prepareReviewSources(source,[partial]),[partial],1,0);
+  assert.ok(single.before.includes(old.trim().split('\n')[0]) && single.after.includes(partial.after));
+  if (process.env.RR_TEST_LATEX === '1') await checkCompiledFixture(source,entries,undefined,1,0);
+});
+
+test('targeted comparison recovery protects only complete bracketed displays', async () => {
+  const removed = '\\[a=b\\]\n', added = '\\[c=d\\]\n';
+  const source = ['\\documentclass{article}', '\\begin{document}', 'Before.', removed.trimEnd(),
+    'After.', '\\end{document}', ''].join('\n');
+  const at = source.indexOf('After.');
+  const entries = [entry(source, removed, '', 'deleted'), {id:'new', index:1, start:at, end:at, before:'', after:added}];
+  const marked = prepareReviewSources(source, entries);
+  const retry = prepareLatexdiffComparison(marked, entries, 2, 1);
+  assert.equal(retry.before, retry.after);
+  const {text, misplaced} = retry.restore(retry.after);
+  assert.equal(misplaced, undefined);
+  assert.ok(text.includes('\\DIFdel{' + removed + '}') && text.includes('\\RRadd{' + added + '}'));
+  const partial = prepareLatexdiffComparison({...marked, after:marked.after.replace(added, '\\[c=d\n')}, entries, 2, 1);
+  assert.ok(partial.after.includes('\\[c=d'));
+  if (process.env.RR_TEST_LATEX === '1') await checkCompiledFixture(source, entries, undefined, 2, 1);
+});
+
+test('targeted comparison recovery compiles adjacent colored prose, removed and inserted displays and a renamed label',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const {source, entries} = nearbyMathChanges();
+  const dir = await checkCompiledFixture(source, entries, undefined, 3, entries[3].index);
+  const tex = await fs.readFile(path.join(dir, 'review.tex'), 'utf8');
+  const body = tex.slice(tex.indexOf('\\begin{document}'));
+  assert.ok(body.includes('a=b-c') && body.includes('\\left(\\frac{x}{y}\\right)=z'));
+  assert.ok(body.includes('Earlier $x$') && body.includes('Now $y$'));
+  assert.ok(!body.includes('\\RRpdfguard'));
+  const aux = await fs.readFile(path.join(dir, 'review.aux'), 'utf8');
+  assert.ok(aux.includes('\\newlabel{eq:added}{{1}') && aux.includes('\\newlabel{eq:new}{{2}'));
+});
+
+test('MCP comparison recovery reports compiler errors at a unique changed line only', async t => {
+  const input = await temporaryBuild(t);
+  const proc = require('node:child_process') as typeof import('node:child_process'), spawn = proc.spawn;
+  const logs: string[] = [];
+  let location = '\\RRadd{New}';
+  t.mock.method(proc, 'spawn', ((command: string, args: string[], options: import('node:child_process').SpawnOptions) => {
+    if (/latexdiff/.test(command)) {
+      assert.ok(args.includes('--math-markup=coarse'));
+      return spawn(process.execPath, ['-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', args.at(-1)!], options);
+    }
+    if (args.includes('--version')) return spawn(process.execPath, ['--version'], options);
+    return spawn(process.execPath, ['-e',
+      'const lines=require("fs").readFileSync("review.tex","utf8").split("\\n");' +
+      'const line=lines.findIndex(v=>v.includes(process.argv[1]))+1;' +
+      'console.error("review.tex:"+line+": Undefined control sequence.");process.exitCode=1;', location], options);
+  }) as typeof proc.spawn);
+  const compile = (suffix: string) => generateLatexReviewPdf({...input, outputDirectory: input.outputDirectory + suffix,
+    recoveryAttempt: 1}, undefined, undefined, line => logs.push(line));
+  await assert.rejects(compile('target'), /change 1 at source line 4.*Undefined control sequence/);
+  assert.match(logs.join('\n'), /\[recovery 1\]/);
+  location = '\\RRpdfend{change_one}';
+  await assert.rejects(compile('crossing'), (error: Error) => {
+    assert.match(error.message, /Undefined control sequence/);
+    assert.doesNotMatch(error.message, /change 1 at source line/);
+    return true;
+  });
+  location = 'a&=b+c';
+  await assert.rejects(compile('unrelated'), (error: Error) => {
+    assert.match(error.message, /Undefined control sequence/);
+    assert.doesNotMatch(error.message, /change 1 at source line/);
+    return true;
+  });
+});
+
 test('ambiguous cross-entry prose moves identify the source line and produce no review PDF',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
   const moved = 'The uniform approximation controls every coefficient in the expansion '
@@ -1256,6 +1596,12 @@ test('ambiguous cross-entry prose moves identify the source line and produce no 
     entry(source, 'Middle bound.', 'The estimate follows.', 'middle'),
     entry(source, moved + '.\n', '', 'removed')].map((change, index) => ({...change, index}));
   await checkCompiledFixture(source, entries, /change 1 at source line 3/i);
+  const dir = await checkCompiledFixture(source, entries, undefined, 1);
+  const tex = await fs.readFile(path.join(dir, 'review.tex'), 'utf8');
+  assert.ok(tex.includes('\\DIFdel{First bound.} \\RRadd{' + moved + '.}'));
+  assert.ok(tex.includes('\\DIFdel{Middle bound.} \\RRadd{The estimate follows.}'));
+  assert.ok(tex.includes('\\DIFdel{' + moved + '.}'));
+  assert.doesNotMatch(tex, /\\RRpdfguard/);
 });
 
 test('real PDF can delete an equation with a subscript and superscript on continuation lines',
@@ -1620,6 +1966,51 @@ async function temporaryBuild(t: import('node:test').TestContext) {
   return {workspaceRoot,targetPath,source:article,entries:[entry(article,'Old paragraph','New paragraph')],
     outputDirectory:path.join(workspaceRoot,'.codex-output')};
 }
+
+test('manual comparison recovery distinguishes missing diff, a split formula and a lost boundary', async t => {
+  const input = await temporaryBuild(t);
+  const proc = require('node:child_process') as typeof import('node:child_process'), spawn = proc.spawn;
+  const log: string[] = [], modes: string[] = [];
+  const id = input.entries[0].id, doc = await PDFDocument.create(), page = doc.addPage();
+  doc.catalog.set(PDFName.of('Names'), doc.context.obj({Dests: {Names: [
+    PDFString.of('rrreview.' + id), [page.ref, PDFName.of('XYZ'), 22, 530, null]]}}));
+  const pdf = await doc.save();
+  let failures = 2;
+  t.mock.method(proc, 'spawn', ((command: string, args: string[], options: import('node:child_process').SpawnOptions) => {
+    if (/latexdiff-fast/.test(command)) {
+      modes.push('fast');
+      return spawn(process.execPath, ['-e', 'console.error("diff is not recognized");process.exitCode=1'], options);
+    }
+    if (command === 'latexdiff') {
+      modes.push(args.includes('--math-markup=fine') ? 'fine' : 'coarse');
+      let output: string = require('fs').readFileSync(args.at(-1), 'utf8');
+      if (failures-- > 0) output = modes.length === 2 ?
+        output.replace('New paragraph', '\\DIFdel{\\begin{equation}}') : output.replace(/\\RRpdf(?:end|guard)\{(?:change_one|block0)\}/, '');
+      return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', output], options);
+    }
+    assert.equal(command, 'pdflatex');
+    if (!args.includes('--version')) require('fs').writeFileSync(path.join(String(options.cwd), 'review.pdf'), pdf);
+    return spawn(process.execPath, ['--version'], options);
+  }) as typeof proc.spawn);
+  const failedComparisons = new Map<string, number[]>();
+  const build = (name: string) => generateLatexReviewPdf({...input, autoRecover: true, failedComparisons,
+    outputDirectory: input.outputDirectory + name}, undefined, undefined, text => log.push(text));
+  assert.deepEqual((await build('ok')).anchors.map(a => a.entryId), [id]);
+  assert.deepEqual(modes, ['fast','fine','coarse','coarse']);
+  assert.match(log.join('\n'), /diff is not recognized[\s\S]*Fast comparison failed[\s\S]*\[fine\].*split a LaTeX.*change 1 at source line 4[\s\S]*\[coarse\].*review boundaries.*change 1 at source line 4[\s\S]*\[recovery 1\]/);
+  const tex = await fs.readFile(path.join(input.outputDirectory + 'ok', 'review.tex'), 'utf8');
+  assert.ok(tex.includes('\\DIFdel{Old} \\RRadd{New} paragraph'));
+  failures = 10; modes.length = 0; log.length = 0; failedComparisons.clear();
+  await assert.rejects(build('broken'), /review boundaries.*change 1 at source line 4/);
+  assert.deepEqual(modes, ['fast','fine','coarse','coarse','coarse']);
+  assert.match(log.join('\n'), /\[recovery 3\] Skipped/);
+  await assert.rejects(fs.access(path.join(input.outputDirectory + 'broken','review.pdf')), {code:'ENOENT'});
+  assert.equal(failedComparisons.size, 3);
+  await assert.rejects(generateLatexReviewPdf({...input, failedComparisons, recoveryEntry:0, recoveryAttempt:1,
+    outputDirectory: input.outputDirectory + 'retry'}), /No distinct safe comparison/);
+  assert.equal(modes.length, 5, 'MCP must not rerun a comparison known to have failed validation');
+  assert.equal(await fs.readFile(input.targetPath, 'utf8'), input.source);
+});
 
 test('an aborted preparation does not launch tools or copy the second project snapshot',async t=>{
   const input=await temporaryBuild(t);

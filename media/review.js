@@ -26,6 +26,7 @@
   const paintedEditorSources = new WeakMap();
   let focusAfterEdit = null;
   let completion = null;
+  let reviewDialog = null;
   let splitRatio = typeof restored.splitRatio === 'number' && Number.isFinite(restored.splitRatio) ? Math.max(0.05, Math.min(0.95, restored.splitRatio)) : 0.5;
   let splitDrag = null;
   let layout = restored.layout === 'unified' || restored.layout === 'sideBySide' ? restored.layout : null;
@@ -40,6 +41,7 @@
   let openingDecision = null;
   let openingChange = null;
   let viewRows = [];
+  let restoredAnchor = null;
   let overview = null;
   let scrollFrame = 0;
   let layoutDeferred = false;
@@ -70,11 +72,30 @@
       ((!state.closed && quickCandidates().length) || (quickReview && (quickPending || quickHistory.length))));
   }
   const find = window.createReviewFind(root, () => {
-    if (completion || splitDrag) return false;
+    if (completion || reviewDialog || splitDrag) return false;
     if (openMenu) closeActionMenu();
     if (openWhy) closeExplanation();
     return true;
-  }, () => { if (quickReview) updateQuickPresentation(); });
+  }, () => { if (quickReview) updateQuickPresentation(); }, {
+    prepare() {
+      // A click in the proposed column starts an editor even for a selection.
+      // Close a clean editor only. Never save or discard typing to open Replace.
+      if (!editing || editing.saving || staleEditor()) return;
+      captureEditor();
+      if (editing.draft === proposalDraft(draftHunk(editing))) leaveEditor();
+    },
+    context() {
+      const file = state?.files?.[0];
+      let blocked = '';
+      if (!file || file.notebook || state.closed) blocked = 'No pending text proposals in this preview.';
+      else if (!state.trusted || file.issue || state.verified === false) blocked = 'This preview is read-only.';
+      else if (draftWrite || draftQueue.length || state.busy || awaitingDecision || quickPending || pdfGeneration || completion || reviewDialog)
+        blocked = 'Wait for the current action to finish.';
+      else if (editing) blocked = 'Finish editing before replacing text.';
+      return {file, revision: state?.revision, blocked};
+    },
+    submit: decide
+  });
   function quickPaused() {return Boolean(find.focused() || editing || draftWrite || openMenu || openWhy || completion || splitDrag);}
   function quickControl(selection=quickSelection) {
     return selection?root.querySelector('button[data-hunk="'+CSS.escape(selection.hunkId)+'"][data-quick-decision="'+selection.decision+'"]'):null;
@@ -97,7 +118,7 @@
   }
   function setQuickReview(enabled) {
     if (!state) {pendingQuickMode=Boolean(enabled);return;}
-    quickReview=Boolean(enabled && quickAllowed() && !editing && !completion && !state.busy && !awaitingDecision);
+    quickReview=Boolean(enabled && quickAllowed() && !editing && !completion && !reviewDialog && !state.busy && !awaitingDecision);
     post({type:'quickReviewState',enabled:quickReview});
     if (quickReview) {
       closeActionMenu();closeExplanation();
@@ -232,7 +253,7 @@
   }
   function post(message) { vscode.postMessage(message); }
   function decide(message) {
-    if (!state || state.busy || awaitingDecision || quickPending || editing || draftWrite || pdfGeneration) return;
+    if (!state || reviewDialog || state.busy || awaitingDecision || quickPending || editing || draftWrite || pdfGeneration) return;
     const file = state.files.find(item => item.path === message.filePath);
     const hunk = file?.hunks?.find(item => item.id === message.hunkId);
     if (message.type === 'decideNotebookCell' || message.type === 'decideNotebookLine') {
@@ -257,6 +278,8 @@
     if (message.type === 'undo' && hunk?.undoBlocked) return;
     if (message.type === 'undoFile' && undoFileProblem(file)) return;
     if (message.type === 'cleanRequest' && (completion || draftQueue.length || cleanRequestProblem(file))) return;
+    if (message.type === 'startNewReview' && (completion || draftQueue.length || !state.trusted || !file ||
+        file.notebook || file.issue || state.verified === false || file.hunks.some(hasPendingReview))) return;
     if (message.type === 'acceptThrough' && acceptThroughProblem(file, hunk)) return;
     if (message.type === 'refreshOriginal') {
       if (!state.trusted || file?.issue || !hunk || decisionOf(hunk) !== 'pending') return;
@@ -555,14 +578,14 @@
       directInput.dataset.focusKey = 'edit:draft';
       root.querySelector('.why-popover')?.remove();
       cell.querySelector('.inline-actions').replaceWith(editorActions());
-      for (const control of root.querySelectorAll('.inline-actions button,.file-actions button,.clean-request,.original-refresh-button')) {
+      for (const control of root.querySelectorAll('.inline-actions button,.file-actions button,.clean-request,.group-open,.group-undo,.original-refresh-button')) {
         if (!control.dataset.focusKey?.startsWith('edit:')) control.disabled = true;
       }
       for (const input of root.querySelectorAll('.direct-editor-input')) {
         if (input !== directInput) input.readOnly = true;
       }
       root.querySelector('.file-action-group .quick-review-toggle')?.replaceWith(finishEditingButton());
-      captureEditor(); saveViewState(); sizeEditor(); updateQuickPresentation();
+      captureEditor(); saveViewState(); sizeEditor(); updateQuickPresentation(); find.refresh();
       return;
     }
     saveViewState(); render();
@@ -1658,6 +1681,153 @@
       : rect.top - height - 5;
     popover.style.top = Math.max(8, top) + 'px';
   }
+  function closeReviewDialog() {
+    if (!reviewDialog) return;
+    const dialog = reviewDialog;
+    reviewDialog = null;
+    dialog.close();
+    dialog.remove();
+  }
+  function openReviewDialog(dialog) {
+    dialog.addEventListener('cancel', event => {event.preventDefault(); closeReviewDialog();});
+    dialog.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {event.preventDefault(); closeReviewDialog();}
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+      event.stopPropagation();
+    });
+    reviewDialog = dialog;
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function reviewGroup(file) {
+    if (reviewDialog || file !== state.files?.[0] || file.notebook || file.issue || !state.trusted || state.closed ||
+        editing || draftWrite || draftQueue.length || state.busy || awaitingDecision || quickPending || pdfGeneration || completion) return;
+    find.close(false); closeActionMenu(); closeExplanation();
+    if (quickReview) setQuickReview(false);
+    const pending = file.hunks.filter(h => decisionOf(h) === 'pending').sort((a,b) => a.start-b.start || a.index-b.index);
+    const dialog = element('dialog', 'accept-scope-dialog group-review-dialog');
+    const title = element('h2', '', 'Review a group');
+    title.id = 'rr-group-title';
+    dialog.setAttribute('aria-labelledby', title.id);
+    const description = element('p', '', 'Select at least two pending changes to review together.');
+    const filter = element('input', 'group-filter');
+    filter.type = 'search'; filter.placeholder = 'Filter by line, text or explanation';
+    filter.setAttribute('aria-label', 'Filter pending changes');
+    const list = element('div', 'group-list');
+    const preview = element('div', 'group-preview');
+    const actions = element('div', 'group-actions');
+    const selected = new Set();
+    const next = button('Preview group', 'button button-accept', showPreview, {key:'group:preview', disabled:true});
+    const rows = pending.map(hunk => {
+      const row = element('label', 'group-option');
+      const checkbox = element('input');
+      checkbox.type = 'checkbox'; checkbox.value = hunk.id;
+      checkbox.disabled = Boolean(hunk.conflict);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selected.add(hunk.id); else selected.delete(hunk.id);
+        next.disabled = selected.size < 2;
+        next.textContent = selected.size ? 'Preview group (' + selected.size + ')' : 'Preview group';
+      });
+      const label = 'Line ' + hunk.oldStart + ' · ' + (hunk.operation || (!hunk.before ? 'insert' : !hunk.after ? 'delete' : 'replace'));
+      const text = element('span', 'group-description');
+      text.append(element('strong', '', label));
+      if (hunk.conflict || hunk.explanation) text.append(element('span', '', hunk.conflict || hunk.explanation));
+      for (const [kind,value] of [['removed',hunk.before],['added',hunk.after]]) {
+        if (value) text.append(element('code', 'group-' + kind, value.trim() || '(blank line)'));
+      }
+      row.append(checkbox, text);
+      list.append(row);
+      return row;
+    });
+    const empty = element('p', '', 'No matching changes.');
+    empty.hidden = true; list.append(empty);
+    filter.addEventListener('input', () => {
+      const query = filter.value.trim().toLowerCase();
+      for (const row of rows) row.hidden = !row.textContent.toLowerCase().includes(query);
+      empty.hidden = rows.some(row => !row.hidden);
+    });
+    function choose() {
+      title.textContent = 'Review a group';
+      description.textContent = 'Select at least two pending changes to review together.';
+      filter.hidden = list.hidden = false;
+      preview.hidden = true; preview.replaceChildren();
+      actions.replaceChildren(button('Cancel', 'button button-ghost', closeReviewDialog), next);
+    }
+    function showPreview() {
+      if (reviewDialog !== dialog || selected.size < 2) return;
+      const chosen = pending.filter(hunk => selected.has(hunk.id));
+      title.textContent = 'Review ' + chosen.length + ' changes together';
+      description.textContent = 'Accept applies only these changes. Ignore keeps the current text.';
+      filter.hidden = list.hidden = true;
+      preview.hidden = false;
+      // The verified projection already includes prior decisions and saved edits.
+      // An EOF insertion may own a line break omitted from the displayed proposal.
+      const result = [];
+      let cursor = 0;
+      for (const hunk of chosen) {
+        result.push(file.before.slice(cursor,hunk.start), hunk.applyAfter ?? hunk.after);
+        cursor = hunk.end;
+        const section = element('section', 'group-change');
+        section.append(element('strong', '', 'Line ' + hunk.oldStart));
+        if (hunk.before) section.append(element('pre', 'group-removed', hunk.before));
+        if (hunk.after) section.append(element('pre', 'group-added', hunk.after));
+        preview.append(section);
+      }
+      result.push(file.before.slice(cursor));
+      const full = element('details', 'group-result');
+      full.append(element('summary', '', 'Full text after acceptance'), element('pre', '', result.join('')));
+      preview.prepend(full); preview.scrollTop = 0;
+      const submit = decision => {
+        if (reviewDialog !== dialog || !dialog.open || !full.isConnected || file !== state.files?.[0]) return;
+        closeReviewDialog();
+        decide({type:'decideGroup', filePath:file.path, decision, hunkIds:chosen.map(h => h.id)});
+      };
+      const back = button('Back', 'button button-ghost', () => {choose();next.focus();}, {key:'group:back'});
+      actions.replaceChildren(back,
+        button('Ignore group', 'button button-secondary', () => submit('ignored'), {key:'group:ignore'}),
+        button('Accept group', 'button button-accept', () => submit('accepted'), {key:'group:accept'}));
+      back.focus();
+    }
+    dialog.append(title, description, filter, list, preview, actions);
+    choose(); openReviewDialog(dialog);
+  }
+  function acceptAll(file, totals) {
+    if (reviewDialog || file !== state.files?.[0] || !state.trusted || !totals.pending || completion) return;
+    const action = {type: 'decideFile', filePath: file.path, decision: 'accepted'};
+    if (!totals.ignored || state.acceptAllScope === 'pending') return decide(action);
+    if (state.acceptAllScope === 'includeIgnored') return decide({...action, includeIgnored: true});
+
+    // The native modal keeps keyboard and pointer input out of the diff.
+    // Any new review snapshot dismisses it before its choice can be reused.
+    find.close(false);
+    const dialog = element('dialog', 'accept-scope-dialog');
+    dialog.setAttribute('aria-labelledby', 'rr-scope-title');
+    dialog.setAttribute('aria-describedby', 'rr-scope-description');
+    const title = element('h2', '', 'Include ignored changes?');
+    title.id = 'rr-scope-title';
+    const description = element('p', '', totals.pending + (totals.pending === 1 ? ' change is' : ' changes are') +
+      ' pending. You previously ignored ' + totals.ignored + (totals.ignored === 1 ? ' change.' : ' changes.'));
+    description.id = 'rr-scope-description';
+    const remember = element('label', 'completion-remember');
+    const checkbox = element('input');
+    checkbox.type = 'checkbox';
+    remember.append(checkbox, element('span', '', "Don't ask again"));
+    remember.title = 'Remember this choice for future requests. Change Accept All Scope in Settings to ask again.';
+    const choose = includeIgnored => {
+      if (dialog !== reviewDialog || !dialog.open) return;
+      closeReviewDialog();
+      if (file !== state.files?.[0] || !state.trusted) return;
+      decide({...action, ...(includeIgnored ? {includeIgnored: true} : {}), ...(checkbox.checked ? {rememberScope: true} : {})});
+    };
+    const actions = element('div', 'accept-scope-actions');
+    const pending = button('Accept pending only', 'button button-accept', () => choose(false), {key:'scope:pending'});
+    pending.autofocus = true;
+    actions.append(button('Cancel', 'button button-ghost', closeReviewDialog, {key:'scope:cancel'}),
+      button('Include ignored', 'button button-secondary', () => choose(true), {key:'scope:include'}), pending);
+    dialog.append(title, description, remember, actions);
+    openReviewDialog(dialog);
+  }
   function resolveCompletion(deleteRequest, rememberChoice = completion?.rememberChoice === true) {
     if (!completion || completion.resolving || quickPending?.decision === 'pending') return;
     if (deleteRequest && (!state || state.busy || state.revision !== completion.revision)) return;
@@ -1703,6 +1873,7 @@
     });
   }
   function lockReviewControls() {
+    closeReviewDialog();
     const active = document.activeElement;
     if (!editing?.saving && active?.matches('.inline-actions button,.file-actions button,.clean-request,.rr-notebook-actions button')) {
       decisionFocus = {key: active.dataset.focusKey, hunk: active.dataset.hunk,
@@ -1712,7 +1883,7 @@
     }
     // PDF progress is a live status; do not defer its announcements behind a busy ancestor.
     root.querySelector('.review-app')?.setAttribute('aria-busy', String(!pdfGeneration));
-    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.review-tools button,.pdf-review-controls button:not(.pdf-review-cancel),.rr-notebook-actions button')) control.disabled = true;
+    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.review-tools button,.group-open,.group-undo,.pdf-review-controls button:not(.pdf-review-cancel),.rr-notebook-actions button')) control.disabled = true;
     for (const input of root.querySelectorAll('.pending-editor-textarea')) {
       if (!draftWrite || editing?.saving || input.dataset.hunk !== editing?.hunkId) input.readOnly = true;
     }
@@ -1732,6 +1903,12 @@
       return;
     }
     const top = scroll.getBoundingClientRect().top;
+    // A wrapped row can shrink entirely above the viewport after a layout
+    // switch. The resulting scroll event must not promote the next row to
+    // the anchor. Release it as soon as the user scrolls or the row moves.
+    if (!navigation && restoredAnchor?.isConnected && viewport.top === scroll.scrollTop &&
+        Math.abs(restoredAnchor.getBoundingClientRect().top - top - viewport.offset) < 1) return;
+    restoredAnchor = null;
     let lo = 0, hi = viewRows.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
@@ -1750,6 +1927,8 @@
     scroll.scrollTop = anchor
       ? scroll.scrollTop + anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - viewport.offset
       : viewport.top;
+    restoredAnchor = anchor;
+    if (anchor) viewport = {...viewport, top: scroll.scrollTop};
     updateOverviewThumb();
   }
   function revealFirstChange() {
@@ -1817,10 +1996,30 @@
     const maxTop = Math.max(0, rail.clientHeight - 3);
     // Reading scrollTop between marker writes forces layout for every change.
     const scrollTop = scroll.scrollTop;
-    for (const {node, block} of markers) {
+    // Markers follow document order. Check both directions so a full-width
+    // decision cannot hide the opposite color, even across several short changes.
+    const pixelRatio = window.devicePixelRatio || 1;
+    const lastBottom = {removed: -Infinity, added: -Infinity};
+    for (const marker of markers) {
+      const {node, block, kind, opposite} = marker;
       const blockRect = blocks.get(block);
-      node.style.top = Math.min(Math.max(0, (blockRect.top - rect.top + scrollTop) * scale), maxTop) + 'px';
-      node.style.height = Math.max(3, blockRect.height * scale) + 'px';
+      const top = Math.min(Math.max(0, (blockRect.top - rect.top + scrollTop) * scale), maxTop);
+      const height = Math.max(3, blockRect.height * scale);
+      node.style.top = top + 'px';
+      node.style.height = height + 'px';
+      // Compare painted pixels so rounding noise at touching edges does not split a marker.
+      marker.top = Math.round(top * pixelRatio);
+      marker.bottom = Math.round((top + height) * pixelRatio);
+      marker.overlapsEarlier = marker.top < lastBottom[opposite];
+      lastBottom[kind] = Math.max(lastBottom[kind], marker.bottom);
+    }
+    const nextTop = {removed: Infinity, added: Infinity};
+    for (let i = markers.length - 1; i >= 0; i--) {
+      const {node, kind, opposite, top, bottom, overlapsEarlier} = markers[i];
+      if (node.classList.contains('resolved')) {
+        node.classList.toggle('shared', overlapsEarlier || bottom > nextTop[opposite]);
+      }
+      nextTop[kind] = top;
     }
     updateOverviewThumb();
   }
@@ -1851,7 +2050,8 @@
           scroll.scrollTop += block.getBoundingClientRect().top - scroll.getBoundingClientRect().top - Math.min(40, scroll.clientHeight / 4);
           (draftFocus || rail).focus({preventScroll: true}); onComparisonScroll();
         });
-        markers.push({node, block}); rail.append(node);
+        markers.push({node, block, kind, opposite: kind === 'removed' ? 'added' : 'removed'});
+        rail.append(node);
       }
     }
     overview = {scroll, rail, thumb, markers, max: 0, travel: 0};
@@ -2114,6 +2314,7 @@
   function observeComparison(scroll) {
     if (scroll === observedScroll) return;
     layoutObserver?.disconnect();
+    restoredAnchor = null;
     observedScroll = scroll;
     if (scroll) layoutObserver?.observe(scroll);
   }
@@ -2375,8 +2576,7 @@
       if (editing) { parkedDrafts.push(editing); editing = null; editHistory = {undo: [], redo: []}; }
     }
     const items = reviewItems(file);
-    const pendingItems = notebook && file.hunks?.length ? file.hunks : items;
-    const hasPending = (notebook ? items : pendingItems).some(hasPendingReview);
+    const hasPending = items.some(hasPendingReview);
     const closed = state.closed === true;
     const totals = counts(items);
     const hadQuickPending = Boolean(quickPending);
@@ -2408,18 +2608,30 @@
       summary.setAttribute('aria-live', 'polite');
       summary.append(badge(totals.pending + ' pending', 'pending'), badge(totals.accepted + ' accepted', 'accepted'), badge(totals.ignored + ' ignored', 'ignored'));
       if (totals.mixed) summary.append(badge(totals.mixed + ' mixed', 'mixed'));
+      if (!notebook && !closed && totals.pending >= 2) {
+        const group = button('Group…', 'button button-secondary group-open', () => reviewGroup(file),
+          {key:file.path + ':group', disabled:busy || !state.trusted || Boolean(file.issue),
+            title:'Select pending changes to preview, accept or ignore together'});
+        group.setAttribute('aria-haspopup', 'dialog');
+        summary.append(group);
+      }
       if (layout === 'unified') summaryRow.append(summary);
       else original.append(summary);
       if (items.length) {
         const actions = element('div', 'file-actions');
+        const includeIgnored = totals.ignored > 0 && state.acceptAllScope === 'includeIgnored';
+        const pendingConflict = items.some(hunk => hasPendingReview(hunk) && hunk.conflict);
+        const acceptTitle = includeIgnored ? 'Apply all pending and ignored changes (change Accept All Scope in Settings)'
+          : totals.ignored && state.acceptAllScope !== 'pending' ? 'Choose whether to include ignored changes' : 'Apply all pending changes to the original';
         actions.append(
           button('Pending all', 'button button-secondary button-inline',
             () => decide({ type: 'undoFile', filePath: file.path }),
             { disabled: busy || !state.trusted || Boolean(undoFileProblem(file)), key: file.path + ':undoFile',
               title: undoFileProblem(file) || 'Undo all accepted changes and return every reviewed change to pending' }),
-          button('Accept all', 'button button-accept button-inline',
-            () => decide({ type: 'decideFile', filePath: file.path, decision: 'accepted' }),
-            { disabled: busy || !state.trusted || Boolean(file.issue || notebookProblem(file)) || (notebook ? items : pendingItems).some(hunk => hasPendingReview(hunk) && hunk.conflict) || !hasPending, key: file.path + ':acceptFile', title: (notebook ? items : pendingItems).some(hunk => hasPendingReview(hunk) && hunk.conflict) ? 'Resolve or ignore conflicting changes before accepting all' : 'Apply all pending changes to the original' }),
+          button('Accept all', 'button button-accept button-inline', () => acceptAll(file, totals),
+            { disabled: busy || !state.trusted || Boolean(file.issue || notebookProblem(file)) || pendingConflict || !hasPending,
+              key: file.path + ':acceptFile', label: includeIgnored ? 'Accept all pending and ignored changes' : undefined,
+              title: pendingConflict ? 'Resolve or ignore conflicting changes before accepting all' : acceptTitle }),
           button('Ignore all', 'button button-secondary button-inline',
             () => decide({ type: 'decideFile', filePath: file.path, decision: 'ignored' }),
             { disabled: busy || !state.trusted || Boolean(notebookProblem(file)) || !hasPending, key: file.path + ':ignoreFile' })
@@ -2445,7 +2657,23 @@
       if (pdfReview) appChildren.push(pdfReview);
     }
     if (!state.trusted) appChildren.push(banner('Trust this workspace to accept or ignore changes. You can still inspect this request.', 'info'));
-    if (closed && file) appChildren.push(banner('This revision request is closed.', 'info'));
+    let reviewNotice;
+    if (file && !notebook && state.lastGroup) {
+      const group = state.lastGroup;
+      reviewNotice = banner((closed ? 'Review closed. ' : '') + group.count + ' changes ' + group.decision + ' together.', 'info');
+      reviewNotice.append(button('Undo group', 'button button-secondary group-undo',
+        () => decide({type:'decideGroup', filePath:file.path, decision:'pending', groupId:group.id}),
+        {key:file.path + ':undoGroup', disabled:busy || !state.trusted || Boolean(file.issue),
+          title:'Return just these ' + group.count + ' changes to pending'}));
+    } else if (closed && file) reviewNotice = banner('This revision request is closed.', 'info');
+    if (file && !notebook && !file.hunks.some(hasPendingReview) && (closed || !file.hunks.length)) {
+      reviewNotice ??= banner('This request is empty.', 'info');
+      reviewNotice.append(button('Start new review', 'button button-secondary button-inline',
+        () => decide({type: 'startNewReview', filePath: file.path}),
+        {key: file.path + ':startNewReview', disabled: busy || !state.trusted || Boolean(file.issue) || state.verified === false,
+          title: 'Save the current request as .rr-history and start from the saved original'}));
+    }
+    if (reviewNotice) appChildren.push(reviewNotice);
     if (state.error && !dismissedErrors.has(state.error)) appChildren.push(banner(state.error));
     if (file) {
       if (!closed && file.issue && file.issue !== state.error && !dismissedErrors.has(file.issue)) appChildren.push(banner(file.issue));
@@ -2549,6 +2777,13 @@
     const message = event.data;
     if (!message) return;
     if (message.type === 'showFind') { find.open(); return; }
+    if (message.type === 'replaceResult') {
+      if (find.finishReplace(message) && awaitingDecision) {
+        awaitingDecision = false;
+        render(false);
+      }
+      return;
+    }
     if (message.type === 'previewVisible') {
       recoverLayout();
       return;
@@ -2631,6 +2866,7 @@
       if (typeof message.completionId !== 'string' || typeof message.revision !== 'string') return;
       if (state && state.revision !== message.revision) return;
       if (completion?.completionId === message.completionId) return;
+      closeReviewDialog();
       completion = {completionId: message.completionId, revision: message.revision,
         requestName: typeof message.requestName === 'string' ? message.requestName : 'Revision request',
         resolving: false, rememberChoice: false, error: null};
@@ -2702,6 +2938,7 @@
     applyReviewState(message);
   });
   function applyReviewState(message) {
+    closeReviewDialog();
     if (!layout) {
       layout = message.defaultLayout === 'sideBySide' ? 'sideBySide' : 'unified';
       if (pendingLayoutToggle) layout = layout === 'unified' ? 'sideBySide' : 'unified';

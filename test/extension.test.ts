@@ -97,6 +97,7 @@ export async function run(): Promise<void> {
 
   await check('The activated extension registers Open Preview and loads a real notebook review webview', async () => {
     const commands = await vscode.commands.getCommands(true);
+    assert.ok(commands.includes('revisionRequest.manageAutomaticPdfBuilds'));
     assert.ok(commands.includes('revisionRequest.openPreview'),
       'Open Preview must be registered by the actual activated bundle, not only declared in package.json.');
     const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7XkAAAAASUVORK5CYII=';
@@ -1516,12 +1517,14 @@ export async function run(): Promise<void> {
       workspaceSettings['revisionRequest.mcp.allowAgentDecisions'] = true;
       await vscode.workspace.fs.writeFile(settingsUri, Buffer.from(JSON.stringify(workspaceSettings, null, 2)));
       assert.equal(JSON.parse((await bytes(settingsUri)).toString('utf8'))['revisionRequest.mcp.allowAgentDecisions'], true);
-      const capabilities = await api.mcpHandler('capabilities', {}, workspace!.toString()) as {allowAgentDecisions: boolean};
+      const capabilities = await api.mcpHandler('capabilities', {}, workspace!.toString()) as {allowAgentDecisions: boolean; automaticPdfBuilds: string};
+      assert.equal(capabilities.automaticPdfBuilds, 'ask');
       assert.equal(capabilities.allowAgentDecisions, false, 'A repository-supplied workspace override must never enable decisions');
       await withMcpClient(async client => {
         const names = (await client.listTools()).tools.map(item => item.name);
         for (const name of ['rr_read_target', 'rr_search_target', 'rr_validate_request', 'rr_create_request', 'rr_create_request_from_files',
-          'rr_get_request', 'rr_update_request', 'rr_get_request_status', 'rr_open_preview', 'rr_get_format']) assert.ok(names.includes(name), name);
+          'rr_get_request', 'rr_update_request', 'rr_get_request_status', 'rr_open_preview', 'rr_get_format',
+          'rr_generate_pdf', 'rr_get_pdf_build', 'rr_cancel_pdf_build', 'rr_open_pdf_review']) assert.ok(names.includes(name), name);
         assert.equal(names.includes('rr_decide'), false); assert.equal(names.includes('rr_undo'), false);
         type Component = {version: string; features: string[]; formatGuideSha256: string};
         const diagnosis = await tool<{adapter: Component; extension: Component; bridge: {status: string}}>(client, 'rr_diagnose');

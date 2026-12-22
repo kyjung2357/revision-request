@@ -311,6 +311,19 @@ for (const action of ['decide', 'undo']) test(action + ' batches write events in
   assert.deepEqual(panel.webview.messages.map(message => message.type), action === 'decide' ? ['busy', 'state', 'completionPrompt'] : ['busy', 'state']);
 });
 
+test('Start new review accepts only the displayed file and revision fields', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];
+  service.startNewReview = async (...args) => { calls.push(args); };
+  const message = {type:'startNewReview',filePath:'inventory_report.py',revision:'visible'};
+  for (const invalid of [{...message,revision:''},{...message,history:'elsewhere'},{...message,confirmed:true}]) {
+    await receive(invalid); assert.equal(calls.length,0);
+  }
+  await receive(message);
+  assert.deepEqual(calls, [[uri,message.filePath,message.revision]]);
+});
+
 test('Clean dispatches only a complete request action and refreshes the preview without a completion prompt', async t => {
   const {editor, uri, service} = setup(t);
   await editor.openPreview(uri); await tick();
@@ -501,6 +514,29 @@ test('a failed proposal-only save keeps a correlated draft error and refreshes w
   assert.equal(result.success, false); assert.equal(result.editId, 'save-failed');
   assert.equal(result.hunkId, 'selected'); assert.equal(result.filePath, 'inventory_report.py');
   assert.match(result.error, /request changed/i);
+});
+
+test('Preview replacement refreshes scope before acknowledging the batch and rejects unrelated actions', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  const message = {type: 'replacePending', filePath: 'inventory_report.py', revision: 'test', replaceId: 'batch',
+    edits: [{hunkId: 'first', draft: 'new'}, {hunkId: 'second', draft: 'new again'}]};
+  const calls = [];
+  service.replacePending = async (...args) => {
+    calls.push(args);
+    if (args[2] !== 'test') throw Error('The request changed.');
+  };
+  for (const [action, ok] of [[message, true], [{...message, revision: 'old'}, false], [{...message, decision: 'accepted'}, false]]) {
+    panel.webview.messages = [];
+    await receive(action);
+    assert.deepEqual(panel.webview.messages.map(m => m.type), ['state', 'replaceResult']);
+    const result = panel.webview.messages.at(-1);
+    assert.equal(result.replaceId, 'batch');
+    assert.equal(result.ok, ok);
+    if (!ok) assert.match(result.error, /request changed|invalid proposal replacement/i);
+  }
+  assert.deepEqual(calls, ['test', 'old'].map(revision => [uri, message.filePath, revision, message.edits]));
 });
 
 test('malformed proposal-only saves cannot reach the file service', async t => {
@@ -1200,6 +1236,45 @@ test('disposed VS Code panels with throwing getters are unbound before an explic
   assert.equal(current.created.length, 2); assert.notEqual(current.created[1], panel); assert.equal(current.created[1].disposed, false);
 });
 
+
+test('Manual group requests use distinct scopes for pending choices and host-bound Undo', async t => {
+  const {editor,uri,service}=setup(t); await editor.openPreview(uri); await tick();
+  const panel=current.created[0], receive=[...panel.received.listeners][0], calls=[];
+  service.decideGroup=async(...args)=>{calls.push(args);};
+  const common = {type:'decideGroup',filePath:'inventory_report.py',revision:'before'};
+  const selection = {...common,decision:'accepted',hunkIds:['a','b']};
+  const undo = {...common,decision:'pending',groupId:'group-id'};
+  for (const invalid of [{...selection,hunkIds:['a']},{...selection,hunkIds:['a','a']},{...selection,decision:'pending'},
+    {...selection,hunkIds:[42,'a']},{...selection,includeIgnored:true},{...undo,hunkIds:['a','b']},{...undo,groupId:''}]) {
+    panel.webview.messages=[];
+    await receive(invalid);
+    assert.match(panel.webview.messages.find(m=>m.type==='state').error,/Invalid group selection/);
+  }
+  assert.equal(calls.length,0);
+  await receive(selection);
+  await receive(undo);
+  assert.deepEqual(calls,[[uri,common.filePath,'accepted',['a','b'],'before'],[uri,common.filePath,'pending','group-id','before']]);
+});
+
+test('Accept all only forwards explicit scope flags on a full-file user approval', async t => {
+  const {editor,uri,service}=setup(t);await editor.openPreview(uri);await tick();
+  const panel=current.created[0],receive=[...panel.received.listeners][0], calls=[];
+  service.decide=async(...args)=>{calls.push(args);};
+  const base={type:'decideFile', filePath:'inventory_report.py', decision:'accepted', revision:'before'};
+  for(const bad of [{includeIgnored:'yes'}, {rememberScope:1}, {includeIgnored:true,decision:'ignored'},
+      {includeIgnored:true,hunkId:'one'}, {rememberScope:true,type:'decide',hunkId:'one'}]){
+    panel.webview.messages=[];
+    await receive({...base,...bad});
+    assert.match(panel.webview.messages.find(m=>m.type==='state').error,/Invalid Accept all scope/);
+  }
+  assert.equal(calls.length,0);
+  await receive({...base,includeIgnored:true,rememberScope:true});
+  await receive({...base,rememberScope:true});
+  await receive(base);
+  assert.deepEqual(calls[0],[uri,base.filePath,undefined,'accepted','before','user',undefined,{includeIgnored:true,rememberScope:true}]);
+  assert.deepEqual(calls[1].at(-1),{includeIgnored:false,rememberScope:true});
+  assert.deepEqual(calls[2],[uri,base.filePath,undefined,'accepted','before']);
+});
 
 test('Pending all uses the bound request and batches the reset into one refreshed state without completion', async t => {
   const {editor,uri,service,changed}=setup(t);await editor.openPreview(uri);await tick();
