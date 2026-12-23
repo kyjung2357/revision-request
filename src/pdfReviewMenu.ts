@@ -1,9 +1,10 @@
 import type {PdfReviewManifest} from './pdfReviewTypes';
+import {pdfChangeAt} from './pdfReviewManifest';
 function jsString(value: string) {return JSON.stringify(value).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');}
 /** Exported for deterministic script validation; importing a PDF never runs this script. */
 export function pdfReviewMenuScript(manifest: PdfReviewManifest): string {
   const fields = manifest.entries.map(entry => 'RRDecision_' + manifest.exportId + '_' + entry.id);
-  const reasons = manifest.entries.map(entry => entry.reason ?? manifest.request.request[entry.index]!.reason ?? '');
+  const reasons = manifest.entries.map((entry, order) => entry.reason ?? pdfChangeAt(manifest, order).reason ?? '');
   return 'var RRReviewFields=' + JSON.stringify(fields) + ';\nvar RRReviewReasons=[' + reasons.map(jsString).join(',') + '];\n' +
     'function RRReviewMenu(index){\n' +
     ' var choice=null;\n' +

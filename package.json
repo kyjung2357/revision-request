@@ -3,7 +3,7 @@
   "displayName": "Revision Request",
   "icon": "media/logo.png",
   "description": "Review revision requests before modifying your files, and choose whether to accept them.",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "publisher": "kyjung2357",
   "private": true,
   "engines": {
@@ -256,7 +256,7 @@
           ],
           "default": "always",
           "scope": "resource",
-          "description": "Choose when .rr files open their visual preview. Closing a preview keeps the revealed JSON source open until you select another document."
+          "markdownDescription": "Choose when .rr files open their visual preview. Closing a preview keeps the revealed JSON source open until you select another document. For `*.rr.pdf` files, choose the editor in `#workbench.editorAssociations#`."
         },
         "revisionRequest.previewOnOpen": {
           "type": "boolean",
@@ -339,6 +339,12 @@
           "default": false,
           "description": "Hide unchanged text within pending changed lines, keeping its space for alignment. Only the changed text remains visible. Other context lines are unaffected."
         },
+        "revisionRequest.pdf.embedMenuJavaScript": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Embed the Revision Request menu script in new review PDFs for compatible external viewers. The built-in menu and standard Accept/Ignore fields work without it. Only User Settings can enable this."
+        },
         "revisionRequest.mcp.allowAgentDecisions": {
           "type": "boolean",
           "default": false,
@@ -360,6 +366,11 @@
         "comments": false
       }
     ],
+    "configurationDefaults": {
+      "workbench.editorAssociations": {
+        "*.rr.pdf": "revisionRequest.pdfReview"
+      }
+    },
     "customEditors": [
       {
         "viewType": "revisionRequest.pdfReview",

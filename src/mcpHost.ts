@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { validateRequestPath, requestFingerprint } from './core';
-import { parseRequestDocument, proposalIdentity } from './request';
+import { parseSavedRequestDocument, proposalIdentity } from './request';
 import { readRange, searchTarget, numberOption, flag } from './mcpText';
 import { parseProposal, serializeProposal, groupingWarnings, validationIssue, onlyKeys, message, pendingChanges } from './mcpProposals';
 import { createRequestFromSnapshots } from './createRequest';
@@ -13,6 +13,7 @@ import type { CompletionBinding, ReviewService } from './extension';
 import { McpBridgeError, type McpHandler, type McpStatus, type McpClientStatus } from './mcpTypes';
 
 import { McpPdfBuilds } from './mcpPdfBuilds';
+import { McpTagTypes } from './mcpTagTypes';
 import { CURRENT_COMPATIBILITY, parsePluginMetadata } from './mcpCompatibility';
 
 const REGISTRY_KEY = 'mcp.requestRegistry.v1';
@@ -56,6 +57,7 @@ export class McpHost {
   private registryQueue: Promise<unknown> = Promise.resolve();
   readonly handler: McpHandler;
   readonly pdfBuilds: McpPdfBuilds;
+  private readonly tagTypes: McpTagTypes;
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly service: ReviewService,
@@ -63,6 +65,7 @@ export class McpHost {
     private readonly agentDecisionsAllowed: () => boolean,
   ) {
     this.pdfBuilds = new McpPdfBuilds(context.workspaceState, service);
+    this.tagTypes = new McpTagTypes(context.workspaceState, service);
     this.handler = (method, args, workspaceUri, signal) => this.handle(method, args, workspaceUri, signal);
     service.setCompletionRecorder((uri, event, binding) => this.recordCompletion(uri, event, binding),
       (uri, binding) => this.recordCompletion(uri, 'reopened', binding));
@@ -211,7 +214,7 @@ export class McpHost {
   }
   private async inspectRequest(folder: vscode.WorkspaceFolder, uri: vscode.Uri) {
     const {text, stat} = await this.readRequestFile(folder, uri);
-    const request = parseRequestDocument(text);
+    const request = parseSavedRequestDocument(text);
     const targetPath = request.path;
     if (path.basename(uri.fsPath) !== path.basename(targetPath) + '.rr') throw new McpBridgeError('INVALID_REQUEST', 'The request filename must be the complete original filename followed by .rr.');
     return {request, targetPath, revision: requestFingerprint(text),
@@ -281,10 +284,11 @@ export class McpHost {
     if (state.error || (state.rawRevision ?? state.revision) !== inspected.revision) return this.unavailable(record, state.error ?? 'The request changed while its status was being read. Try again.');
     const file = state.files[0];
     const hunks = file?.hunks.map(({id, oldStart, newStart, oldLines, newLines, decision, conflict, undoBlocked,
-      originalLine, originalLineCount, proposedLineCount, operation, entryIndex, editedInReview, explanation}) =>
+      originalLine, originalLineCount, proposedLineCount, operation, entryIndex, editedInReview, explanation, tags}) =>
       ({id, oldStart, newStart, oldLines, newLines, decision,
         // Keep the full text in rr_get_request.entries, out of lists and saved receipts.
         hasReason: Boolean(explanation?.trim()),
+        ...(tags?.length ? {tags} : {}),
         ...(editedInReview ? {editedInReview} : {}),
         ...(entryIndex !== undefined ? {entryIndex, originalLine, originalLineCount, proposedLineCount, operation} : {}), ...(conflict ? {conflict} : {}), ...(undoBlocked ? {undoBlocked} : {})})) ?? [];
     const decisions = inspected.request.request.map(item => item.status);
@@ -403,7 +407,7 @@ export class McpHost {
     const proposal = parseProposal(filePath,args.request);
     // Keep existing retry hashes stable while preserving omitted reasons in JSON.
     const normalizedEntries = proposal.request.map(entry => ({line: entry.line, before: entry.before, after: entry.after,
-      reason: entry.reason ?? '', status: entry.status}));
+      reason: entry.reason ?? '', status: entry.status, ...(entry.tags?.length ? {tags: entry.tags} : {})}));
     const inputHash = internal.inputHash ?? hash(JSON.stringify({path: filePath, expectedHash, request: normalizedEntries}));
     const commit = async () => {
       this.workspace(folder.uri.toString());
@@ -412,6 +416,7 @@ export class McpHost {
         if (retry.inputHash !== inputHash) throw new McpBridgeError('IDEMPOTENCY_CONFLICT', 'This clientRequestId was already used with different proposal contents.');
         return this.status(retry);
       }
+      this.tagTypes.check(folder.uri.toString(), proposal.request);
       const source = await this.readTarget(folder, filePath);
       if (source.hash !== expectedHash) throw new McpBridgeError('STALE_TARGET', 'The saved target changed. Read it again before creating a request.');
       const {text} = serializeProposal(proposal, source.content);
@@ -471,6 +476,7 @@ export class McpHost {
       if (expected.toLowerCase() !== source.hash) throw new McpBridgeError('STALE_TARGET','Read the current original and rebuild the proposal.');
       if ((await this.resolveTarget(folder,filePath)).links !== 1) throw new McpBridgeError('HARD_LINK','Review an independent original without hard links.');
       const proposal = parseProposal(filePath,args.request);
+      this.tagTypes.check(folder.uri.toString(), proposal.request);
       const {text,resolved} = serializeProposal(proposal,source.content);
       const paths = await this.existingRequestPaths(folder,filePath,true);
       const errors = paths.length ? [{code:'REQUEST_EXISTS',message:'Use rr_validate_update for the chosen request. Ask only for an unresolved choice or multiple matches.',existingRequestPaths:paths}] : [];
@@ -561,6 +567,10 @@ export class McpHost {
         const source = await this.readTarget(folder, validatePath(args.path));
         return {...readRange(source,args), existingRequestPaths: await this.existingRequestPaths(folder, source.path)};
       }
+      case 'list_tag_types':
+        onlyKeys(args, []);
+        return this.tagTypes.list(workspaceUri);
+      case 'update_tag_types': return this.tagTypes.update(folder, args, signal);
       case 'create_request': return this.createRequest(folder, args, {signal});
       case 'create_request_from_files': return this.createRequestFromFiles(folder, args, signal);
       case 'search_target': return searchTarget(await this.readTarget(folder,validatePath(args.path)),args);
@@ -589,6 +599,7 @@ export class McpHost {
               throw new McpBridgeError('NOT_PENDING','Choose Start new review in the preview to preserve completed decisions.');
             }
             const entries = pendingChanges(current.request,args);
+            this.tagTypes.check(workspaceUri, entries, current.request);
             const {review, serializedBytes} = await this.service.validatePending(uri,record.path,revision,entries,signal);
             const warnings = groupingWarnings({...review, hunks: review.hunks.filter(hunk => review.decisions[hunk.id] === 'pending')});
             return {valid:true, revision, errors:[], warnings, serializedBytes};
@@ -610,9 +621,10 @@ export class McpHost {
         if (method === 'get_request') {
           const offset = numberOption(args,'offset',0,0), limit = numberOption(args,'limit',1000,1,1000);
           const total = current.request.request.length;
-          const entries = current.request.request.slice(offset,offset+limit).map((entry,i)=>({...entry,entryIndex:offset+i}));
+          const entries = current.request.request.slice(offset,offset+limit).map(({undoTags: _undoTags, ...entry},i)=>({...entry,entryIndex:offset+i}));
           const hunks = status.hunks.filter(h => h.entryIndex !== undefined && h.entryIndex >= offset && h.entryIndex < offset+limit);
-          return {...status,hunks,entries,offset,total,nextOffset:offset+limit < total ? offset+limit : undefined};
+          return {...status,hunks,entries,offset,total,nextTagNumbers:this.tagTypes.nextNumbers(workspaceUri, current.request),
+            nextOffset:offset+limit < total ? offset+limit : undefined};
         }
         if (requiredString(args.revision,'revision',64) !== status.revision) throw new McpBridgeError('REQUEST_CHANGED','Read the current proposal and review revision again.');
         if (status.status !== 'pending') throw new McpBridgeError('NOT_PENDING', status.status === 'completed'
@@ -620,9 +632,11 @@ export class McpHost {
           : 'Only a verified pending request can be revised. Check the current saved review.');
         const {repairOf, ...edits} = args;
         const entries = pendingChanges(current.request,edits);
+        const checkTags = () => this.tagTypes.check(workspaceUri, entries, current.request);
+        checkTags();
         const repaired = repairOf === undefined ? undefined :
           this.pdfBuilds.prepareRepair(workspaceUri, status, current.request, repairOf, edits);
-        try { await this.service.amendPending(uri,record.path,status.revision,entries,signal); }
+        try { await this.service.amendPending(uri,record.path,status.revision,entries,signal,checkTags); }
         catch (error) {
           if (error instanceof McpBridgeError) throw error;
           throw new McpBridgeError(/request changed/i.test(message(error)) ? 'REQUEST_CHANGED' : 'AMENDMENT_FAILED',message(error));

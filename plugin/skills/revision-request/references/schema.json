@@ -9,6 +9,18 @@
     "path",
     "request"
   ],
+  "definitions": {
+    "tagLimit": {
+      "if": {"not": {"anyOf": [
+        {"properties": {"before": {"type": "string", "pattern": "\\n"}}},
+        {"properties": {"after": {"type": "string", "pattern": "\\n"}}}
+      ]}},
+      "then": {"properties": {
+        "tags": {"type": "array", "maxItems": 1},
+        "undoTags": {"type": "array", "maxItems": 1}
+      }}
+    }
+  },
   "properties": {
     "path": {
       "type": "string",
@@ -35,6 +47,10 @@
           "after",
           "status"
         ],
+        "allOf": [{"$ref": "#/definitions/tagLimit"}],
+        "if": {"properties": {"status": {"const": "pending"}}},
+        "then": {"not": {"required": ["undoTags"]}},
+        "else": {"properties": {"tags": {"type": "array", "items": {"type": "string", "pattern": "^(?=.{1,32}$)[a-z가-힣][a-z가-힣0-9]*(?:-[a-z가-힣][a-z가-힣0-9]*)*$"}}}},
         "anyOf": [
           {
             "properties": {
@@ -77,6 +93,24 @@
           "reason": {
             "type": "string",
             "description": "Optional plain-text explanation shown under Show change explanation. Include it whenever the user requests an explanation or the change needs context. Keep review explanations out of source comments. At most 50000 UTF-8 bytes."
+          },
+          "tags": {
+            "type": "array",
+            "description": "Optional tags shared by related changes. Use at most one tag when neither before nor after contains LF. Use move, add, delete or a custom type. A numbered tag such as move-1 is active only while pending.",
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "maxLength": 42,
+              "pattern": "^(?=.{1,32}(?:-[1-9][0-9]{0,8})?$)[a-z가-힣][a-z가-힣0-9]*(?:-[a-z가-힣][a-z가-힣0-9]*)*(?:-[1-9][0-9]{0,8})?$"
+            }
+          },
+          "undoTags": {
+            "description": "Managed by Preview. The original ordered tag list before a decision removed numbered tags.",
+            "allOf": [
+              {"$ref": "#/properties/request/items/properties/tags"},
+              {"contains": {"type": "string", "pattern": "-[1-9][0-9]{0,8}$"}}
+            ]
           },
           "status": {
             "type": "string",

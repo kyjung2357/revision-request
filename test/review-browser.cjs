@@ -257,6 +257,8 @@ async function geometry() {
     const scroll = document.querySelector('[data-scroll-area]');
     return {
       banner: pair(document.querySelector('.comparison-header')),
+      gutter: document.querySelector('.hunk > .action-gutter')?.getBoundingClientRect().width,
+      blocks: Array.from(document.querySelectorAll('.paired-document > .diff-row,.paired-document > .hunk'), rect),
       headings: Array.from(document.querySelectorAll('.hunk-heading'), pair),
       rows: Array.from(document.querySelectorAll('.diff-row[data-pair="code"]'), pair),
       spacers: { left: document.querySelectorAll('.code-side.left.empty').length, right: document.querySelectorAll('.code-side.right.empty').length },
@@ -269,12 +271,15 @@ async function geometry() {
 function assertAligned(measurements) {
   assert.equal(measurements.scrollers, 1, 'Both columns must use one shared vertical scroll container');
   assert.ok(measurements.rows.length > 100, 'Long fixture must exercise scrolling');
+  assert.ok(measurements.gutter > 0, 'The left margin is reserved for change actions');
   for (const [index, pair] of [measurements.banner, ...measurements.headings, ...measurements.rows].entries()) {
     assert.equal(pair.children, 2, 'Pair ' + index + ' has exactly two sides');
     assert.ok(pair.left.height > 0, 'Pair ' + index + ' has visible height');
     assert.ok(Math.abs(pair.left.y - pair.right.y) < 0.6, 'Pair ' + index + ' starts at the same vertical position');
     assert.ok(Math.abs(pair.left.height - pair.right.height) < 0.6, 'Pair ' + index + ' has equal side heights');
-    assert.ok(Math.abs(pair.left.width - measurements.banner.left.width) < 1.1, 'Pair ' + index + ' matches the original column width');
+    const margin = pair === measurements.banner ? 0 : measurements.gutter;
+    assert.ok(Math.abs(pair.left.x - measurements.banner.left.x - margin) < 1.1, 'Pair ' + index + ' starts after the fixed left margin');
+    assert.ok(Math.abs(pair.left.width + margin - measurements.banner.left.width) < 1.1, 'Pair ' + index + ' fills the original column beside the controls');
     assert.ok(Math.abs(pair.right.width - measurements.banner.right.width) < 1.1, 'Pair ' + index + ' matches the proposed column width');
   }
   for (const pair of [...measurements.headings, ...measurements.rows]) assert.ok(Math.abs(measurements.banner.right.x - pair.right.x) < 1.1, 'Banner and source column dividers align horizontally');
@@ -396,17 +401,22 @@ function assertInlinePresentation(snapshot, lineHighlight, onlyChanged, baseline
   }
   if (baseline) assert.deepEqual(inlineRects(snapshot), inlineRects(baseline), 'Hiding common text preserves every span position and width');
 }
+// Read CSS placement instead of the order of hidden and visible toolbar children in the DOM.
+function visibleActionButtons(group) {
+  return [...group.querySelectorAll('button')].filter(node=>node.getClientRects().length)
+    .sort((a,b)=>a.getBoundingClientRect().y-b.getBoundingClientRect().y || a.getBoundingClientRect().x-b.getBoundingClientRect().x);
+}
 async function inspectHunkActions(id) {
   return cdp.evaluate(`(() => {
     const row = Array.from(document.querySelectorAll('[data-hunk-row]')).find(node => node.dataset.hunkRow === ${JSON.stringify(id)});
     if (!row) throw new Error('Missing visible hunk action row');
-    const actions = row.querySelector('.inline-actions');
+    const actions = row.closest('.hunk').querySelector('.action-gutter .inline-actions');
     const rect = node => { if (!node) return null; const box = node.getBoundingClientRect(); return { x: box.x, right: box.right, height: box.height }; };
     const undo = Array.from(actions.querySelectorAll('button')).find(button => button.textContent === 'Undo');
     return { accept: rect(actions.querySelector('.button-accept')), why: rect(actions.querySelector('.why-toggle')),
       badge: rect(actions.querySelector('.badge')), undo: rect(undo), badgeText: actions.querySelector('.badge')?.textContent,
       changedSpans: row.closest('.hunk').querySelectorAll('.inline-changed').length,
-      whyCount: actions.querySelectorAll('.why-toggle').length, buttons: Array.from(actions.querySelectorAll('button'), button => button.textContent),
+      whyCount: actions.querySelectorAll('.why-toggle').length, buttons: (${visibleActionButtons})(actions).map(button => button.textContent),
       emptyPair: row.querySelectorAll('.code-side.empty').length === 2,
       hasLineNumbers: Boolean(row.querySelector('.code-side[data-line]')) };
   })()`);
@@ -422,11 +432,22 @@ async function clickUndo(id) {
   const message = await cdp.evaluate('window.__messages.filter(message => message.type === "undo").at(-1)');
   assert.deepEqual(message, { type: 'undo', filePath: fixture.files[0].path, hunkId: id, revision: fixture.revision });
 }
+async function expandNavigation(id) {
+  const opened = await cdp.evaluate('('+function(id) {
+    const block = [...document.querySelectorAll('[data-overview-hunk]')].find(node=>node.dataset.overviewHunk===id);
+    const toggle = block?.querySelector('.navigation-toggle[aria-expanded="false"]');
+    if (!toggle?.getClientRects().length) return false;
+    toggle.click(); return true;
+  }.toString()+')('+JSON.stringify(id)+')');
+  if (opened) await settle();
+}
 async function clickWhy(id) {
+  await expandNavigation(id);
   await cdp.evaluate('(() => { const existing=document.querySelector(".why-popover"); if(existing){existing.querySelector(".why-close").click();return;} const toggle=Array.from(document.querySelectorAll(".why-toggle")).find(item=>item.dataset.whyId==='+JSON.stringify(id)+'); if(!toggle || toggle.disabled)throw Error("Expected enabled actions button");toggle.click(); document.querySelector(".review-action-why")?.click(); })()');
   await settle();
 }
 async function clickMore(id) {
+  await expandNavigation(id);
   await cdp.evaluate('(() => {const button=[...document.querySelectorAll(".review-menu-toggle")].find(node=>node.dataset.whyId==='+JSON.stringify(id)+'),scroll=document.querySelector("[data-scroll-area]");if(!button)return;const r=button.getBoundingClientRect(),view=scroll.getBoundingClientRect();if(r.top<view.top||r.bottom>view.bottom)button.scrollIntoView({block:"nearest"});})()');await settle();
   await cdp.evaluate('(() => { const toggle=Array.from(document.querySelectorAll(".review-menu-toggle")).find(item=>item.dataset.whyId==='+JSON.stringify(id)+');if(!toggle || toggle.disabled)throw Error("Expected enabled actions button");toggle.click(); })()');
   await settle();
@@ -439,7 +460,22 @@ async function assertNoLayoutShift(before) {
 }
 
 async function editSnapshot() {
-  return cdp.evaluate("(() => { const editor = document.querySelector('.pending-editor'); if (!editor) return null; const area = editor.querySelector('textarea'); const box = editor.getBoundingClientRect(); const areaBox = area.getBoundingClientRect(); const gutter = editor.querySelector('.action-gutter').getBoundingClientRect(); return {draft:area.value, readOnly:area.readOnly, wrap:area.wrap, whiteSpace:getComputedStyle(area).whiteSpace, selection:[area.selectionStart,area.selectionEnd], direction:area.selectionDirection, scroll:[area.scrollTop,area.scrollLeft], error:editor.querySelector('.pending-editor-error')?.textContent, acceptDisabled:editor.querySelector('[data-focus-key=\"edit:accept\"]').disabled, focused:document.activeElement.dataset.focusKey, rect:{x:box.x,y:box.y,right:box.right,bottom:box.bottom}, area:{x:areaBox.x,right:areaBox.right,width:area.clientWidth,scrollWidth:area.scrollWidth}, gutter:{x:gutter.x,right:gutter.right}, position:getComputedStyle(editor).position, role:editor.getAttribute('role'), buttons:Array.from(editor.querySelectorAll('.inline-actions button'),node=>node.textContent), persisted:window.__savedState.editing}; })()");
+  return cdp.evaluate(`(() => {
+    const editor = document.querySelector('.pending-editor');
+    if (!editor) return null;
+    const area = editor.querySelector('textarea'), box = editor.getBoundingClientRect(), areaBox = area.getBoundingClientRect();
+    const block = editor.closest('.hunk,.pending-editor-fallback');
+    const actions = block.querySelector('.pending-editor-actions'), gutter = actions.closest('.action-gutter').getBoundingClientRect();
+    return {
+      draft:area.value, readOnly:area.readOnly, wrap:area.wrap, whiteSpace:getComputedStyle(area).whiteSpace,
+      selection:[area.selectionStart,area.selectionEnd], direction:area.selectionDirection, scroll:[area.scrollTop,area.scrollLeft],
+      error:editor.querySelector('.pending-editor-error')?.textContent, acceptDisabled:actions.querySelector('[data-focus-key="edit:accept"]').disabled,
+      focused:document.activeElement.dataset.focusKey, rect:{x:box.x,y:box.y,right:box.right,bottom:box.bottom},
+      area:{x:areaBox.x,right:areaBox.right,width:area.clientWidth,scrollWidth:area.scrollWidth}, gutter:{x:gutter.x,right:gutter.right},
+      position:getComputedStyle(editor).position, role:editor.getAttribute('role'),
+      buttons:Array.from(actions.querySelectorAll('button[data-focus-key^="edit:"]:not(.navigation-toggle,.review-pdf-link)'),node=>node.textContent), persisted:window.__savedState.editing
+    };
+  })()`);
 }
 async function directEditorSnapshot(id, remember = false) {
   return cdp.evaluate(`(() => {
@@ -511,7 +547,8 @@ function assertInlineEditor(snapshot, width) {
   assert.equal(snapshot.wrap, 'soft');
   assert.ok(['pre-wrap', 'break-spaces'].includes(snapshot.whiteSpace), 'Draft preserves source whitespace while soft-wrapping');
   assert.ok(snapshot.rect.x >= width / 2 - 10 && snapshot.rect.right <= width + 0.6, 'Editor stays in the proposed pane');
-  assert.ok(snapshot.area.x >= snapshot.rect.x && snapshot.area.right <= snapshot.gutter.x + 0.6, 'Draft text ends before the action rail');
+  assert.ok(snapshot.gutter.right <= snapshot.rect.x + 0.6, 'Editing keeps all actions to the left of the editor');
+  assert.ok(snapshot.area.x >= snapshot.rect.x && snapshot.area.right <= snapshot.rect.right + 0.6, 'Draft text stays inside the editor');
   assert.ok(snapshot.area.scrollWidth <= snapshot.area.width + 1, 'The draft is fully readable without horizontal scrolling');
   assert.deepEqual([...snapshot.buttons].sort(), ['Accept', 'Ignore', '⋯'], 'Editing keeps the normal decision controls');
 }
@@ -546,12 +583,12 @@ async function runLanguageHighlightTests(width) {
       await resetFixture(width);
       const current = singleLineFixture(before+'\n',after+'\n');
       await cdp.evaluate('window.__setReview('+JSON.stringify(current)+')'); await settle();
-      const visible = await cdp.evaluate('(()=>{const result={};for(const side of ["left","right"]){const cell=document.querySelector(".hunk .code-side."+side),source=cell.querySelector(".code-source"),code=source.querySelector(".code-text"),box=source.getBoundingClientRect(),gutter=cell.querySelector(".action-gutter")?.getBoundingClientRect();result[side]={text:code.textContent,changed:Array.from(code.querySelectorAll(".inline-changed"),node=>node.textContent),width:source.clientWidth,scroll:source.scrollWidth,right:box.right,gutter:gutter?.left};}return result;})()');
+      const visible = await cdp.evaluate('(()=>{const result={};for(const side of ["left","right"]){const cell=document.querySelector(".hunk .code-side."+side),source=cell.querySelector(".code-source"),code=source.querySelector(".code-text"),box=source.getBoundingClientRect(),gutter=cell.closest(".hunk").querySelector(".action-gutter").getBoundingClientRect();result[side]={text:code.textContent,changed:Array.from(code.querySelectorAll(".inline-changed"),node=>node.textContent),width:source.clientWidth,scroll:source.scrollWidth,left:box.left,gutter:gutter.right};}return result;})()');
       assert.equal(visible.left.text,before); assert.equal(visible.right.text,after);
       assert.deepEqual(visible.left.changed,oldChanged,before+' old highlights');
       assert.deepEqual(visible.right.changed,newChanged,after+' new highlights');
       for(const side of ['left','right']) assert.ok(visible[side].scroll<=visible[side].width+1,'Highlight grouping cannot hide source text');
-      assert.ok(visible.right.right<=visible.right.gutter+.6,'Highlights stay inside the code column before buttons');
+      assert.ok(visible.left.gutter<=visible.left.left+.6,'Highlights stay inside the code column beyond the left margin');
       assertAligned(await geometry()); await assertTextProjection();
       assert.equal(await cdp.evaluate('window.__messages.some(message=>["decide","undo","editAndAccept"].includes(message.type))'),false);
     }
@@ -894,6 +931,49 @@ async function runClipboardTests(width) {
   };
   for(const mode of ['sideBySide','unified']) {
     const label=width+'px '+mode;
+    await runTest(label+': copy buttons target only their own block, including the unsaved draft',async()=>{
+      const before='  Old first 한글😀.\n\n  Old last.\n',after='  New first <tag>.\n  New last.\n';
+      const draft='    Unsaved first.\n\n  Unsaved last 😀.';
+      for(const [original,proposal] of [[before,after],['',after],[before,'']]) {
+        await begin(mode,original,proposal);
+        // A fresh page owns this stub. No test attempts to read or write the desktop clipboard.
+        await cdp.evaluate('window.__blockCopies=[];void Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async text=>{window.__blockCopies.push(text);}}})');
+        const expected=[];
+        const state=await cdp.evaluate('structuredClone(window.__review)');
+        const copySide=async(side,text)=>{
+          const point=await cdp.evaluate('('+function(side){
+            const first=document.querySelector('.hunk .code-side.'+side);
+            const buttons=document.querySelectorAll('.hunk .code-side.'+side+' .copy-block');
+            if(buttons.length!==1 || !first?.contains(buttons[0])) throw Error('Expected one copy button on the first '+side+' line');
+            first.scrollIntoView({block:'nearest'});
+            const cell=first.getBoundingClientRect(),button=buttons[0].getBoundingClientRect();
+            const divider = side === 'removed' && document.querySelector('.review-app:not(.layout-unified) .pane-splitter');
+            const right = divider ? divider.getBoundingClientRect().left : cell.right;
+            const source = first.querySelector('.code-source').getBoundingClientRect();
+            if (source.right > button.left + .7) throw Error('Copy button overlaps the text');
+            return {x:button.x+button.width/2,y:button.y+button.height/2,right:right-button.right,top:button.top-cell.top};
+          }.toString()+')('+JSON.stringify(side)+')');
+          assert.ok(point.right>=-.7 && point.right<=12 && point.top>=-.7 && point.top<=12,'Copy is inside the upper right corner');
+          const {x,y}=point;
+          await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});await settle();
+          await clickReviewSurface('.hunk .code-side.'+side+' .copy-block');
+          expected.push(text);
+          assert.deepEqual(await cdp.evaluate('window.__blockCopies'),expected,'Each click copies all and only the visible lines from one side');
+        };
+        assert.equal(await cdp.evaluate('document.querySelectorAll(".copy-block").length'),Number(!!original)+Number(!!proposal));
+        if(original) await copySide('removed',original.slice(0,-1));
+        if(proposal) await copySide('added',proposal.slice(0,-1));
+        assert.equal(await editSnapshot(),null,'Copy does not start an edit');
+        if(original && proposal) {
+          await openEdit('direct');await writeDraft(draft);
+          await copySide('added',draft);await copySide('removed',original.slice(0,-1));
+          assert.equal((await editSnapshot()).draft,draft);
+          await cdp.evaluate('document.querySelector(".pending-editor textarea").focus()');await editorKey('Escape');
+        }
+        assert.equal(await cdp.evaluate('window.__messages.some(m=>["decide","decideFile","editPending","editAndAccept","ignoreEdited"].includes(m.type))'),false);
+        assert.deepEqual(await cdp.evaluate('window.__review'),state);
+      }
+    });
     await runTest(label+': editor Ctrl/Cmd clipboard shortcuts stay native and single-cursor copy cut paste preserve Unicode and undo',async()=>{
       await begin(mode);await openEdit('direct');
       const draft='alpha 한글😀\nbeta';await writeDraft(draft);
@@ -1115,7 +1195,7 @@ async function runEditorTests(width) {
     const clickedRowStart = fixture.files[0].hunks[0].after.indexOf('\n') + 1;
     const clickedRowEnd = fixture.files[0].hunks[0].after.indexOf('\n', clickedRowStart);
     assert.ok(opened.selection[0] >= clickedRowStart && opened.selection[0] <= clickedRowEnd, 'Caret starts within the clicked proposed row');
-    assert.equal(await cdp.evaluate("Array.from(document.querySelectorAll('.inline-actions button,.file-actions button')).filter(button=>!button.dataset.focusKey?.startsWith('edit:')).every(button=>button.disabled)"), true, 'Drafting blocks review decisions');
+    assert.equal(await cdp.evaluate("Array.from(document.querySelectorAll('.inline-actions button:not(.original-line-button,.original-pdf-button,.navigation-toggle,.review-pdf-link),.file-actions button')).filter(button=>!button.dataset.focusKey?.startsWith('edit:')).every(button=>button.disabled)"), true, 'Drafting blocks review decisions');
     const messages = await cdp.evaluate('window.__messages.length');
     await cdp.evaluate("Array.from(document.querySelectorAll('.inline-actions button')).find(node=>node.textContent==='Accept'&&!node.dataset.focusKey?.startsWith('edit:'))?.click()");
     assert.equal(await cdp.evaluate('window.__messages.length'), messages, 'Disabled Accept cannot submit a decision');
@@ -1871,6 +1951,7 @@ async function runEditorDecisionTests(width) {
   });
   await runTest(width+'px: editing Why preserves the draft and correlated Ignore discards it only after success',async()=>{
     await resetFixture(width);await openEdit('grow');await writeDraft('An unaccepted local draft.');
+    await expandNavigation('grow');
     const original=await originalProjection(),before=await geometry();
     await clickWhy('grow');assert.equal((await editSnapshot()).draft,'An unaccepted local draft.');await assertNoLayoutShift(before);
     await cdp.evaluate('document.querySelector(".why-popover .why-close").click()');await settle();
@@ -2224,6 +2305,31 @@ async function assertOpeningChange(id,unified) {
   return view;
 }
 async function runOpenNavigationTests(width) {
+  for (const unified of [true,false]) {
+    await runTest(width+'px '+(unified?'unified':'split')+': PDF links reveal the exact change, including retained decisions',async()=>{
+      const data=openingFixture('examples/manuscript.tex'), hunks=data.files[0].hunks;
+      hunks[2].decision='ignored';
+      const reveal=id=>({type:'revealFirstChange',hunkId:id});
+      const send=async id=>{
+        await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:'+JSON.stringify(reveal(id))+'}))');
+        await settle();
+      };
+      const offset=id=>cdp.evaluate('('+function(id){
+        const scroll=document.querySelector('[data-scroll-area]');
+        const node=[...scroll.querySelectorAll('[data-overview-hunk]')].find(item=>item.dataset.overviewHunk===id);
+        return node.getBoundingClientRect().top-scroll.getBoundingClientRect().top;
+      }.toString()+')('+JSON.stringify(id)+')');
+      await freshOpeningFixture(width,unified,data,[reveal(hunks[1].id)]);
+      assert.ok(Math.abs(await offset(hunks[1].id)-8)<1.1);
+      await send(hunks[2].id);
+      assert.ok(Math.abs(await offset(hunks[2].id)-8)<1.1);
+      await send('no-such-id');
+      assert.ok(Math.abs(await offset(hunks[2].id)-8)<1.1,'A stale PDF link must never jump to another change');
+      assert.match(await cdp.evaluate('document.querySelector(".notice-error")?.textContent'),/no longer in the request/);
+      assert.deepEqual((await openingSnapshot()).decisions,[]);
+      await revealOpeningChange();await assertOpeningChange(hunks[0].id,unified);
+    });
+  }
   await runTest(width + 'px unified: returning from the PDF button restores text wrapping, the scrollbar and the reading position', async () => {
     const state = await freshOpeningFixture(width, true, openingFixture('examples/manuscript.tex'));
     const file = state.files[0];
@@ -2444,6 +2550,24 @@ async function runRetainedLayoutTests(width) {
   }
 }
 
+async function assertFullWidthTargets(markers, pending) {
+  const [red,green] = pending.map(m=>m.rect);
+  assert.equal(red.right,green.x);
+  assert.equal(red.width,green.width);
+  let previousY = -Infinity;
+  for (const {id,rect} of markers) {
+    assert.equal(rect.x,red.x);
+    assert.equal(rect.width,red.width+green.width,'A resolved marker fills both scrollbar channels');
+    const y = rect.y + rect.height/2;
+    assert.ok(y >= previousY + 1,'Each neighboring change has a distinct vertical click target');
+    previousY = y;
+    for (const slot of [red,green]) {
+      const x = slot.x + slot.width/2;
+      assert.equal(await cdp.evaluate('document.elementFromPoint('+x+','+y+')?.dataset.overviewTarget'),id,
+        'Both halves of the resolved band must target '+id);
+    }
+  }
+}
 async function runCoveredOverviewTests(width) {
   for (const unified of [false,true]) {
     await resetFixture(width); if ((await unifiedSnapshot()).unified!==unified) await toggleLayout();
@@ -2475,7 +2599,43 @@ async function runCoveredOverviewTests(width) {
       }
       await cdp.evaluate('document.documentElement.style.removeProperty("--vscode-scrollbarSlider-background");document.documentElement.style.removeProperty("--vscode-scrollbarSlider-hoverBackground")');
     });
-    await runTest(width+'px '+(unified?'unified':'side-by-side')+': Accept all keeps overlapping ignored and accepted markers separately clickable', async () => {
+    await runTest(width+'px '+(unified?'unified':'side-by-side')+': two Accepts and a nearby Ignore stay full width alongside a pending replacement', async () => {
+      const dense = quickFixture([500,501,502,503],1000);
+      const ids = dense.files[0].hunks.map(h=>h.id);
+      await cdp.evaluate('window.__setReview('+JSON.stringify(dense)+')');await settle();
+      for (const [index,action] of ['accept','accept','ignore'].entries()) await clickOpeningAction(ids[index],action);
+      const {markers}=await overviewSnapshot();
+      assert.deepEqual(markers.map(m=>[m.id,m.kind]),[
+        [ids[0],'added'],[ids[1],'added'],[ids[2],'removed'],[ids[3],'removed'],[ids[3],'added']
+      ]);
+      const resolved=markers.slice(0,3),pending=markers.slice(3);
+      assert.equal(pending[0].rect.y,pending[1].rect.y,'Both pending colors occupy the same row');
+      await assertFullWidthTargets(resolved,pending);
+      for (const {id,rect} of markers) {
+        const point={x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+        await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
+        await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});await settle();
+        const offset=await cdp.evaluate('document.querySelector('+JSON.stringify('[data-overview-hunk="'+id+'"]')+').getBoundingClientRect().top-document.querySelector("[data-scroll-area]").getBoundingClientRect().top');
+        assert.ok(Math.abs(offset-40)<1.1,'The marker locates its own change '+id);
+      }
+      assert.deepEqual(await cdp.evaluate('window.__review.files[0].hunks.map(h=>h.decision)'),['accepted','accepted','ignored','pending']);
+    });
+    await runTest(width+'px '+(unified?'unified':'side-by-side')+': a long run of decisions stays aligned with its source section', async () => {
+      const dense = quickFixture(Array.from({length:120}, (_,i)=>150+i), 550);
+      dense.files[0].hunks.forEach((h,i)=>h.decision=i%2?'accepted':'ignored');
+      await cdp.evaluate('window.__setReview('+JSON.stringify(dense)+')');await settle();
+      const offsets = await cdp.evaluate(`(() => {
+        const scroll=document.querySelector('[data-scroll-area]'),rail=document.querySelector('.change-scrollbar');
+        const top=scroll.getBoundingClientRect().top-scroll.scrollTop;
+        const ratio=rail.clientHeight/scroll.scrollHeight;
+        const blocks=Array.from(scroll.querySelectorAll('[data-overview-hunk]'));
+        return Array.from(rail.querySelectorAll('.change-scrollbar-marker'),(m,i)=>
+          parseFloat(m.style.top)-(blocks[i].getBoundingClientRect().top-top)*ratio);
+      })()`);
+      assert.equal(offsets.length,120);
+      assert.ok(offsets.every(offset=>Math.abs(offset)<4.6),'Markers stay within a marker height plus pixel rounding of the matching rows');
+    });
+    await runTest(width+'px '+(unified?'unified':'side-by-side')+': Accept all keeps adjacent ignored and accepted markers separately clickable', async () => {
       const dense = quickFixture([220,221,222,500,501,999,1000], 1000);
       const hunks = dense.files[0].hunks;
       for (const i of [0,1,6]) hunks[i].decision = 'ignored';
@@ -2489,21 +2649,12 @@ async function runCoveredOverviewTests(width) {
       await settle();
       const {markers} = await overviewSnapshot();
       assert.deepEqual(markers.map(m => m.kind), ['removed','removed','added','added','added','added','removed']);
-      assert.deepEqual(markers.map(m => m.rect.width), [half,half,half,2*half,2*half,half,half]);
-      // Check both paint orders, including two markers clamped to the bottom of the rail.
-      for (const [left,right] of [[1,2],[6,5]]) {
-        const red = markers[left].rect, green = markers[right].rect;
-        assert.equal(red.right, green.x);
-        const y = (Math.max(red.y,green.y) + Math.min(red.bottom,green.bottom)) / 2;
-        assert.ok(y < Math.min(red.bottom,green.bottom));
-        for (const index of [left,right]) {
-          const x = markers[index].rect.x + half / 2;
-          assert.equal(await cdp.evaluate('document.elementFromPoint('+x+','+y+').dataset.overviewTarget'), hunks[index].id);
-        }
-      }
+      assert.deepEqual(markers.map(m=>m.id),hunks.map(h=>h.id));
+      // Includes both color orders and two changes at the bottom edge of the rail.
+      await assertFullWidthTargets(markers,pending);
       await cdp.send('Emulation.setDeviceMetricsOverride',{width,height:4200,deviceScaleFactor:1,mobile:false});
       await settle();
-      assert.ok((await overviewSnapshot()).markers.every(m => m.rect.width === 2*half), 'Separated markers regain their full width after resize');
+      assert.ok((await overviewSnapshot()).markers.every(m => m.rect.width === 2*half), 'Separated markers remain full width after resize');
       await resetFixture(width);
     });
   }
@@ -2813,19 +2964,28 @@ async function originalLineSnapshot(id) {
   return cdp.evaluate(`(() => {
     const block=[...document.querySelectorAll('[data-overview-hunk]')].find(node=>node.dataset.overviewHunk===${JSON.stringify(id)});
     const go=block?.querySelector('.original-line-button'),pdf=block?.querySelector('.original-pdf-button');
-    const refresh=block?.querySelector('.original-refresh-button'),buttons=[...block.querySelectorAll('.inline-actions button')];
+    const badge=block.querySelector('.inline-actions > .badge'), undo=block.querySelector('.inline-actions > [data-focus-key$=":undo"]');
+    const refresh=document.querySelector('.pane-banner.left .original-refresh-button');
+    const buttons=(${visibleActionButtons})(block.querySelector('.inline-actions'));
+    const toggle=buttons.find(node=>node.classList.contains('navigation-toggle'));
     const accept=buttons.find(node=>node.textContent==='Accept'),ignore=buttons.find(node=>node.textContent==='Ignore'),more=buttons.find(node=>node.classList.contains('review-menu-toggle'));
-    const rect=node=>{if(!node)return null;const r=node.getBoundingClientRect();return{x:r.x,y:r.y,right:r.right,bottom:r.bottom,width:r.width,height:r.height};};
-    return {count:block.querySelectorAll('.original-line-button').length,pdfCount:block.querySelectorAll('.original-pdf-button').length,go:rect(go),pdf:rect(pdf),refresh:rect(refresh),accept:rect(accept),ignore:rect(ignore),more:rect(more),
-      original:rect(go?.closest('.code-side')),proposed:rect(accept?.closest('.code-side')),
+    const rect=node=>{if(!node?.getClientRects().length)return null;const r=node.getBoundingClientRect();return{x:r.x,y:r.y,right:r.right,bottom:r.bottom,width:r.width,height:r.height};};
+    return {count:block.querySelectorAll('.original-line-button').length,pdfCount:block.querySelectorAll('.original-pdf-button').length,go:rect(go),pdf:rect(pdf),accept:rect(accept),ignore:rect(ignore),more:rect(more),
+      reviewPdf:rect(block.querySelector('.review-pdf-link')),toggle:rect(toggle),expanded:toggle?.getAttribute('aria-expanded'),height:rect(block).height,
+      lineHeight:parseFloat(getComputedStyle(block.querySelector('.code-side') || block).lineHeight),
+      gutter:rect(block.querySelector('.action-gutter')),body:rect(block.querySelector('.hunk-body')),
+      badge:rect(badge),undo:rect(undo),undoFits:undo && undo.scrollWidth<=undo.clientWidth,
+      badgeFont:badge && getComputedStyle(badge).fontSize,linkFont:go && getComputedStyle(go).fontSize,
+      controls:buttons.map(node=>node===toggle?'Toggle':node.textContent),
       text:go?.textContent,title:go?.title,disabled:go?.disabled,pdfText:pdf?.textContent,pdfTitle:pdf?.title,pdfDisabled:pdf?.disabled,
-      firstRemoved:Boolean(go&&block.querySelector('.code-side.removed')===go.closest('.code-side')),
+      hasRemoved:Boolean(block.querySelector('.code-side.removed')),
       quickDecision:go?.dataset.quickDecision,pdfQuickDecision:pdf?.dataset.quickDecision,
-      refreshDisabled:refresh?.disabled,refreshLabel:refresh?.getAttribute('aria-label'),
-      refreshQuickDecision:refresh?.dataset.quickDecision,refreshInFirstRemoved:refresh?.closest('.code-side')===block.querySelector('.code-side.removed')};
+      refreshDisabled:refresh?.disabled,
+      inlineRefresh:block.querySelectorAll('.original-refresh-button').length};
   })()`);
 }
 async function clickOriginalLine(id, pdf = false) {
+  await expandNavigation(id);
   const point=await cdp.evaluate(`(() => {const block=[...document.querySelectorAll('[data-overview-hunk]')].find(node=>node.dataset.overviewHunk===${JSON.stringify(id)}),button=block.querySelector(${JSON.stringify(pdf?'.original-pdf-button':'.original-line-button')});button.scrollIntoView({block:'nearest'});const r=button.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
   await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});
   await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});await settle();
@@ -2950,47 +3110,62 @@ async function runOriginalLineTests(width) {
     await quickToggle(false);await resetFixture(width);if((await unifiedSnapshot()).unified!==unified)await toggleLayout();
   };
   const navigationMessages=()=>cdp.evaluate('window.__messages.filter(message=>["openTargetLine","openTargetPdf"].includes(message.type))');
-  const assertSize=(view,unified,insertion=false)=>{
+  const assertNavigationStays=(before,after)=>{
+    assert.equal(after.count,1); assert.equal(after.pdfCount,1);
+    assert.equal(after.disabled,false); assert.equal(after.pdfDisabled,false);
+    assert.equal(after.inlineRefresh,0,'Refresh belongs to the banner');
+    assert.equal(after.badge.x,after.go.x);
+    assert.equal(after.badge.right,after.pdf.right,'The status spans the two navigation buttons');
+    assert.equal(after.badgeFont,after.linkFont);
+    assert.equal(after.badge.height,after.go.height);
+    assert.ok(after.undoFits && after.badge.right < after.undo.x,'Undo has its own full slot');
+    for (const slot of ['go','pdf']) {
+      const position=view=>[view[slot].x,view[slot].y-view.gutter.y,view[slot].width,view[slot].height];
+      assert.deepEqual(position(after),position(before),slot+' keeps its slot after a decision');
+    }
+  };
+  const assertSize=(view,insertion=false)=>{
     assert.equal(view.count,1,'Each pending block has one source navigation control');
     assert.equal(view.pdfCount,1,'Each pending block has one PDF navigation control');
-    assert.equal(view.text,'TeX');assert.equal(view.pdfText,'PDF');assert.equal(view.firstRemoved,!insertion);
-    assert.equal(view.go.height,view.accept.height);assert.equal(view.go.height,18);assert.equal(view.pdf.height,view.ignore.height);
-    assert.ok(Math.abs(view.go.width-view.accept.width)<.7,'Source has the same width as Accept');
-    assert.ok(Math.abs(view.pdf.width-view.ignore.width)<.7,'PDF has the same width as Ignore');
-    assert.ok(Math.abs((view.pdf.x-view.go.right)-(view.ignore.x-view.accept.right))<.7,'Navigation and decision buttons use the same gap');
+    assert.equal(view.hasRemoved,!insertion);
+    assert.equal(view.inlineRefresh,0,'Refresh belongs to the banner');
+    assert.deepEqual(view.controls,view.toggle ? ['Accept','Ignore','Toggle','.tex','.pdf','⋯'] : ['Accept','Ignore','⋯','.tex','.pdf','.rr.pdf']);
+    assert.ok(view.gutter.x>=0 && view.gutter.right<=view.body.x+.7,'One left margin separates controls from code');
+    const topRow=[view.accept,view.ignore,view.toggle || view.more];
+    const bottomRow=view.toggle ? [view.go,view.pdf,view.more] : [view.go,view.pdf,view.reviewPdf];
+    for(const row of [topRow,bottomRow]) {
+      for (const [index,item] of row.entries()) {
+        assert.equal(item.height,18);
+        assert.ok(item.width>0 && item.x>=view.gutter.x-.7 && item.right<=view.gutter.right+.7,'Buttons fit horizontally in the left margin');
+        assert.ok(item.y>=view.gutter.y-.7 && item.bottom<=view.gutter.bottom+.7,'Buttons fit vertically in the left margin');
+        assert.ok(Math.abs(item.y-row[0].y)<.7,'Controls in a row share a baseline');
+        if (index) assert.ok(row[index-1].right<item.x,'Neighboring controls have space between them');
+      }
+    }
+    for(const [i,bottom] of bottomRow.entries()) {
+      const top=topRow[i];
+      assert.ok(top.bottom<=bottom.y+.7,'Navigation sits below decisions');
+      assert.ok(Math.abs(top.x-bottom.x)<.7 && Math.abs(top.width-bottom.width)<.7,'Corresponding controls share one column');
+    }
     assert.equal(view.quickDecision,undefined,'Source navigation is excluded from Quick Review decisions');
     assert.equal(view.pdfQuickDecision,undefined,'PDF navigation is excluded from Quick Review decisions');
-    if(unified || insertion){
-      assert.ok(Math.abs(view.go.x-view.accept.x)<.7,'Source aligns with Accept');
-      assert.ok(Math.abs(view.pdf.x-view.ignore.x)<.7,'PDF aligns with Ignore');
-    }
-    if(insertion){
-      assert.equal(view.refresh,null,'An insertion has no original text to refresh');
-      assert.ok(view.go.y>=view.accept.bottom-.7 && view.pdf.y>=view.ignore.bottom-.7,'Insertion navigation is below the decision controls');
-      assert.ok(view.go.x>=view.proposed.x-.7 && view.pdf.right<=view.proposed.right+.7 && view.pdf.bottom<=view.original.bottom+.7);
-      return;
-    }
-    if(unified)assert.ok(Math.abs(view.refresh.x-view.more.x)<.7,'Refresh starts directly above the ellipsis');
-    assert.ok(view.go.x>=view.original.x-.7&&view.refresh.right<=view.original.right+.7,'All controls stay inside the original pane');
-    assert.ok(view.refresh.x>view.pdf.right && Math.abs(view.refresh.width-view.more.width)<.7,'Refresh occupies the matching third slot');
-    assert.equal(view.refresh.height,view.more.height);
-    assert.equal(view.refreshInFirstRemoved,true);
-    assert.equal(view.refreshQuickDecision,undefined);
-    assert.match(view.refreshLabel,/Refresh original for change/);
+    if(view.toggle) assert.equal(view.expanded,'true');
   };
   for(const unified of [false,true]) {
     const label=width+'px '+(unified?'unified':'side-by-side')+' original navigation';
     await runTest(label+': TeX and PDF occupy the Accept and Ignore slots and navigate without deciding',async()=>{
-      await reset(unified);const view=await originalLineSnapshot('grow');assertSize(view,unified);assert.equal(view.disabled,false);assert.equal(view.pdfDisabled,false);assert.match(view.pdfTitle,/SyncTeX/i);
+      await reset(unified);const view=await originalLineSnapshot('grow');assertSize(view);assert.equal(view.disabled,false);assert.equal(view.pdfDisabled,false);assert.match(view.pdfTitle,/SyncTeX/i);
       const before=await cdp.evaluate('structuredClone(window.__review)');await clickOriginalLine('grow');await clickOriginalLine('grow',true);
       assert.deepEqual(await navigationMessages(),['openTargetLine','openTargetPdf'].map(type=>({type,filePath:fixture.files[0].path,hunkId:'grow',revision:fixture.revision})));
       assert.deepEqual(await cdp.evaluate('window.__review'),before,'Navigation does not change proposals or decisions');
       assert.equal(await cdp.evaluate('window.__messages.some(message=>["decide","decideFile","editPending","editAndAccept","ignoreEdited"].includes(message.type))'),false);
       await screenshot('original-line-'+width+'-'+(unified?'unified':'split'));
     });
-    await runTest(label+': original refresh targets a pending red row even when the block conflicts',async()=>{
+    await runTest(label+': the banner refresh targets the conflicting pending original and respects edit locks',async()=>{
       await reset(unified);
-      const selector = '[data-overview-hunk="grow"] .original-refresh-button';
+      const selector = '.pane-banner.left .original-refresh-button';
+      assert.equal(await cdp.evaluate('document.querySelectorAll(".original-refresh-button").length'),1);
+      assert.equal(await cdp.evaluate('document.querySelectorAll(".hunk .original-refresh-button").length'),0);
       const payloads = () => cdp.evaluate('window.__messages.filter(message=>message.type==="refreshOriginal")');
       for (const mode of ['untrusted','busy','file-issue','draft']) {
         await reset(unified);
@@ -3021,20 +3196,101 @@ async function runOriginalLineTests(width) {
     });
     await runTest(label+': editing preserves draft and selection when either navigation control is clicked',async()=>{
       await reset(unified);await openEdit('shrink');await writeDraft('Unsaved replacement.\nSecond proposed line.');
-      const before=await editSnapshot(),view=await originalLineSnapshot('shrink');assertSize(view,unified);
+      const before=await editSnapshot(),view=await originalLineSnapshot('shrink');assertSize(view);
       for(const pdf of [false,true]) {
         await clickOriginalLine('shrink',pdf);const after=await editSnapshot();assert.equal(after.draft,before.draft);
         assert.deepEqual(after.selection,before.selection);assert.equal((await navigationMessages()).at(-1).hunkId,'shrink');
       }
       assert.equal(await cdp.evaluate('window.__messages.some(message=>["editPending","editAndAccept","ignoreEdited"].includes(message.type))'),false,'Navigation never saves or accepts the draft');
     });
-    await runTest(label+': single and multiline insertions have one TeX/PDF pair without a refresh action',async()=>{
+    await runTest(label+': banner refresh chooses a pending original and prioritizes conflicts',async()=>{
+      const options='.refresh-original-dialog .refresh-option[data-refresh-id]';
+      const payloads=()=>cdp.evaluate('window.__messages.filter(m=>m.type==="refreshOriginal")');
+      for(const conflicts of [false,true]) {
+        await reset(unified);
+        const next=structuredClone(fixture);
+        next.rawRevision='refresh-test';
+        if(conflicts) for(const h of next.files[0].hunks) {
+          if(['delete','shrink'].includes(h.id)) h.conflict='Manual edit.';
+        }
+        await cdp.evaluate('window.__setReview('+JSON.stringify(next)+')');await settle();
+        await clickReviewSurface('.pane-banner.left .original-refresh-button');
+        const ids=await cdp.evaluate('[...document.querySelectorAll('+JSON.stringify(options)+')].map(node=>node.dataset.refreshId).sort()');
+        assert.deepEqual(ids,conflicts?['delete','shrink']:['delete','grow','shrink']);
+        assert.deepEqual(await payloads(),[],'Opening a chooser does not refresh any proposals');
+        await clickReviewSurface('.refresh-option[data-refresh-id="shrink"]');
+        assert.deepEqual(await payloads(),[{type:'refreshOriginal',filePath:next.files[0].path,hunkId:'shrink',rawRevision:next.rawRevision}]);
+        assert.equal(await cdp.evaluate('Boolean(document.querySelector(".refresh-original-dialog"))'),false);
+        await cdp.evaluate('window.__setReview(structuredClone(window.__review))');await settle();
+      }
+    });
+    await runTest(label+': the compact triangle reveals navigation and collapses back to one row without deciding',async()=>{
+      const next=singleLineFixture('','A.\n');
+      next.files[0].hunks[0].tags=['add'];
+      await freshOpeningFixture(width,unified,next);await revealOpeningChange();
+      const selector='[data-overview-hunk="direct"] .navigation-toggle';
+      const before=await originalLineSnapshot('direct');
+      assert.deepEqual(before.controls,['Accept','Ignore','Toggle']);
+      assert.equal(before.expanded,'false');assert.equal(before.go,null);assert.equal(before.pdf,null);
+      assert.equal(before.more,null);assert.equal(before.reviewPdf,null);
+      assert.ok(Math.abs(before.height-before.lineHeight)<1.1,'A compact change occupies a single code line');
+      assert.equal(await cdp.evaluate('document.querySelector(".navigation-toggle").textContent'),'');
+      await clickReviewSurface(selector);
+      const expanded=await originalLineSnapshot('direct');
+      assert.equal(expanded.expanded,'true');assertSize(expanded,true);
+      assert.ok(expanded.height>before.height);assert.equal(expanded.reviewPdf,null);
+      await clickReviewSurface(selector);
+      const after=await originalLineSnapshot('direct');
+      assert.equal(after.expanded,'false');assert.equal(after.height,before.height);
+      assert.deepEqual(after.controls,before.controls);
+      assert.equal(await editSnapshot(),null);
+      assert.equal(await cdp.evaluate('window.__messages.some(m=>["decide","decideFile","editPending","editAndAccept","ignoreEdited","reviewActions","openTargetLine","openTargetPdf","openPdfReview","refreshOriginal"].includes(m.type))'),false);
+      assert.deepEqual(await cdp.evaluate('window.__review'),next);
+    });
+    if(width===1200) await runTest(label+': wrapping and unwrapping a single line switches the action layout',async()=>{
+      await freshOpeningFixture(width,unified,singleLineFixture('','W'.repeat(36)+'\n'));await revealOpeningChange();
+      const before=await originalLineSnapshot('direct');
+      assert.equal(before.expanded,'false');
+      const resize=async w=>{
+        await cdp.send('Emulation.setDeviceMetricsOverride',{width:w,height:850,deviceScaleFactor:1,mobile:false});
+        await settle();await settle();
+        return originalLineSnapshot('direct');
+      };
+      const wrapped=await resize(390);
+      assert.ok(wrapped.height>=2*wrapped.lineHeight-.7);
+      assert.equal(wrapped.toggle,null);assertSize(wrapped,true);
+      const restored=await resize(width);
+      assert.equal(restored.height,before.height);assert.deepEqual(restored.controls,before.controls);
+    });
+    await runTest(label+': review PDF links target the correct change in the toolbar and compact menu',async()=>{
+      const sent=()=>cdp.evaluate('window.__messages.filter(m=>m.type==="openPdfReview")');
+      const pdfReview={supported:true,available:false,imported:false,filename:'manuscript.tex.rr.pdf'};
+      await reset(unified);
+      const selector='[data-overview-hunk="grow"] .review-pdf-link';
+      for(const available of [false,true]) {
+        await cdp.evaluate('window.__setReview({...structuredClone(window.__fixture),pdfReview:'+JSON.stringify({...pdfReview,available})+'})');await settle();
+        const disabled=await cdp.evaluate('document.querySelector('+JSON.stringify(selector)+').disabled');
+        assert.equal(disabled,!available);
+        await clickReviewSurface(selector);
+        assert.deepEqual(await sent(),available?[{type:'openPdfReview',filePath:fixture.files[0].path,hunkId:'grow',revision:fixture.revision}]:[]);
+      }
+      const next=singleLineFixture('','A.\n');
+      next.pdfReview={...pdfReview,available:true};
+      await freshOpeningFixture(width,unified,next);await revealOpeningChange();await clickMore('direct');
+      assert.equal(await cdp.evaluate('document.querySelector(".review-action-menu .review-action-pdf").textContent'),'Go to .rr.pdf');
+      await clickReviewSurface('.review-action-menu .review-action-pdf');
+      assert.deepEqual(await sent(),[{type:'openPdfReview',filePath:next.files[0].path,hunkId:'direct',revision:next.revision}]);
+      assert.deepEqual(await cdp.evaluate('window.__review'),next);
+    });
+    await runTest(label+': single and multiline insertions support source and PDF navigation',async()=>{
       for(const [id,next] of [['direct',singleLineFixture('','A new line.\n')],['insert',fixture]]){
-        await freshOpeningFixture(width,unified,next);await revealOpeningChange();
+        await freshOpeningFixture(width,unified,next);await revealOpeningChange();await expandNavigation(id);
         const view=await originalLineSnapshot(id);
         const viewport=(await quickSnapshot()).scroll.rect;
         assert.ok(view.accept.y>=viewport.y && view.pdf.bottom<=viewport.bottom,'Insertion actions are fully visible on first open');
-        assertSize(view,unified,true);assert.equal(view.disabled,false);assert.equal(view.pdfDisabled,false);
+        assertSize(view,true);assert.equal(view.disabled,false);assert.equal(view.pdfDisabled,false);
+        if(id==='direct') assert.equal(view.refreshDisabled,true,'No original can be refreshed in an insertion-only file');
+        assert.equal(await cdp.evaluate('window.__messages.some(m=>m.type==="refreshOriginal")'),false);
         await clickOriginalLine(id);await clickOriginalLine(id,true);
         assert.deepEqual(await navigationMessages(),['openTargetLine','openTargetPdf'].map(type=>({type,filePath:next.files[0].path,hunkId:id,revision:next.revision})));
         assert.equal(await editSnapshot(),null);
@@ -3042,7 +3298,8 @@ async function runOriginalLineTests(width) {
         await screenshot('insertion-nav-'+id+'-'+width+'-'+(unified?'unified':'split'));
         await openEdit(id);await writeDraft('Unsaved insertion.');
         const draft=await editSnapshot();
-        assertSize(await originalLineSnapshot(id),unified,true);
+        await expandNavigation(id);
+        assertSize(await originalLineSnapshot(id),true);
         await clickOriginalLine(id);await clickOriginalLine(id,true);
         const after=await editSnapshot();
         assert.equal(after.draft,draft.draft);assert.deepEqual(after.selection,draft.selection);
@@ -3052,15 +3309,36 @@ async function runOriginalLineTests(width) {
         await cdp.evaluate('document.querySelector(".pending-editor textarea").focus()');await editorKey('Escape');
         await clickDecision(id,'ignore');
         const resolved=await originalLineSnapshot(id);
-        assert.equal(resolved.count,0);assert.equal(resolved.pdfCount,0);
+        assertNavigationStays(view,resolved);
       }
     });
-    await runTest(label+': pure deletion keeps navigation and refresh until it is resolved',async()=>{
-      await reset(unified);let view=await originalLineSnapshot('delete');assertSize(view,unified);
-      if(unified)assert.ok(view.go.bottom<=view.accept.y+.7,'Deletion keeps navigation above its decision controls');
+    await runTest(label+': pure deletion keeps navigation after Ignore',async()=>{
+      await reset(unified);const view=await originalLineSnapshot('delete');assertSize(view);
+      assert.equal(view.inlineRefresh,0,'A deletion has no extra refresh control in the action rail');
       await clickOriginalLine('delete');await clickOriginalLine('delete',true);await clickDecision('delete','ignore');
-      view=await originalLineSnapshot('delete');assert.equal(view.count,0);assert.equal(view.pdfCount,0,'Resolved changes no longer show navigation');assert.equal(view.refresh,null);
-      assert.equal((await navigationMessages()).length,2);
+      assertNavigationStays(view,await originalLineSnapshot('delete'));
+      await clickOriginalLine('delete');await clickOriginalLine('delete',true);
+      const messages=await navigationMessages();
+      assert.deepEqual(messages.slice(2),messages.slice(0,2));
+    });
+    await runTest(label+': both links keep their slots for accepted and ignored changes in a retained review',async()=>{
+      const data=structuredClone(fixture), file=data.files[0];
+      file.hunks[0].tags=['move-1'];
+      await freshOpeningFixture(width,unified,data);
+      const pending=await Promise.all(file.hunks.map(h=>originalLineSnapshot(h.id)));
+      data.closed=true; data.revision='retained'; file.reserveTagColumn=true;
+      delete file.hunks[0].tags;
+      for (const hunk of file.hunks) hunk.decision=['shrink','insert'].includes(hunk.id)?'ignored':'accepted';
+      await cdp.evaluate('window.__setReview('+JSON.stringify(data)+');window.__messages=[]');await settle();
+      for (const [index,hunk] of file.hunks.entries()) {
+        const view=await originalLineSnapshot(hunk.id);
+        assertNavigationStays(pending[index],view);
+        assert.deepEqual(view.controls,hunk.explanation?['Undo','.tex','.pdf','⋯']:['Undo','.tex','.pdf','.rr.pdf']);
+        await clickOriginalLine(hunk.id);await clickOriginalLine(hunk.id,true);
+      }
+      assert.deepEqual(await navigationMessages(),file.hunks.flatMap(hunk=>['openTargetLine','openTargetPdf'].map(type=>
+        ({type,filePath:file.path,hunkId:hunk.id,revision:data.revision}))));
+      assert.deepEqual(await cdp.evaluate('window.__review'),data);
     });
     await runTest(label+': stale source and per-block conflicts disable both navigation controls',async()=>{
       for(const kind of ['issue','conflict']) {
@@ -3081,13 +3359,13 @@ async function runOriginalLineTests(width) {
     });
     await runTest(label+': non-TeX files retain source navigation with a disabled PDF slot',async()=>{
       await reset(unified);await cdp.evaluate('(()=>{const next=structuredClone(window.__review);next.files[0].path="examples/source.py";window.__setReview(next);})()');await settle();
-      let view=await originalLineSnapshot('grow');assert.equal(view.text,'Source');assert.equal(view.disabled,false);assert.equal(view.pdfText,'PDF');assert.equal(view.pdfDisabled,true);assert.ok(view.pdfTitle);
+      let view=await originalLineSnapshot('grow');assert.equal(view.text,'Source');assert.equal(view.disabled,false);assert.equal(view.pdfText,'.pdf');assert.equal(view.reviewPdf,null);assert.equal(view.pdfDisabled,true);assert.ok(view.pdfTitle);
       assert.ok(Math.abs(view.go.width-view.accept.width)<.7);assert.ok(Math.abs(view.pdf.width-view.ignore.width)<.7);
       await clickOriginalLine('grow',true);assert.equal((await navigationMessages()).length,0);await clickOriginalLine('grow');
       assert.deepEqual(await navigationMessages(),[{type:'openTargetLine',filePath:'examples/source.py',hunkId:'grow',revision:fixture.revision}]);
       for(const suffix of ['ltx','LATEX']) {
         await cdp.evaluate('(()=>{const next=structuredClone(window.__review);next.files[0].path='+JSON.stringify('examples/source.'+suffix)+';window.__setReview(next);})()');await settle();
-        view=await originalLineSnapshot('grow');assert.equal(view.text,'TeX');assert.equal(view.pdfDisabled,false);
+        view=await originalLineSnapshot('grow');assert.equal(view.text,'.tex');assert.equal(view.pdfDisabled,false);
       }
     });
     await runTest(label+': an untrusted workspace permits source navigation but disables PDF tools',async()=>{
@@ -3237,7 +3515,7 @@ async function splitSnapshot() {
       value:Number(separator.getAttribute('aria-valuenow')),min:Number(separator.getAttribute('aria-valuemin')),max:Number(separator.getAttribute('aria-valuemax')),
       x:box.x+box.width/2,y:Math.min(24,box.bottom-2),available:scroll.clientWidth,
       splitter:{x:box.x,right:box.right,width:box.width},overview:{x:overview.x,right:overview.right,width:overview.width},
-      left:left.width,right:right.width,divider:right.x,rail:rail.width,ratio:left.width/scroll.clientWidth,
+      left:left.width,right:right.width,divider:right.x,rail:rail.width,ratio:(left.width-rail.width)/(scroll.clientWidth-rail.width),
       saved:window.__savedState.splitRatio,dragging:document.querySelector('.review-app').classList.contains('resizing-panes'),
       sourceWidths:Array.from(document.querySelectorAll('.code-side .code-source'),node=>({side:node.closest('.code-side').classList.contains('right')?'right':'left',width:node.clientWidth,scrollWidth:node.scrollWidth})),
       headerFit:Array.from(header.querySelectorAll('.summary .badge,.file-actions .button,.quick-review-toggle,.clean-request'),node=>{const r=node.getBoundingClientRect(),pane=node.closest('.pane-banner').getBoundingClientRect();return r.x>=pane.x-1&&r.right<=pane.right+1;})};
@@ -3245,13 +3523,14 @@ async function splitSnapshot() {
 }
 async function dragSplitter(ratio, cancel = false, refresh = false) {
   const start=await splitSnapshot();
+  const x=start.rail+(start.available-start.rail)*ratio;
   await cdp.evaluate("document.querySelector('.pane-splitter').addEventListener('pointerdown',event=>window.__splitPointer=event.pointerId,{once:true})");
   await cdp.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,x:start.x,y:start.y});
-  await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,x:start.available*ratio,y:start.y});
+  await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',button:'left',buttons:1,x,y:start.y});
   await settle();
   if(cancel) await cdp.evaluate("document.querySelector('.pane-splitter').dispatchEvent(new PointerEvent('pointercancel',{pointerId:window.__splitPointer,bubbles:true}))");
   if(refresh) await cdp.evaluate("window.__setReview(structuredClone(window.__review))");
-  await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,x:start.available*ratio,y:start.y});
+  await cdp.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,x,y:start.y});
   await settle();
   return splitSnapshot();
 }
@@ -3623,7 +3902,7 @@ async function runUnifiedTests(width) {
       assert.equal(rendered.actions.filter(label=>label==='Accept').length,1);assert.equal(rendered.actions.filter(label=>label==='Ignore').length,1);
     }
     await clickDecision('delete','accept');value=await unifiedSnapshot();
-    assert.deepEqual(value.hunks.find(item=>item.id==='delete').actions,['Undo'],'A resolved pure deletion retains visible Undo');
+    assert.deepEqual(value.hunks.find(item=>item.id==='delete').actions,['Undo','.tex','.pdf','.rr.pdf'],'An accepted deletion keeps Undo and the navigation links');
     await clickUndo('delete');assert.equal((await unifiedSnapshot()).hunks.find(item=>item.id==='delete').actions.filter(label=>label==='Accept').length,1);
     await screenshot('comparison-'+width+'-unified');
     await reloadPreview();value=await unifiedSnapshot();assert.equal(value.unified,true,'The selected layout survives preview reload');assert.equal(value.saved,'unified');
@@ -3807,15 +4086,16 @@ async function runLayoutTests() {
     await runTest(width + 'px: equal banners, row heights, and insertion/deletion spacers', async () => {
       const measurements = await geometry(); assertAligned(measurements);
       assert.deepEqual(measurements.spacers, { left: 4, right: 5 });
-      for (let index = 1; index < measurements.rows.length; index++) {
-        const previous = measurements.rows[index - 1].left;
-        assert.ok(Math.abs(measurements.rows[index].left.y - previous.y - previous.height) < 0.6,
-          'No control-only rows or vertical gaps between consecutive source rows');
+      assert.ok(measurements.blocks.length>100);
+      for (let index = 1; index < measurements.blocks.length; index++) {
+        const previous = measurements.blocks[index - 1];
+        assert.ok(Math.abs(measurements.blocks[index].y - previous.y - previous.height) < 0.6,
+          'Adjacent context lines and change blocks stack without gaps or overlaps');
       }
       await assertTextProjection(); await assertMatchingContextWraps(); await screenshot('comparison-' + width + '-initial');
       return { rows: measurements.rows.length, bannerHeight: measurements.banner.left.height, spacers: measurements.spacers };
     });
-    await runTest(width + 'px: long code wraps before controls with aligned logical rows and no hidden final text', async () => {
+    await runTest(width + 'px: long code wraps beside the left controls with aligned logical rows and no hidden final text', async () => {
       const prefix = '\tconst long_value = ' + 'long_token '.repeat(12) + 'UNBROKEN_' + 'x'.repeat(95);
       const beforeLine = prefix + ' ORIGINAL_ALPHA ORIGINAL_END\n';
       const afterLine = prefix + ' PROPOSED_ALPHA PROPOSED_END\n';
@@ -3833,10 +4113,9 @@ async function runLayoutTests() {
           const nodes = []; while (walker.nextNode()) if (walker.currentNode.textContent.length) nodes.push(walker.currentNode);
           const first = document.createRange(); first.setStart(nodes[0], 0); first.setEnd(nodes[0], 1);
           const lastNode = nodes.at(-1); const last = document.createRange(); last.setStart(lastNode, lastNode.textContent.length - 1); last.setEnd(lastNode, lastNode.textContent.length);
-          const action = cell.querySelector('.inline-actions');
+          const gutter = cell.closest('.hunk').querySelector('.action-gutter');
           data[side] = {source: rect(source), code: rect(code), first: rect(first), last: rect(last),
-            row: rect(cell), gutter: cell.querySelector('.action-gutter') ? rect(cell.querySelector('.action-gutter')) : null,
-            action:action ? rect(action) : null, text:code.textContent,
+            row: rect(cell), gutter: rect(gutter), action:rect(gutter.querySelector('.button-accept')), text:code.textContent,
             changed:Array.from(code.querySelectorAll('.inline-changed'),node=>node.textContent),
             clientWidth:source.clientWidth, scrollWidth:source.scrollWidth,
             numbers:Array.from(cell.querySelectorAll('.line-number'),node=>node.textContent), whitespace:getComputedStyle(code).whiteSpace,
@@ -3858,8 +4137,8 @@ async function runLayoutTests() {
           assert.deepEqual(value.changed.map(text=>text.trim()),[side==='left'?'ORIGINAL_ALPHA ORIGINAL_END':'PROPOSED_ALPHA PROPOSED_END'],'Consecutive changed words and their separating space share one highlight');
           assert.equal(value.text, (side === 'left' ? beforeLine : afterLine).slice(0,-1), 'Soft wrapping never changes source text, tabs, or spaces');
         }
-        assert.ok(current.right.source.right <= current.right.gutter.x + 0.6, 'Code column ends before the fixed action rail');
-        assert.ok(current.right.action.y - current.right.row.y < current.right.lineHeight, 'Action buttons stay on the first visual line');
+        assert.ok(current.left.gutter.right <= current.left.row.x + 0.6, 'The left rail ends before the original line numbers');
+        assert.ok(Math.abs(current.left.action.y - current.left.row.y) < current.left.lineHeight, 'Accept starts beside the first visual line');
         const layout = await geometry(); assertAligned(layout); await assertTextProjection();
         assert.ok(layout.scroll.rect.y + layout.scroll.rect.height >= layout.viewport.height - 1, 'Removing the horizontal scrollbar also removes its reserved bottom strip');
         return current;
@@ -3896,7 +4175,7 @@ async function runLayoutTests() {
     await runTest(width+'px: closed requests show completion status without suppressing action errors or target guards',async()=>{
       await resetFixture(width);
       await cdp.evaluate("(() => {const next=structuredClone(window.__review);next.closed=true;for(const hunk of next.files[0].hunks)hunk.decision='accepted';next.files[0].issue='The original changed after this request was closed.';next.files[0].currentText='CURRENT FILE INTRODUCTION'+String.fromCharCode(10)+next.files[0].before+['Additional current line.','Another current line.',''].join(String.fromCharCode(10));window.__setReview(next);})()");await settle();
-      const closed=await cdp.evaluate("({info:Array.from(document.querySelectorAll('.notice-info p'),node=>node.textContent),errors:Array.from(document.querySelectorAll('.notice-error p'),node=>node.textContent),undo:Array.from(document.querySelectorAll('.inline-actions button:not(.review-menu-toggle)'),node=>({text:node.textContent,disabled:node.disabled}))})");
+      const closed=await cdp.evaluate("({info:Array.from(document.querySelectorAll('.notice-info p'),node=>node.textContent),errors:Array.from(document.querySelectorAll('.notice-error p'),node=>node.textContent),undo:Array.from(document.querySelectorAll('.inline-actions > button[data-hunk]'),node=>({text:node.textContent,disabled:node.disabled}))})");
       assert.deepEqual(closed.info,['This revision request is closed.']);assert.deepEqual(closed.errors,[]);
       const currentText='CURRENT FILE INTRODUCTION\n'+fixture.files[0].before+'Additional current line.\nAnother current line.\n';
       assert.equal(await originalProjection(),currentText,'Closed original shows the complete current file, including external prefix and appended lines');
@@ -3909,6 +4188,7 @@ async function runLayoutTests() {
       assert.equal(await originalProjection(),'Short current file without a final newline');
       await assertTextProjection(['right']);assertAligned(await geometry());
       await cdp.evaluate("(() => {const next=structuredClone(window.__review);next.files[0].currentText="+JSON.stringify(currentText)+";window.__setReview(next);})()");await settle();
+      assert.equal(await cdp.evaluate('document.querySelectorAll(".original-actions button:is(.original-line-button,.original-pdf-button):disabled").length'),8,'All retained source links stay visible and disabled for a stale file');
       assert.ok(closed.undo.length>0&&closed.undo.every(button=>button.text==='Undo'&&button.disabled),'Closed display does not weaken stale target Undo guards');
       await cdp.evaluate("window.__setReview({...window.__review,error:'Undo could not be completed.'})");await settle();
       assert.deepEqual(await cdp.evaluate("Array.from(document.querySelectorAll('.notice-error p'),node=>node.textContent)"),['Undo could not be completed.']);
@@ -3924,7 +4204,7 @@ async function runLayoutTests() {
       await resetFixture(width);
     });
 
-    await runTest(width + 'px: larger banner items align actual bulk button edges with inline controls', async () => {
+    await runTest(width + 'px: header controls retain their size while compact buttons align in the left margin', async () => {
       const layout = await cdp.evaluate(`(() => {
         const rect = node => { const box = node.getBoundingClientRect(); return { x: box.x, y: box.y, right: box.right, bottom: box.bottom, width: box.width, height: box.height }; };
         const summary = document.querySelector('.comparison-header .summary');
@@ -3932,15 +4212,14 @@ async function runLayoutTests() {
         return { row: rect(document.querySelector('.summary-row')), summary: rect(summary), bulk: rect(bulk),
           rowGap:parseFloat(getComputedStyle(document.querySelector('.summary-row')).rowGap)||0,
           toggle:rect(document.querySelector('.quick-review-toggle')),clean:rect(document.querySelector('.clean-request')),counterPane:rect(summary.closest('.pane-banner')),
-          gutter: rect(document.querySelector('.code-side.right .action-gutter')),
+          gutter: rect(document.querySelector('.hunk > .action-gutter')),
           badges: Array.from(summary.querySelectorAll('.badge'), rect),
           buttons: Array.from(bulk.querySelectorAll('button'), rect),
-          inlineButtons: Array.from(document.querySelectorAll('.inline-actions button'), rect),
-          inlineGroups: Array.from(document.querySelectorAll('.hunk-pending .inline-actions'), group => Array.from(group.querySelectorAll('button'), rect)) };
+          inlineButtons: Array.from(document.querySelectorAll('.inline-actions button')).filter(button=>button.getClientRects().length).map(rect),
+          inlineGroups: Array.from(document.querySelectorAll('.hunk-pending .inline-actions'), group => (${visibleActionButtons})(group).map(rect)) };
       })()`);
       assert.equal(layout.badges.length, 3); assert.equal(layout.buttons.length, 3);
-      assert.ok(layout.bulk.x < layout.gutter.x, 'Pending all extends the bulk region left of the code action gutter');
-      assert.ok(Math.abs(layout.bulk.right - layout.gutter.right) < 0.6, 'Bulk region keeps the code action gutter right edge');
+      assert.ok(layout.bulk.x > layout.gutter.right, 'Bulk actions remain in the header of the proposed pane');
       assertHeaderRows({...layout,bulk:layout.buttons},true,true);
       const first = layout.badges[0];
       assert.ok(first.height >= 23.4, 'Banner badges and buttons are enlarged to at least 24px');
@@ -3950,9 +4229,11 @@ async function runLayoutTests() {
       }
       assert.equal(layout.inlineGroups.length, 4);
       for (const group of layout.inlineGroups) {
-        assert.equal(group.length, 3);
-        assert.ok(Math.abs(layout.buttons[1].x - group[0].x) < 0.6, 'Actual Accept all left edge matches actual inline Accept left edge');
-        assert.ok(Math.abs(layout.buttons[2].right - group[2].right) < 0.6, 'Actual Ignore all right edge matches actual inline Why right edge');
+        assert.equal(group.length, 6);
+        for (const [index,button] of group.entries()) {
+          assert.ok(button.x >= layout.gutter.x - .6 && button.right <= layout.gutter.right + .6, 'All controls fit the left margin');
+          assert.ok(Math.abs(button.x - layout.inlineGroups[0][index].x) < .6, 'All changes share the same button slots');
+        }
       }
       for (const [items, container] of [[layout.badges, layout.summary], [layout.buttons, layout.bulk]]) {
         for (let index = 0; index < items.length; index++) {
@@ -3960,29 +4241,38 @@ async function runLayoutTests() {
           if (index) assert.ok(items[index - 1].right <= items[index].x + 0.6, 'Adjacent controls do not overlap');
         }
       }
-      return { bannerHeight: first.height, inlineHeight: layout.inlineButtons[0].height,
-        acceptAllLeft: layout.buttons[1].x, inlineAcceptLeft: layout.inlineGroups[0][0].x,
-        ignoreAllRight: layout.buttons[2].right, inlineWhyRight: layout.inlineGroups[0][2].right };
+      return { bannerHeight: first.height, inlineHeight: layout.inlineButtons[0].height, marginWidth: layout.gutter.width };
     });
-    await runTest(width + 'px: Accept/Ignore/Why sit inline in the first changed right row', async () => {
+    await runTest(width + 'px: each change has a single two-row toolbar beside the first source line', async () => {
       const controls = await cdp.evaluate(`(() => ({
-        obsolete: document.querySelectorAll('.hunk-heading, .change-number, .location, .removal-note, .reason').length,
-        rows: Array.from(document.querySelectorAll('.diff-row[data-hunk-row]'), row => {
-          const right = row.querySelector('.code-side.right'); const actions = right.querySelector('.inline-actions');
-          const source = right.querySelector('.code-source'); const buttons = Array.from(actions.querySelectorAll('button'));
-          return { first: row.closest('.hunk').querySelector('.diff-row') === row, labels: buttons.map(button => button.textContent),
-            y: row.getBoundingClientRect().y, height: row.getBoundingClientRect().height,
-            actionY: actions.getBoundingClientRect().y, actionHeight: actions.getBoundingClientRect().height,
-            gap: right.getBoundingClientRect().right - actions.getBoundingClientRect().right,
-            sourceEnd: source.getBoundingClientRect().right, actionStart: actions.getBoundingClientRect().left };
+        obsolete: document.querySelectorAll('.hunk-heading, .change-number, .location, .removal-note, .reason, .code-side .action-gutter').length,
+        rows: Array.from(document.querySelectorAll('.hunk-pending'), block => {
+          const gutter = block.querySelector(':scope > .action-gutter');
+          const body = block.querySelector(':scope > .hunk-body');
+          const first = body.querySelector('.diff-row');
+          const buttons = (${visibleActionButtons})(gutter.querySelector('.inline-actions'));
+          return {
+            count: block.querySelectorAll('.action-gutter').length,
+            labels: buttons.map(button=>button.textContent),
+            top: first.getBoundingClientRect().top, left: first.getBoundingClientRect().left,
+            box: block.getBoundingClientRect().toJSON(), rail: gutter.getBoundingClientRect().toJSON(),
+            slots: buttons.map(button=>button.getBoundingClientRect().toJSON())
+          };
         })
       }))()`);
-      assert.equal(controls.obsolete, 0, 'No separate hunk heading or banner explanation remains'); assert.equal(controls.rows.length, 4);
+      assert.equal(controls.obsolete, 0, 'Code cells no longer contain their own actions');
+      assert.equal(controls.rows.length, 4);
       for (const row of controls.rows) {
-        assert.equal(row.first, true); assert.deepEqual(row.labels, ['Accept', 'Ignore', '⋯']);
-        assert.ok(row.actionY >= row.y - 0.6 && row.actionY + row.actionHeight <= row.y + row.height + 0.6, 'Controls fit within their source row');
-        assert.ok(row.gap >= 0 && row.gap <= 12, 'Controls sit at the far right of the proposed pane');
-        assert.ok(row.sourceEnd <= row.actionStart + 0.6, 'Source text wraps before controls');
+        assert.equal(row.count, 1);
+        assert.deepEqual(row.labels, ['Accept', 'Ignore', '⋯', '.tex', '.pdf', '.rr.pdf']);
+        assert.ok(Math.abs(row.rail.right - row.left) < .7, 'The controls end before the first line number');
+        assert.ok(Math.abs(row.top - row.box.top) < .7, 'Source starts at the top of the change');
+        assert.ok(Math.abs(row.slots[0].top - row.top) < 6, 'Accept is beside the first source line');
+        for (let column = 0; column < 3; column++) {
+          const upper = row.slots[column], lower = row.slots[column+3];
+          assert.ok(Math.abs(upper.left-lower.left) < .7 && Math.abs(upper.right-lower.right) < .7);
+          assert.ok(upper.bottom <= lower.top && lower.bottom <= row.box.bottom+.7, 'Both rows fit vertically without overlap');
+        }
       }
     });
     await runTest(width + 'px: left filename opens only the original target without changing review state', async () => {
@@ -4114,8 +4404,9 @@ async function runLayoutTests() {
         const explained = Boolean(fixture.files[0].hunks.find(hunk => hunk.id === action.id).explanation?.trim());
         assert.equal(resolved.whyCount, Number(explained));
         assert.equal(resolved.changedSpans, 0, 'Accepted or ignored content no longer has pending character highlights');
-        assert.deepEqual(resolved.buttons, explained ? ['⋯', 'Undo'] : ['Undo']);
-        if (explained) assert.ok(resolved.badge.right < resolved.why.x && resolved.why.right < resolved.undo.x, 'Explanation fits between the badge and Undo');
+        assert.deepEqual(resolved.buttons, explained ? ['Undo','.tex','.pdf','⋯'] : ['Undo','.tex','.pdf','.rr.pdf']);
+        assert.ok(resolved.badge.right < resolved.undo.x, 'The status and Undo share the top row without overlap');
+        if (explained) assert.equal(resolved.why.x,pendingActions.why.x,'More stays in its column');
         assert.ok(resolved.badgeText.includes(action.decision === 'accept' ? 'Accepted' : 'Ignored'));
         assert.ok(Math.abs(resolved.badge.x - pendingActions.accept.x) < 0.6, 'Resolved badge left edge aligns with pending Accept');
         assert.ok(Math.abs(resolved.undo.right - pendingActions.why.right) < 0.6, 'Undo right edge aligns with pending Why');
@@ -4133,7 +4424,7 @@ async function runLayoutTests() {
         await assertViewportPreserved(priorScroll);
         await assertTextProjection();
         const restored = await inspectHunkActions(action.id);
-        assert.deepEqual(restored.buttons, ['Accept', 'Ignore', '⋯']);
+        assert.deepEqual(restored.buttons, ['Accept', 'Ignore', '⋯', '.tex', '.pdf', '.rr.pdf']);
         assert.equal(restored.changedSpans, pendingActions.changedSpans, 'Undo restores the original character highlights');
         assert.ok(restored.changedSpans > 0);
         assert.equal(await cdp.evaluate('document.activeElement.dataset.focusKey'), fixture.files[0].path + ':' + action.id + ':accept', 'Undo restores focus to pending Accept');
@@ -4795,6 +5086,160 @@ async function runCleanTests(width) {
   }
 }
 
+async function runTagTests(width) {
+  const show = async state => {
+    await cdp.evaluate('window.__messages=[];window.__setReview('+JSON.stringify(state)+')');
+    await settle();
+  };
+  const sent = () => cdp.evaluate('window.__messages.filter(m=>["decideGroup","decide","editPending","editAndAccept"].includes(m.type))');
+  const pointer = async (selector, button='left', modifiers=0) => {
+    const point = await cdp.evaluate('('+function(selector) {
+      const chip = document.querySelector(selector);
+      chip.scrollIntoView({block:'nearest'});
+      const box = chip.getBoundingClientRect();
+      return {x:box.left+8, y:box.top+9};
+    }.toString()+')('+JSON.stringify(selector)+')');
+    for (const type of ['mousePressed','mouseReleased']) await cdp.send('Input.dispatchMouseEvent',{type,button,modifiers,clickCount:1,...point});
+    await settle();
+  };
+  for (const unified of [false,true]) {
+    const mode = unified ? 'unified' : 'split';
+    const label = width + 'px ' + mode + ' tags';
+    await runTest(label+': exact next/previous navigation wraps and re-counts after decisions and Undo',async()=>{
+      const data = quickFixture(), hunks = data.files[0].hunks;
+      hunks[0].tags = ['move-1','add'];
+      hunks[1].tags = ['move-10'];
+      hunks[2].tags = ['move-1','custom-kind-123'];
+      hunks[3].tags = ['move-1'];
+      await freshOpeningFixture(width,unified,data);
+      const first = '[data-review-tag="move-1"]';
+      const positions = () => cdp.evaluate('Array.from(document.querySelectorAll(\'[data-review-tag="move-1"] .tag-position\'),n=>n.textContent)');
+      const focused = async i => {
+        const info = await cdp.evaluate('('+function() {
+          const chip=document.activeElement, rect=chip.getBoundingClientRect(), scroll=document.querySelector('[data-scroll-area]').getBoundingClientRect();
+          return {id:chip.closest('.hunk')?.dataset.overviewHunk,visible:rect.top>=scroll.top && rect.bottom<=scroll.bottom,tag:chip.dataset.reviewTag};
+        }.toString()+')()');
+        assert.deepEqual(info,{id:hunks[i].id,visible:true,tag:'move-1'});
+      };
+      assert.deepEqual(await positions(),['1/3','2/3','3/3']);
+      assert.ok(await cdp.evaluate('('+function() {
+        const rect = node => node.getBoundingClientRect();
+        const area=rect(document.querySelector('[data-scroll-area]')), first=rect(document.querySelector('.hunk-tag'));
+        const start=rect(document.querySelector('.paired-document > .diff-row')).left;
+        return first.top>=area.top && [...document.querySelectorAll('.hunk-tag')].every(chip=>{
+          const block=chip.closest('.hunk'), row=rect(block.querySelector('.diff-row'));
+          const actions=rect(block.querySelector('.inline-actions')), previous=chip.previousElementSibling;
+          return rect(chip).left===first.left && rect(chip).right<=actions.left && actions.right<=start &&
+            row.left===start && Math.abs(actions.top-row.top)<=4 && rect(chip).bottom<=rect(block).bottom &&
+            (previous ? rect(previous).bottom<=rect(chip).top : rect(chip).top===actions.top) &&
+            getComputedStyle(chip).userSelect==='none';
+        });
+      }.toString()+')()'));
+      const tagState=()=>cdp.evaluate('('+function() {
+        const tag=document.querySelector('[data-review-tag="move-1"]'), block=tag.closest('.hunk');
+        const {x,y}=tag.getBoundingClientRect();
+        return {x,y,visible:!!tag.querySelector('.tag-position').getClientRects().length,
+          accept:block.querySelector('.button-accept').getBoundingClientRect().x,
+          source:block.querySelector('.diff-row').getBoundingClientRect().x,height:block.offsetHeight};
+      }.toString()+')()');
+      const move=async(x,y)=>{await cdp.send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});await settle();};
+      await move(1,1);
+      const off=await tagState(); assert.equal(off.visible,false);
+      await move(off.x+8,off.y+9);assert.deepEqual(await tagState(),{...off,visible:true});
+      await move(1,1);assert.deepEqual(await tagState(),off);
+      await pointer(first);await focused(2);
+      await quickKey('Enter');await focused(3);
+      await quickKey('Enter');await focused(0);
+      await pointer(first,'left',8);await focused(3);
+      assert.deepEqual(await sent(),[]);
+      const changed=structuredClone(data);
+      changed.revision='accepted';
+      Object.assign(changed.files[0].hunks[2],{decision:'accepted',tags:[]});
+      await show(changed);assert.deepEqual(await positions(),['1/2','2/2']);
+      await show(data);assert.deepEqual(await positions(),['1/3','2/3','3/3']);
+    });
+    await runTest(label+': tag menu preselects eligible pending entries only and always requires group preview',async()=>{
+      const data=structuredClone(fixture), file=data.files[0];
+      const [grow,remove,insert,shrink]=file.hunks;
+      grow.tags=['add','move-10'];grow.decision='ignored';
+      remove.tags=['move-1','delete','add'];
+      insert.tags=['move-1','add'];
+      shrink.tags=['add','move-10'];
+      await show(data);
+      await cdp.evaluate('document.querySelector("[data-scroll-area]").scrollTop=0');await settle();
+      const chip='[data-overview-hunk="delete"] [data-review-tag="move-1"]';
+      const menu='.tag-menu .review-menu-item';
+      const checked=()=>cdp.evaluate('Array.from(document.querySelectorAll(".group-option input:checked"),n=>n.value)');
+      if (!unified) await assertAligned(await geometry());
+      if (width < 500 && !unified) {
+        assert.ok(await cdp.evaluate('('+function() {
+          const source = document.querySelector('[data-overview-hunk="delete"] .left .code-source');
+          const gutter = source.closest('.hunk').querySelector('.action-gutter');
+          const copy = source.parentElement.querySelector('.copy-block').getBoundingClientRect();
+          const text = source.getBoundingClientRect();
+          return text.width >= 48 && copy.right - text.left > 70 && text.right <= copy.left &&
+            copy.right <= document.querySelector('.pane-splitter').getBoundingClientRect().left + .7 &&
+            gutter.getBoundingClientRect().right <= text.left;
+        }.toString()+')()'), 'Narrow split views need visible text and separate controls');
+      }
+      await screenshot('tags-'+mode+'-'+width);
+      await pointer(chip,'right');
+      assert.match(await cdp.evaluate('document.querySelector(".tag-menu").textContent'),/Select all with this tag/);
+      await screenshot('tags-menu-'+mode+'-'+width);
+      await quickKey('Escape');
+      assert.ok(await cdp.evaluate('document.activeElement.dataset.reviewTag==="move-1"'));
+      await editorKey('F10',{shiftKey:true});
+      await clickReviewSurface(menu);assert.deepEqual(await checked(),['delete','insert']);
+      await quickKey('Escape');
+      shrink.conflict='External change';
+      await show(data);
+      await pointer('[data-review-tag="add"]','right');
+      assert.match(await cdp.evaluate('document.querySelector(".tag-menu").textContent'),/2 pending · 1 blocked/);
+      await clickReviewSurface(menu);
+      assert.deepEqual(await checked(),['delete','insert']);
+      assert.ok(await cdp.evaluate('document.querySelector(".group-option input[value=shrink]").disabled'));
+      await clickReviewSurface('[data-focus-key="group:preview"]');
+      assert.deepEqual(await sent(),[]);
+      await clickReviewSurface('[data-focus-key="group:accept"]');
+      assert.deepEqual(await sent(),[{type:'decideGroup',filePath:file.path,revision:data.revision,decision:'accepted',hunkIds:[remove.id,insert.id]}]);
+      await show(data);await pointer(chip,'right');
+      await cdp.evaluate('window.__staleTag=document.querySelector(".tag-menu button")');
+      await show({...data,revision:'updated'});
+      await cdp.evaluate('window.__staleTag.click();delete window.__staleTag');
+      assert.equal(await cdp.evaluate('!!document.querySelector(".group-review-dialog,.tag-menu")'),false);
+      assert.deepEqual(await sent(),[]);
+    });
+    await runTest(label+': notebook links deduplicate tags and navigate to the first card without manual groups',async()=>{
+      const data=notebookFixture(), file=data.files[0];
+      file.hunks=[{id:'a',tags:['move-1']},{id:'b',tags:['move-1','add']},{id:'c',tags:['move-1']}];
+      file.notebook.groups[0].hunkIds=['a'];
+      file.notebook.groups[1].hunkIds=['b','c'];
+      await show(data);
+      assert.deepEqual(await cdp.evaluate('Array.from(document.querySelectorAll(".hunk-tag"),n=>[n.dataset.reviewTag,n.closest("article").dataset.notebookCell,n.hasAttribute("aria-haspopup")])'),
+        [['move-1','markdown',false],['move-1','code-a',false],['add','code-a',false]]);
+      await pointer('[data-review-tag="move-1"]');
+      assert.equal(await cdp.evaluate('document.activeElement.closest("article").dataset.notebookCell'),'code-a');
+      await quickKey('Enter');
+      assert.equal(await cdp.evaluate('document.activeElement.closest("article").dataset.notebookCell'),'markdown');
+      assert.deepEqual(await sent(),[]);
+    });
+    await runTest(label+': navigating while editing keeps the unsaved draft and never applies a group',async()=>{
+      const data=structuredClone(fixture);
+      data.files[0].hunks[0].tags=['move-2'];data.files[0].hunks[2].tags=['move-2'];
+      await show(data);await openEdit('grow');await writeDraft('Unsaved.\nKeep me.');
+      await pointer('[data-review-tag="move-2"]');
+      assert.equal((await editSnapshot()).draft,'Unsaved.\nKeep me.');
+      await pointer('[data-review-tag="move-2"]','right');
+      assert.ok(await cdp.evaluate('document.querySelector(".tag-menu button").disabled'));
+      await quickKey('Escape');
+      assert.deepEqual(await sent(),[]);
+      await cdp.evaluate('document.querySelector(".pending-editor textarea").focus()');await nativeEditorKey('Escape');
+      await resetFixture(width);
+      assert.equal(await cdp.evaluate('document.querySelectorAll(".hunk-tags").length'),0);
+    });
+  }
+}
+
 async function runManualGroupTests(width) {
   const sent = () => cdp.evaluate('window.__messages.filter(m => m.type === "decideGroup")');
   const action = name => clickReviewSurface('[data-focus-key="group:'+name+'"]');
@@ -5332,6 +5777,8 @@ async function main() {
     for (const width of [1200,620]) await runFindTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'clean') {
     for (const width of [1200,620,450]) await runCleanTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'tags') {
+    for (const width of [1200,620,390]) await runTagTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'groups') {
     for (const width of [1200,620,390]) await runManualGroupTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'accept-all') {
@@ -5378,6 +5825,7 @@ async function main() {
     for (const width of [1200,620]) await runFindTests(width);
     for (const width of [1200,620,450]) await runCleanTests(width);
     for (const width of [1200,620,390]) await runManualGroupTests(width);
+    for (const width of [1200,620,390]) await runTagTests(width);
     for (const width of [1200,620,390]) await runAcceptAllTests(width);
     for (const width of [1200,620]) await runPendingAllTests(width);
     await runDefaultLayoutTests();

@@ -8,6 +8,7 @@
   let openWhy = typeof restored.openWhy === 'string' ? restored.openWhy : null;
   let openMenu = null;
   let menuSequence = 0;
+  const expandedNavigation = new Set();
   const dismissedErrors = new Set(Array.isArray(restored.dismissedErrors) ? restored.dismissedErrors.filter(message => typeof message === 'string') : []);
   const savedEdit = restored.editing;
   let editing = savedEdit && typeof savedEdit.filePath === 'string' && typeof savedEdit.hunkId === 'string'
@@ -27,6 +28,7 @@
   let focusAfterEdit = null;
   let completion = null;
   let reviewDialog = null;
+  let tagMenu = null;
   let splitRatio = typeof restored.splitRatio === 'number' && Number.isFinite(restored.splitRatio) ? Math.max(0.05, Math.min(0.95, restored.splitRatio)) : 0.5;
   let splitDrag = null;
   let layout = restored.layout === 'unified' || restored.layout === 'sideBySide' ? restored.layout : null;
@@ -38,6 +40,7 @@
   let viewport = restored.viewport && Number.isFinite(restored.viewport.top) ? restored.viewport : {top: 0};
   // Opening a request always starts at its first pending change, not a saved scroll position.
   let firstChangeNavigationPending = true;
+  let requestedHunkId;
   let openingDecision = null;
   let openingChange = null;
   let viewRows = [];
@@ -175,7 +178,7 @@
           if (blockRect.top<view.top+8) scroll.scrollTop+=blockRect.top-view.top-8;
           else if (blockRect.bottom>view.bottom-8) scroll.scrollTop+=blockRect.bottom-view.bottom+8;
         } else if (blockRect && blockRect.height>view.height-16) {
-          // A large unified hunk cannot show both versions at once; begin at its proposed action row.
+          // Keep the active buttons visible even for changes taller than the viewport.
           scroll.scrollTop+=controlRect.top-view.top-8;
         } else {
           if (controlRect.top<view.top+8) scroll.scrollTop+=controlRect.top-view.top-8;
@@ -374,6 +377,50 @@
       code.append(span);
     }
   }
+  let blockClipboardText = null;
+  async function copyBlockText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Some webview hosts deny the async Clipboard API. Supply plain text
+      // to the native copy event without selecting or focusing another input.
+      blockClipboardText = text;
+      try {
+        if (!document.execCommand('copy') || blockClipboardText !== null) throw Error('Copy failed');
+      } finally {
+        blockClipboardText = null;
+      }
+    }
+  }
+  function addBlockCopy(body, hunk, original) {
+    const cell = body.querySelector(original ? '.code-side.removed' : '.code-side.added, .pending-editor');
+    if (!cell) return;
+    const title = original ? 'Copy original text' : 'Copy proposed text';
+    let reset;
+    const copy = button('', 'button button-ghost copy-block', async () => {
+      const text = original ? sourceLines(hunk.before).join('\n') :
+        cell.querySelector('textarea')?.value ?? proposalDraft(hunk);
+      try {
+        await copyBlockText(text);
+        copy.dataset.result = 'copied';
+        copy.title = 'Copied';
+      } catch {
+        copy.dataset.result = 'failed';
+        copy.title = 'Copy failed. Select the text and copy it manually.';
+      }
+      copy.setAttribute('aria-label', copy.title);
+      clearTimeout(reset);
+      reset = setTimeout(() => {
+        delete copy.dataset.result;
+        copy.title = title;
+        copy.setAttribute('aria-label', label);
+      }, 1800);
+    }, {title, key:hunk.id + (original ? ':copy-original' : ':copy-proposed')});
+    const label = title + ' for change ' + (hunk.index + 1);
+    copy.setAttribute('aria-label', label);
+    copy.addEventListener('mousedown', event => event.preventDefault());
+    cell.append(copy);
+  }
   function codeSide(side, kind, lineNumber, content, inlineChanges) {
     const cell = element('div', 'code-side ' + side + ' ' + kind);
     if (lineNumber !== null) cell.dataset.line = String(lineNumber);
@@ -390,7 +437,6 @@
     } else code.textContent = content || '\u200b';
     source.append(code);
     cell.append(number, marker, source);
-    if (side === 'right') cell.append(element('span', 'action-gutter'));
     return cell;
   }
   // Split rows interleave both columns in DOM order. Set the selectable side
@@ -431,32 +477,50 @@
     }
     return parts.length ? parts.join('\n') : null;
   }
-  function sourceNavigation(file, hunk, busy, insertion = false) {
+  function openReviewChange(file, hunk) {
+    if (!state.pdfReview?.available || state.busy || awaitingDecision || pdfGeneration) return;
+    post({type:'openPdfReview', filePath:file.path, hunkId:hunk.id, revision:state.revision});
+  }
+  function sourceNavigation(file, hunk, busy, insertion) {
     const actions = element('div', insertion ? 'original-actions insertion-actions' : 'original-actions');
-    const location = insertion ? 'insertion point' : 'original line';
+    const location = decisionOf(hunk) === 'accepted'
+      ? (hunk.operation === 'delete' || !hunk.after ? 'deletion point' : 'applied change')
+      : insertion ? 'insertion point' : 'original line';
     const isTex = /\.(?:tex|ltx|latex)$/i.test(file.path);
     const blocked = busy || Boolean(file.issue || hunk.conflict);
     actions.append(
-      button(isTex ? 'TeX' : 'Source', 'button button-secondary button-inline original-line-button',
+      button(isTex ? '.tex' : 'Source', 'button button-secondary button-inline original-line-button',
         () => post({type: 'openTargetLine', filePath: file.path, hunkId: hunk.id, revision: state.revision}),
         {disabled: blocked, key: file.path + ':' + hunk.id + ':original',
           title: file.issue || hunk.conflict || 'Go to ' + location, label: 'Go to ' + location + ' for change ' + (hunk.index + 1)}),
-      button('PDF', 'button button-secondary button-inline original-pdf-button',
+      button('.pdf', 'button button-secondary button-inline original-pdf-button',
         () => post({type: 'openTargetPdf', filePath: file.path, hunkId: hunk.id, revision: state.revision}),
         {disabled: blocked || !isTex || !state.trusted, key: file.path + ':' + hunk.id + ':pdf',
           title: file.issue || hunk.conflict || (!isTex ? 'PDF navigation is available for LaTeX files' : !state.trusted ? 'Trust this workspace to navigate to the PDF' : 'Open the compiled PDF on the right at this ' + location + ' using SyncTeX'),
           label: 'Go to PDF for change ' + (hunk.index + 1)})
     );
+    if (isTex && (decisionOf(hunk) === 'pending' || !hasExplanation(hunk))) {
+      actions.append(button('.rr.pdf', 'button button-secondary button-inline review-pdf-link',
+        () => openReviewChange(file, hunk),
+        {disabled: busy || !state.pdfReview?.available, key: file.path + ':' + hunk.id + ':review-pdf',
+          title: state.pdfReview?.available ? 'Open this change in the review PDF on the right' : 'Generate a review PDF first',
+          label: 'Go to review PDF for change ' + (hunk.index + 1)}));
+    }
     return actions;
   }
-  function addOriginalNavigation(cell, file, hunk, busy) {
-    const gutter = element('span', 'action-gutter original-action-gutter');
-    const actions = sourceNavigation(file, hunk, busy);
-    const refresh = button('', 'button button-ghost button-inline original-refresh-button',
-      () => decide({type: 'refreshOriginal', filePath: file.path, hunkId: hunk.id}),
-      {disabled: busy || Boolean(editing || file.issue) || !state.trusted, key: file.path + ':' + hunk.id + ':refresh-original',
-        title: file.issue || (!state.trusted ? 'Trust this workspace to refresh the original' : 'Refresh this block from the saved original'),
-        label: 'Refresh original for change ' + (hunk.index + 1)});
+  function refreshButton(file, busy) {
+    const originals = file.hunks.filter(hunk => decisionOf(hunk) === 'pending' &&
+      hunk.operation !== 'insert' && (hunk.originalLineCount ?? hunk.oldLines) > 0);
+    const conflicts = originals.filter(hunk => hunk.conflict);
+    const targets = conflicts.length ? conflicts : originals;
+    const unavailable = file.issue || (!state.trusted ? 'Trust this workspace to refresh the original'
+      : !targets.length ? 'No pending original text to refresh' : '');
+    const title = unavailable || (targets.length === 1
+      ? 'Refresh original for change ' + (targets[0].index + 1) + ' from the saved file'
+      : 'Choose a change to refresh from the saved original');
+    const refresh = button('', 'button button-ghost original-refresh-button',
+      () => chooseOriginal(file, targets),
+      {disabled: busy || Boolean(unavailable), key: file.path + ':refresh-original', title, label: title});
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.classList.add('original-refresh-icon');
     icon.setAttribute('viewBox', '0 0 24 24');
@@ -465,12 +529,32 @@
     arrow.setAttribute('d', 'M20 10A8 8 0 1 0 19.1 17 M20 4v6h-6');
     icon.append(arrow);
     refresh.append(icon);
-    actions.append(refresh);
-    gutter.append(actions); cell.classList.add('with-original-action'); cell.append(gutter);
+    return refresh;
   }
-  function addInsertionNavigation(gutter, file, hunk, busy) {
-    if (gutter.childElementCount) gutter.classList.add('has-insertion-controls');
-    gutter.append(sourceNavigation(file, hunk, busy, true));
+  function chooseOriginal(file, targets) {
+    if (file !== state.files[0] || !targets.length || reviewDialog || editing || completion) return;
+    const refresh = hunk => decide({type:'refreshOriginal', filePath:file.path, hunkId:hunk.id});
+    if (targets.length === 1) return refresh(targets[0]);
+    closeActionMenu(); closeExplanation();
+    const dialog = element('dialog', 'accept-scope-dialog refresh-original-dialog');
+    dialog.setAttribute('aria-label', 'Refresh original');
+    const list = element('div', 'group-list');
+    for (const hunk of targets) {
+      const row = button('', 'button button-ghost group-option refresh-option', () => {
+        if (reviewDialog !== dialog || file !== state.files[0]) return;
+        closeReviewDialog(); refresh(hunk);
+      });
+      row.dataset.refreshId = hunk.id;
+      const description = element('span', 'group-description');
+      description.append(element('strong', '', 'Change ' + (hunk.index + 1) + ' · Line ' + hunk.oldStart),
+        element('code', '', (hunk.before || hunk.after).trim().slice(0,160)));
+      row.append(description); list.append(row);
+    }
+    const actions = element('div', 'group-actions');
+    actions.append(button('Cancel', 'button button-secondary', closeReviewDialog));
+    dialog.append(element('h2', '', 'Refresh original'), element('p', '',
+      'Choose a change to update its original text from the saved file.'), list, actions);
+    openReviewDialog(dialog);
   }
   function hasExplanation(hunk) {
     return typeof hunk?.explanation === 'string' && Boolean(hunk.explanation.trim());
@@ -479,6 +563,8 @@
     const actions = element('div', 'inline-actions');
     const key = editor ? 'edit' : file.path + ':' + hunk.id;
     const explained = hasExplanation(hunk);
+    const insertion = hunk.operation === 'insert' || !hunk.before;
+    const navigation = sourceNavigation(file, hunk, busy || (editor && staleEditor()), insertion);
     if (decision === 'pending') {
       actions.append(
         button('Accept', 'button button-accept button-inline',
@@ -497,13 +583,14 @@
           { disabled: busy || !state.trusted || Boolean(hunk.undoBlocked) || (decision === 'accepted' && Boolean(file.issue)),
             key: key + ':undo', hunk: hunk.id, label: 'Undo ' + decision + ' change ' + (hunk.index + 1),
             title: hunk.undoBlocked || (decision === 'accepted' && file.issue ? file.issue : 'Restore this change to pending review') }));
-      if (!explained) return actions;
     }
     if (decision === 'pending' && !editor) {
       for (const [index, decision] of ['accepted','ignored'].entries()) {
         actions.children[index].dataset.quickDecision = decision;
       }
     }
+    actions.append(navigation);
+    if (decision !== 'pending' && !explained) return actions;
     const more = button('⋯', 'button button-ghost button-inline why-toggle review-menu-toggle', event => {
       event.stopPropagation(); toggleActionMenu(file, hunk);
     }, { disabled: busy || (editor ? editing.saving : Boolean(editing)), key: key + ':why', hunk: hunk.id,
@@ -517,10 +604,64 @@
     more.addEventListener('keydown', event => {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); if (!openMenu) toggleActionMenu(file, hunk); focusMenuItem(event.key === 'ArrowUp'); }
     });
-    if (decision === 'pending') actions.append(more);
-    else actions.insertBefore(more, actions.lastElementChild); // Keep Undo on the right edge.
+    if (decision === 'pending') actions.insertBefore(more, navigation);
+    else navigation.append(more);
     return actions;
   }
+  function showNavigation(toggle, links, expanded) {
+    toggle.setAttribute('aria-expanded', String(expanded));
+    toggle.title = expanded ? 'Hide links and more actions' : 'Show links and more actions';
+    toggle.setAttribute('aria-label', toggle.title);
+    links.hidden = !expanded;
+  }
+
+  function arrangeNavigation(block, compact) {
+    const actions = block.querySelector('.inline-actions');
+    const links = actions.querySelector('.original-actions');
+    const menu = actions.querySelector('.review-menu-toggle');
+    const pdf = links.querySelector('.review-pdf-link');
+    const id = block.dataset.overviewHunk;
+    if (pdf) pdf.hidden = compact;
+    if (compact) {
+      const toggle = button('', 'button button-ghost button-inline navigation-toggle', () => {
+        if (links.hidden) expandedNavigation.add(id);
+        else expandedNavigation.delete(id);
+        showNavigation(toggle, links, expandedNavigation.has(id));
+        refreshOverview();
+        captureViewport(true); saveViewState();
+      }, {key: id + ':navigation'});
+      links.id = 'rr-links-' + id;
+      toggle.setAttribute('aria-controls', links.id);
+      toggle.classList.toggle('has-explanation', menu.classList.contains('has-explanation'));
+      showNavigation(toggle, links, expandedNavigation.has(id) || openWhy === id || openMenu?.hunkId === id ||
+        links.contains(document.activeElement) || document.activeElement === menu);
+      menu.replaceWith(toggle);
+      links.append(menu);
+    } else {
+      const toggle = actions.querySelector('.navigation-toggle');
+      const focused = document.activeElement === toggle;
+      toggle.replaceWith(menu);
+      links.hidden = false;
+      if (focused) menu.focus({preventScroll:true});
+    }
+    actions.classList.toggle('compact-actions', compact);
+  }
+
+  function updateNavigationRows(scroll) {
+    const doc = scroll.querySelector('.paired-document');
+    if (!doc) return;
+    const oneLine = parseFloat(getComputedStyle(doc).lineHeight) + 1;
+    // Measure the text independently from the controls. Read every height
+    // before moving any buttons so wrapping and editing cannot cause a loop.
+    const updates = [];
+    for (const block of doc.querySelectorAll('.hunk-pending')) {
+      const compact = block.querySelector('.hunk-body').getBoundingClientRect().height <= oneLine &&
+        !block.querySelector('.hunk-tag + .hunk-tag');
+      if (compact !== !!block.querySelector('.compact-actions')) updates.push([block, compact]);
+    }
+    for (const [block, compact] of updates) arrangeNavigation(block, compact);
+  }
+
   function editorAnchor(edit) {
     const sources = Array.from(root.querySelectorAll('[data-edit-hunk]')).filter(node => node.dataset.editHunk === edit.hunkId);
     return sources.find(node => Number(node.dataset.editRow) === edit.anchorIndex) || sources[0];
@@ -572,13 +713,14 @@
       // Keep the native textarea and browser selection alive on the first click.
       const cell = directInput.closest('.code-side');
       cell.classList.add('pending-editor');
+      if (!cell.querySelector('.copy-block')) addBlockCopy(cell.closest('.hunk-body'), hunk, false);
       cell.setAttribute('aria-label', 'Edit proposed change ' + (hunk.index + 1));
       cell.closest('.hunk').classList.add('hunk-editing');
       cell.closest('.diff-row').classList.add('editing-row');
       directInput.dataset.focusKey = 'edit:draft';
       root.querySelector('.why-popover')?.remove();
-      cell.querySelector('.inline-actions').replaceWith(editorActions());
-      for (const control of root.querySelectorAll('.inline-actions button,.file-actions button,.clean-request,.group-open,.group-undo,.original-refresh-button')) {
+      cell.closest('.hunk').querySelector('.inline-actions').replaceWith(editorActions());
+      for (const control of root.querySelectorAll('.inline-actions button:not(.original-line-button, .original-pdf-button, .review-pdf-link, .navigation-toggle),.file-actions button,.clean-request,.group-open,.group-undo,.original-refresh-button')) {
         if (!control.dataset.focusKey?.startsWith('edit:')) control.disabled = true;
       }
       for (const input of root.querySelectorAll('.direct-editor-input')) {
@@ -1128,12 +1270,6 @@
     const original = element('div', 'editing-original');
     const originalLines = sourceLines(leftText);
     originalLines.forEach((line, index) => original.append(codeSide('left', 'removed', leftStart + index, line, inlineChanges?.[index]?.before)));
-    if (originalLines.length) {
-      const file = state.files.find(item => item.path === editing.filePath);
-      const hunk = file?.hunks.find(item => item.id === editing.hunkId);
-      if (hunk) addOriginalNavigation(original.firstElementChild, file, hunk,
-        Boolean(state.busy || awaitingDecision || editing.saving || staleEditor()));
-    }
     if (!originalLines.length) original.append(codeSide('left', 'empty', null, ''));
     const hasProposed = editing.hadProposedLine !== false || editing.draft.length > 0;
     const editor = element('section', 'code-side right pending-editor ' + (hasProposed ? 'added' : 'empty'));
@@ -1155,12 +1291,7 @@
     const stale = staleEditor();
     const error = currentHunk?.conflict || (stale ? 'The request changed while this proposal was open. Copy any edits you want to keep before pressing Escape and reopening the proposal.' : editing.error);
     if (error) { const notice = element('p', 'pending-editor-error', error); notice.setAttribute('role', 'alert'); content.append(notice); }
-    const gutter = element('span', 'action-gutter');
-    gutter.append(editorActions());
-    if (!originalLines.length && currentHunk && currentHunk.operation !== 'delete') {
-      addInsertionNavigation(gutter, currentFile, currentHunk, state.busy || awaitingDecision || editing.saving || staleEditor());
-    }
-    editor.append(number, marker, content, gutter); row.append(original, editor);
+    editor.append(number, marker, content); row.append(original, editor);
     textarea.setSelectionRange(Math.min(editing.selectionStart || 0, textarea.value.length), Math.min(editing.selectionEnd || 0, textarea.value.length), editing.selectionDirection || 'none');
     return row;
   }
@@ -1252,20 +1383,10 @@
           }
         });
       }
-      if (index === 0 && pending && hasLeft && controls) {
-        addOriginalNavigation(original, controls.file, controls.hunk, controls.busy);
-      }
       if (index === 0 && controls) {
         row.dataset.hunkRow = controls.hunk.id;
         proposed.dataset.hunkId = controls.hunk.id;
         proposed.tabIndex = -1;
-        proposed.querySelector('.action-gutter').append(
-          hunkControls(controls.file, controls.hunk, controls.decision, controls.busy));
-      }
-      // Use the second line's existing gutter for multiline insertions.
-      // Only a one-line insertion needs to stack both controls in one cell.
-      if (pending && controls && !left.length && hasRight && index === Math.min(1, right.length - 1)) {
-        addInsertionNavigation(proposed.querySelector('.action-gutter'), controls.file, controls.hunk, controls.busy);
       }
       row.append(original, proposed);
       if (!controls && cursor.contextRows) cursor.contextRows.set(rowKey, {
@@ -1273,7 +1394,6 @@
       });
       container.append(row);
     }
-    return length;
   }
   function showClosedCurrent(documentView, currentText) {
     // Closed review results stay on the right. The left is the real saved file,
@@ -1320,14 +1440,6 @@
     }
     if (!hasAdded && removed.length) {
       const original = removed[0].firstElementChild;
-      const gutter = firstProposed?.querySelector('.action-gutter');
-      if (gutter) {
-        const navigation = original.querySelector('.original-action-gutter');
-        if (navigation) {
-          navigation.classList.add('has-review-controls');
-          navigation.append(...gutter.children);
-        } else original.append(gutter);
-      }
       original.dataset.hunkId = hunk.id; original.tabIndex = -1;
       removed[0].dataset.hunkRow = hunk.id;
       // A deletion has no proposed row to click. Its removed text opens the
@@ -1359,8 +1471,6 @@
     for (const row of documentView.querySelectorAll('.diff-row')) {
       const original = row.children[0], proposed = row.children[1];
       if (!original || !proposed) continue;
-      const gutter = proposed.querySelector('.action-gutter');
-      if (gutter) original.append(gutter);
       if (proposed.dataset.hunkId) { original.dataset.hunkId = proposed.dataset.hunkId; original.tabIndex = -1; }
       row.classList.add('unified-row'); row.replaceChildren(original);
     }
@@ -1375,6 +1485,13 @@
     documentView.setAttribute('role', 'region');
     documentView.setAttribute('aria-label', 'Aligned original and proposed file');
     const hunks = [...file.hunks].sort((a, b) => a.start - b.start || a.index - b.index);
+    const positionsFor = tagPositions(hunks);
+    if (expandedNavigation.size) {
+      const ids = new Set(hunks.map(hunk => hunk.id));
+      for (const id of expandedNavigation) if (!ids.has(id)) expandedNavigation.delete(id);
+    }
+    // Deciding the last numbered tag must not move the navigation buttons.
+    documentView.classList.toggle('has-tags', file.reserveTagColumn || hunks.some(hunk => hunk.tags?.length));
     // Cached handlers need only routing/permission fields, not an old full-source generation.
     const controlFile = {path: file.path, issue: file.issue};
     // Context rows have no editable controls or closures. Anchor their cache to
@@ -1404,7 +1521,8 @@
       const leftText = decision === 'accepted' ? proposedRows : hunk.before;
       const rightText = decision === 'ignored' ? hunk.before : proposedRows;
       const activeEditor = editing && decision === 'pending' && editing.filePath === file.path && editing.hunkId === hunk.id;
-      const signature = !activeEditor && !preview && !state.closed ? JSON.stringify([layout, cursor.left, cursor.right, state.trusted,
+      const positions = positionsFor(hunk);
+      const signature = !activeEditor && !preview && !state.closed ? JSON.stringify([layout, cursor.left, cursor.right, state.trusted, Boolean(state.pdfReview?.available), positions,
         file.issue, Boolean(openMenu?.hunkId === hunk.id), {...hunk, start: undefined, end: undefined, contextBefore: undefined, contextAfter: undefined}]) : null;
       const cached = signature && reusable?.hunks?.get(hunk.id);
       if (cached && cached.signature === signature && !cached.block.classList.contains('hunk-editing')) {
@@ -1435,22 +1553,33 @@
       block.dataset.added = String(decision === 'accepted' || (decision === 'pending' && sourceLines(hunk.after).length > 0));
       block.setAttribute('aria-label', 'Change ' + (hunk.index + 1) + ', ' + decision);
       if (hunk.conflict) {block.classList.add('hunk-conflict');block.tabIndex = -1;}
+      const body = element('div', 'hunk-body');
       if (activeEditor) {
         block.classList.add('hunk-editing');
-        block.append(renderEditorRow(leftText, cursor.left, cursor.right, hunk.inlineChanges));
+        body.append(renderEditorRow(leftText, cursor.left, cursor.right, hunk.inlineChanges));
         cursor.left += sourceLines(leftText).length; cursor.right += sourceLines(rightText).length;
-        output.append(block);
-      } else if (appendPairs(block, leftText, rightText, decision === 'pending', cursor, {file: controlFile, hunk, decision, busy})) {
-        if (layout === 'unified' && decision === 'pending') unifiedPendingBlock(block, controlFile, hunk);
-        output.append(block);
+      } else {
+        appendPairs(body, leftText, rightText, decision === 'pending', cursor, {file: controlFile, hunk, decision, busy});
+        if (layout === 'unified' && decision === 'pending') unifiedPendingBlock(body, controlFile, hunk);
       }
-      if (hunk.conflict) {
-        const notice = element('p', 'hunk-conflict-message', hunk.conflict); notice.setAttribute('role', 'status');
-        block.append(notice);
+      if (body.childElementCount) {
+        if (decision === 'pending') {
+          addBlockCopy(body, hunk, true);
+          addBlockCopy(body, hunk, false);
+        }
+        const gutter = element('div', 'action-gutter');
+        if (positions?.length) gutter.append(tagStrip(hunk, positions));
+        gutter.append(activeEditor ? editorActions() : hunkControls(controlFile, hunk, decision, busy));
+        if (hunk.conflict) {
+          const notice = element('p', 'hunk-conflict-message', hunk.conflict); notice.setAttribute('role', 'status');
+          body.append(notice);
+        }
+        block.append(gutter, body);
+        output.append(block);
       }
       if (signature && !busy && block.childElementCount) hunkRows.set(hunk.id, {signature, block, locked: false,
         leftLines: cursor.left - firstLeft, rightLines: cursor.right - firstRight,
-        buttons: Array.from(block.querySelectorAll('button'), node => ({node, disabled: node.disabled})),
+        buttons: Array.from(block.querySelectorAll('button:not(.hunk-tag, .copy-block)'), node => ({node, disabled: node.disabled})),
         inputs: Array.from(block.querySelectorAll('textarea'), node => ({node, readOnly: node.readOnly}))});
       projectedLeft += decision === 'accepted' ? physicalAfter : hunk.before;
       projectedRight += decision === 'ignored' ? hunk.before : physicalAfter;
@@ -1595,6 +1724,14 @@
     },{disabled:!hasReason,label:'Show change explanation',key:'menu:why',title:hasReason?'Show the explanation for this change':'No explanation provided'});
     why.setAttribute('role','menuitem'); menu.append(why);
     if (pending) renderDraftActions(menu, file, hunk);
+    const links = actionMenuAnchor().closest('.inline-actions');
+    if (state.pdfReview && !links.querySelector('.review-pdf-link:not([hidden])')) {
+      const jump = button('Go to .rr.pdf', 'review-menu-item review-action-pdf', () => {
+        closeActionMenu(true); openReviewChange(file, hunk);
+      }, {disabled: !state.pdfReview.available || state.busy || !!pdfGeneration, key:'menu:reviewPdf',
+        title: state.pdfReview.available ? 'Open this change in the review PDF' : 'Generate a review PDF first'});
+      jump.setAttribute('role', 'menuitem'); menu.append(jump);
+    }
     menu.addEventListener('keydown',event=>{
       const items = Array.from(menu.querySelectorAll('[role="menuitem"]:not(:disabled)'));
       if (event.key === 'Escape') {event.preventDefault();event.stopPropagation();closeActionMenu(true);return;}
@@ -1700,9 +1837,123 @@
     dialog.showModal();
   }
 
-  function reviewGroup(file) {
-    if (reviewDialog || file !== state.files?.[0] || file.notebook || file.issue || !state.trusted || state.closed ||
-        editing || draftWrite || draftQueue.length || state.busy || awaitingDecision || quickPending || pdfGeneration || completion) return;
+  // Include every occurrence in display order, even when a block is cached.
+  function tagPositions(items) {
+    const counts = new Map(), seen = new Map();
+    for (const item of items) {
+      for (const tag of item.tags || []) counts.set(tag, (counts.get(tag) || 0) + 1);
+    }
+    return item => item.tags?.map(tag => {
+      const index = (seen.get(tag) || 0) + 1;
+      seen.set(tag, index);
+      return {tag, index, total: counts.get(tag)};
+    });
+  }
+
+  function jumpToTag(chip, backwards) {
+    const scroll = root.querySelector('[data-scroll-area]');
+    if (!scroll || !scroll.contains(chip) || completion || reviewDialog) return;
+    const matches = Array.from(scroll.querySelectorAll('[data-review-tag="' + CSS.escape(chip.dataset.reviewTag) + '"]'));
+    const target = matches[(matches.indexOf(chip) + (backwards ? -1 : 1) + matches.length) % matches.length];
+    const block = target.closest('.hunk,[data-notebook-group]');
+    const top = block.getBoundingClientRect().top;
+    const end = target.getBoundingClientRect().bottom;
+    scroll.scrollTop += Math.max(top - Math.min(40, scroll.clientHeight / 4), end - scroll.clientHeight + 8) - scroll.getBoundingClientRect().top;
+    target.focus({preventScroll:true});
+    highlightChange(block);
+    captureViewport(true); onComparisonScroll();
+  }
+
+  function highlightChange(block) {
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      block.animate([{outline: '2px solid var(--rr-focus)'}, {outline: '2px solid transparent'}], {duration: 850});
+    }
+  }
+
+  function showTagMenu(event, chip) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!chip.isConnected || !state || completion || reviewDialog) return;
+    const file = state.files[0], tag = chip.dataset.reviewTag;
+    closeActionMenu(); closeExplanation();
+    if (quickReview) setQuickReview(false);
+    tagMenu?.remove();
+    const menu = element('section', 'review-action-menu tag-menu');
+    menu.popover = 'auto';
+    menu.tabIndex = -1;
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', 'Tag ' + tag);
+    const pending = file.hunks.filter(h => decisionOf(h) === 'pending');
+    const matching = pending.filter(h => h.tags?.includes(tag));
+    const count = matching.filter(h => !h.conflict).length;
+    const issue = editing ? 'Finish editing to review a group.' :
+      !count ? 'No available pending changes with this tag.' :
+      pending.filter(h => !h.conflict).length < 2 ? 'A group requires two available pending changes.' :
+      !canReviewGroup(file) ? 'Group review is currently unavailable.' : '';
+    const select = button('Select all with this tag', 'review-menu-item', () => {
+      if (tagMenu !== menu || !menu.matches(':popover-open')) return;
+      menu.hidePopover();
+      reviewGroup(file, tag);
+    }, {disabled: Boolean(issue)});
+    select.setAttribute('role', 'menuitem');
+    const skipped = matching.length - count;
+    select.append(element('span', 'review-menu-reason', issue || tag + ' · ' + count + ' pending' +
+      (skipped ? ' · ' + skipped + ' blocked' : '')));
+    menu.append(select);
+    menu.addEventListener('toggle', () => {
+      if (menu.matches(':popover-open')) return;
+      menu.remove();
+      if (tagMenu === menu) tagMenu = null;
+    });
+    menu.addEventListener('keydown', e => {
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        e.stopPropagation(); e.preventDefault();
+        menu.hidePopover(); chip.focus({preventScroll:true});
+      }
+    });
+    tagMenu = menu;
+    document.body.append(menu);
+    menu.showPopover();
+    const rect = chip.getBoundingClientRect();
+    menu.style.left = Math.max(4, Math.min(event.clientX || rect.left, innerWidth - menu.offsetWidth - 4)) + 'px';
+    menu.style.top = Math.max(4, Math.min(event.clientY || rect.bottom, innerHeight - menu.offsetHeight - 4)) + 'px';
+    (issue ? menu : select).focus({preventScroll:true});
+  }
+
+  function tagStrip(hunk, positions, withGroup = true) {
+    const strip = element('div', 'hunk-tags');
+    for (const {tag, index, total} of positions) {
+      const title = (total > 1 ? 'Click for next, Shift+click for previous.' : 'Only occurrence.') +
+        (withGroup ? ' Right-click to select a group.' : '');
+      const chip = button('', 'hunk-tag', event => jumpToTag(chip, event.shiftKey), {
+        key: 'tag:' + hunk.id + ':' + tag, title: tag + ' · ' + title,
+        label: tag + ', ' + index + ' of ' + total + '. ' + title
+      });
+      chip.dataset.reviewTag = tag;
+      chip.dataset.tagKind = tag.replace(/-\d+$/, '');
+      chip.append(element('span', 'tag-name', tag));
+      if (total > 1) chip.append(element('span', 'tag-position', index + '/' + total));
+      if (withGroup) {
+        chip.setAttribute('aria-haspopup', 'menu');
+        chip.setAttribute('aria-keyshortcuts', 'Shift+F10');
+        chip.addEventListener('contextmenu', event => showTagMenu(event, chip));
+        chip.addEventListener('keydown', event => {
+          if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) showTagMenu(event, chip);
+        });
+      }
+      strip.append(chip);
+    }
+    return strip;
+  }
+
+  function canReviewGroup(file) {
+    return file && file === state?.files?.[0] && !file.notebook && !file.issue && state.trusted && !state.closed &&
+      !reviewDialog && !editing && !draftWrite && !draftQueue.length && !state.busy && !awaitingDecision &&
+      !quickPending && !pdfGeneration && !completion;
+  }
+
+  function reviewGroup(file, tag) {
+    if (!canReviewGroup(file)) return;
     find.close(false); closeActionMenu(); closeExplanation();
     if (quickReview) setQuickReview(false);
     const pending = file.hunks.filter(h => decisionOf(h) === 'pending').sort((a,b) => a.start-b.start || a.index-b.index);
@@ -1712,26 +1963,33 @@
     dialog.setAttribute('aria-labelledby', title.id);
     const description = element('p', '', 'Select at least two pending changes to review together.');
     const filter = element('input', 'group-filter');
-    filter.type = 'search'; filter.placeholder = 'Filter by line, text or explanation';
+    filter.type = 'search'; filter.placeholder = 'Filter by line, text, tag or explanation';
     filter.setAttribute('aria-label', 'Filter pending changes');
     const list = element('div', 'group-list');
     const preview = element('div', 'group-preview');
     const actions = element('div', 'group-actions');
     const selected = new Set();
     const next = button('Preview group', 'button button-accept', showPreview, {key:'group:preview', disabled:true});
+    function updateSelection() {
+      next.disabled = selected.size < 2;
+      next.textContent = selected.size ? 'Preview group (' + selected.size + ')' : 'Preview group';
+    }
     const rows = pending.map(hunk => {
       const row = element('label', 'group-option');
       const checkbox = element('input');
       checkbox.type = 'checkbox'; checkbox.value = hunk.id;
       checkbox.disabled = Boolean(hunk.conflict);
+      if (tag && !checkbox.disabled && hunk.tags?.includes(tag)) {
+        checkbox.checked = true;
+        selected.add(hunk.id);
+      }
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) selected.add(hunk.id); else selected.delete(hunk.id);
-        next.disabled = selected.size < 2;
-        next.textContent = selected.size ? 'Preview group (' + selected.size + ')' : 'Preview group';
+        updateSelection();
       });
       const label = 'Line ' + hunk.oldStart + ' · ' + (hunk.operation || (!hunk.before ? 'insert' : !hunk.after ? 'delete' : 'replace'));
       const text = element('span', 'group-description');
-      text.append(element('strong', '', label));
+      text.append(element('strong', '', label + (hunk.tags?.length ? ' · ' + hunk.tags.join(', ') : '')));
       if (hunk.conflict || hunk.explanation) text.append(element('span', '', hunk.conflict || hunk.explanation));
       for (const [kind,value] of [['removed',hunk.before],['added',hunk.after]]) {
         if (value) text.append(element('code', 'group-' + kind, value.trim() || '(blank line)'));
@@ -1748,7 +2006,7 @@
       empty.hidden = rows.some(row => !row.hidden);
     });
     function choose() {
-      title.textContent = 'Review a group';
+      title.textContent = tag ? 'Review a group · ' + tag : 'Review a group';
       description.textContent = 'Select at least two pending changes to review together.';
       filter.hidden = list.hidden = false;
       preview.hidden = true; preview.replaceChildren();
@@ -1790,7 +2048,8 @@
       back.focus();
     }
     dialog.append(title, description, filter, list, preview, actions);
-    choose(); openReviewDialog(dialog);
+    updateSelection(); choose(); openReviewDialog(dialog);
+    if (tag) list.querySelector(':checked')?.scrollIntoView({block:'nearest'});
   }
   function acceptAll(file, totals) {
     if (reviewDialog || file !== state.files?.[0] || !state.trusted || !totals.pending || completion) return;
@@ -1883,7 +2142,7 @@
     }
     // PDF progress is a live status; do not defer its announcements behind a busy ancestor.
     root.querySelector('.review-app')?.setAttribute('aria-busy', String(!pdfGeneration));
-    for (const control of root.querySelectorAll('.inline-actions button,.original-actions button,.file-actions button,.review-tools button,.group-open,.group-undo,.pdf-review-controls button:not(.pdf-review-cancel),.rr-notebook-actions button')) control.disabled = true;
+    for (const control of root.querySelectorAll('.inline-actions button:not(.navigation-toggle),.file-actions button,.review-tools button,.group-open,.group-undo,.original-refresh-button,.pdf-review-controls button:not(.pdf-review-cancel),.rr-notebook-actions button')) control.disabled = true;
     for (const input of root.querySelectorAll('.pending-editor-textarea')) {
       if (!draftWrite || editing?.saving || input.dataset.hunk !== editing?.hunkId) input.readOnly = true;
     }
@@ -1936,8 +2195,20 @@
         editing?.saving || completion) return;
     const scroll = root.querySelector('[data-scroll-area]');
     if (!canMeasure(scroll)) return;
-    const block = scroll.querySelector('.hunk-pending,[data-notebook-group][data-notebook-pending="true"]');
-    // In unified view the first removed row can be far above the Accept button.
+    const target = requestedHunkId;
+    requestedHunkId = undefined;
+    firstChangeNavigationPending = false;
+    const block = target === undefined
+      ? scroll.querySelector('.hunk-pending,[data-notebook-group][data-notebook-pending="true"]')
+      : scroll.querySelector('[data-overview-hunk="' + CSS.escape(target) + '"]');
+    if (target !== undefined) {
+      if (!block) {
+        const notice = banner('This PDF change is no longer in the request. Rebuild the review PDF to refresh the links.');
+        scroll.closest('.comparison-body')?.before(notice);
+        return;
+      }
+      highlightChange(block);
+    }
     const row = block?.querySelector('.diff-row') || block;
     scroll.scrollTop = row
       ? scroll.scrollTop + row.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 8
@@ -1953,7 +2224,6 @@
         decisionFocus = null;
       }
     }
-    firstChangeNavigationPending = false;
     openingChange = block ? {hunkId: block.dataset.overviewHunk, top: scroll.scrollTop} : null;
     if (quickReview) {
       const item = quickCandidates().find(candidate => candidate.hunkId === block?.dataset.overviewHunk);
@@ -1987,39 +2257,47 @@
   }
   function refreshOverview() {
     if (!overview || !overview.rail.isConnected) return;
-    const {scroll, rail, markers} = overview;
+    const {scroll, rail, bands} = overview;
     if (!canMeasure(scroll)) return;
-    const rect = scroll.getBoundingClientRect();
-    const scale = rail.clientHeight / Math.max(1, scroll.scrollHeight);
-    const blocks = new Map();
-    for (const {block} of markers) if (!blocks.has(block)) blocks.set(block, block.getBoundingClientRect());
-    const maxTop = Math.max(0, rail.clientHeight - 3);
-    // Reading scrollTop between marker writes forces layout for every change.
-    const scrollTop = scroll.scrollTop;
-    // Markers follow document order. Check both directions so a full-width
-    // decision cannot hide the opposite color, even across several short changes.
-    const pixelRatio = window.devicePixelRatio || 1;
-    const lastBottom = {removed: -Infinity, added: -Infinity};
-    for (const marker of markers) {
-      const {node, block, kind, opposite} = marker;
-      const blockRect = blocks.get(block);
-      const top = Math.min(Math.max(0, (blockRect.top - rect.top + scrollTop) * scale), maxTop);
-      const height = Math.max(3, blockRect.height * scale);
-      node.style.top = top + 'px';
-      node.style.height = height + 'px';
-      // Compare painted pixels so rounding noise at touching edges does not split a marker.
-      marker.top = Math.round(top * pixelRatio);
-      marker.bottom = Math.round((top + height) * pixelRatio);
-      marker.overlapsEarlier = marker.top < lastBottom[opposite];
-      lastBottom[kind] = Math.max(lastBottom[kind], marker.bottom);
+    updateNavigationRows(scroll);
+    const origin = scroll.getBoundingClientRect().top - scroll.scrollTop;
+    // Snap to whole viewport pixels even when the header has a fractional
+    // height. Otherwise a thin band's center may hit the following marker.
+    const track = rail.getBoundingClientRect();
+    const inset = Math.ceil(track.top) - track.top;
+    const height = Math.max(0, Math.floor(track.bottom) - Math.ceil(track.top));
+    const scale = height / Math.max(1, scroll.scrollHeight);
+    // Reserve one vertical slot per change, never one per color. Pending
+    // replacements share a slot. A decision always owns its full width.
+    const preferred = 3;
+    const minimum = Math.min(1, height / Math.max(1, bands.length));
+    // Work back from EOF. Allow a small offset to avoid collisions, but
+    // compress dense runs before pushing an entire section down the track.
+    let limit = height;
+    for (let i = bands.length - 1; i >= 0; i--) {
+      const band = bands[i];
+      const rect = band.block.getBoundingClientRect();
+      band.top = Math.round((rect.top - origin) * scale);
+      band.bottom = Math.round((rect.bottom - origin) * scale);
+      // Two pixels keep a center click clear of the next band. Use a
+      // single pixel only when the run is too dense to fit near its rows.
+      const gap = limit - band.top >= 2 - preferred ? 2 : minimum;
+      limit = Math.max(i * minimum, Math.min(limit - gap, band.top + preferred, height - preferred));
+      band.latest = limit;
     }
-    const nextTop = {removed: Infinity, added: Infinity};
-    for (let i = markers.length - 1; i >= 0; i--) {
-      const {node, kind, opposite, top, bottom, overlapsEarlier} = markers[i];
-      if (node.classList.contains('resolved')) {
-        node.classList.toggle('shared', overlapsEarlier || bottom > nextTop[opposite]);
+    let cursor = 0;
+    for (const band of bands) {
+      band.top = Math.min(band.latest, Math.max(band.top, cursor));
+      cursor = band.top + preferred;
+    }
+    // Batch writes after all measurements. Clamp tall blocks at their neighbor
+    // so dense runs and changes at EOF remain independently clickable.
+    for (const [index, band] of bands.entries()) {
+      const bottom = Math.min(bands[index + 1]?.top ?? height, Math.max(band.bottom, band.top + preferred));
+      for (const node of band.nodes) {
+        node.style.top = (inset + band.top) + 'px';
+        node.style.height = (bottom - band.top) + 'px';
       }
-      nextTop[kind] = top;
     }
     updateOverviewThumb();
   }
@@ -2035,8 +2313,9 @@
     rail.title = 'Click a marker to jump to its change. Accepted changes are green and ignored changes are red.';
     const thumb = element('div', 'change-scrollbar-thumb');
     rail.append(thumb);
-    const markers = [];
+    const bands = [];
     for (const block of scroll.querySelectorAll('[data-overview-hunk]')) {
+      const nodes = [];
       for (const kind of ['removed', 'added']) {
         if (block.dataset[kind] !== 'true') continue;
         const node = element('div', 'change-scrollbar-marker ' + kind);
@@ -2050,11 +2329,12 @@
           scroll.scrollTop += block.getBoundingClientRect().top - scroll.getBoundingClientRect().top - Math.min(40, scroll.clientHeight / 4);
           (draftFocus || rail).focus({preventScroll: true}); onComparisonScroll();
         });
-        markers.push({node, block, kind, opposite: kind === 'removed' ? 'added' : 'removed'});
+        nodes.push(node);
         rail.append(node);
       }
+      if (nodes.length) bands.push({block, nodes});
     }
-    overview = {scroll, rail, thumb, markers, max: 0, travel: 0};
+    overview = {scroll, rail, thumb, bands, max: 0, travel: 0};
     let drag = null;
     rail.addEventListener('pointerdown', event => {
       if (completion || !event.isPrimary || event.button !== 0) return;
@@ -2107,11 +2387,13 @@
     const comparison = root.querySelector('[data-scroll-area]');
     const app = root.querySelector('.review-app');
     if (!comparison || !app) return null;
-    const available = comparison.clientWidth;
+    // The splitter divides the two text panes, excluding the shared controls.
+    const css = getComputedStyle(comparison.querySelector('.paired-document') || app);
+    const rail = (parseFloat(css.getPropertyValue('--rr-controls-width')) || 0)
+      + (parseFloat(css.getPropertyValue('--rr-tags-width')) || 0);
+    const available = comparison.clientWidth - rail;
     if (available <= 0) return null;
-    const css = getComputedStyle(root);
     const gutter = parseFloat(css.getPropertyValue('--rr-gutter')) || 66;
-    const actions = parseFloat(css.getPropertyValue('--rr-action-gutter')) || 152;
     const summary = root.querySelector('.summary');
     let summaryWidth = 0;
     if (summary) {
@@ -2124,17 +2406,18 @@
     const originalBanner = root.querySelector('.pane-banner.left');
     const originalStyle = originalBanner ? getComputedStyle(originalBanner) : null;
     const originalPadding = originalStyle ? (parseFloat(originalStyle.paddingLeft) || 0) + (parseFloat(originalStyle.paddingRight) || 0) : 28;
-    const actionGroup = root.querySelector('.file-action-group');
-    const actionPadding = actionGroup ? parseFloat(getComputedStyle(actionGroup).paddingLeft) || 0 : 0;
-    const modeWidth = actionGroup?.firstElementChild?.getBoundingClientRect().width || 0;
-    let minimumLeft = Math.max(160, gutter + actions + 80 + 15, summaryWidth + originalPadding);
-    let minimumRight = Math.max(gutter + actions + 80 + 8, modeWidth + actionPadding + actions + (parseFloat(css.getPropertyValue('--rr-pending-all-width')) || 70));
+    const copyWidth = parseFloat(css.getPropertyValue('--rr-copy-width')) || 0;
+    let minimumLeft = Math.max(gutter + 80 + copyWidth + 15, summaryWidth + originalPadding - rail);
+    let minimumRight = gutter + 80 + copyWidth + 8;
+    // Preserve a single toolbar row where space permits. The compact header
+    // wraps independently on tiny screens, without squeezing the source out.
+    if (available >= 468) minimumRight = Math.max(234, minimumRight);
     // Tiny windows cannot satisfy both ideals. Retain both panes proportionally.
     if (minimumLeft + minimumRight > available) {
       const scale = available / (minimumLeft + minimumRight);
       minimumLeft *= scale; minimumRight *= scale;
     }
-    return { app, available, min: minimumLeft / available, max: 1 - minimumRight / available };
+    return { app, available, rail, gutter, min: minimumLeft / available, max: 1 - minimumRight / available };
   }
   function applySplit() {
     if (state?.files?.[0]?.notebook) {
@@ -2150,14 +2433,13 @@
     const metrics = splitMetrics();
     if (!metrics) return;
     const ratio = Math.max(metrics.min, Math.min(metrics.max, splitRatio));
-    root.style.setProperty('--rr-left-width', (ratio * 100) + '%');
-    root.style.setProperty('--rr-divider-left', (metrics.available * ratio) + 'px');
+    const left = metrics.available * ratio;
+    root.style.setProperty('--rr-left-width', (metrics.rail + left) + 'px');
+    root.style.setProperty('--rr-divider-left', (metrics.rail + left) + 'px');
+    root.style.setProperty('--rr-pane-width', left + 'px');
     // Both code surfaces wrap at exactly the same width, even after resizing.
-    const css = getComputedStyle(root);
-    const gutter = parseFloat(css.getPropertyValue('--rr-gutter')) || 66;
-    const actions = parseFloat(css.getPropertyValue('--rr-action-gutter')) || 152;
-    const leftCode = metrics.available * ratio - gutter - actions - 15;
-    const rightCode = metrics.available * (1 - ratio) - gutter - actions - 8;
+    const leftCode = left - metrics.gutter - 15;
+    const rightCode = metrics.available - left - metrics.gutter - 8;
     root.style.setProperty('--rr-code-width', Math.max(0, Math.min(leftCode, rightCode)) + 'px');
     const separator = root.querySelector('.pane-splitter');
     if (separator) {
@@ -2207,7 +2489,7 @@
     separator.addEventListener('pointermove', event => {
       if (!splitDrag || splitDrag.pointerId !== event.pointerId) return;
       const metrics = splitMetrics();
-      if (metrics) setSplitRatio((event.clientX - metrics.app.getBoundingClientRect().left) / metrics.available, false);
+      if (metrics) setSplitRatio((event.clientX - metrics.app.getBoundingClientRect().left - metrics.rail) / metrics.available, false);
     });
     separator.addEventListener('pointerup', event => {
       if (splitDrag?.pointerId === event.pointerId) endSplitDrag();
@@ -2527,12 +2809,27 @@
             filePath: file.path, groupId, ...(actionId === undefined ? {} : {actionId}), decision});
         }, {busy, trusted: state.trusted, blocked: Boolean(file.issue), closed, filePath: file.path});
         if (!(content instanceof Element)) throw new Error('Notebook renderer did not return a view');
+        // A notebook group can span several cards and several .rr entries.
+        // Display each distinct tag once at its first card, in visual order.
+        const tags = new Map((file.hunks || []).map(hunk => [hunk.id, hunk.tags]));
+        const groups = new Map((notebook.groups || []).map(group => [group.id, group]));
+        const taggedCards = [];
         const occurrences = new Map();
         for (const card of content.querySelectorAll('[data-notebook-group],[data-notebook-linked-group]')) {
           const id = card.dataset.notebookGroup || card.dataset.notebookLinkedGroup;
           const occurrence = occurrences.get(id) || 0;
           occurrences.set(id, occurrence + 1);
           card.dataset.rowKey = 'notebook:' + id + ':' + occurrence;
+          if (!occurrence) {
+            const ids = groups.get(id)?.hunkIds || [];
+            const unique = new Set(ids.flatMap(hunkId => tags.get(hunkId) || []));
+            if (unique.size) taggedCards.push({id, card, tags: [...unique]});
+          }
+        }
+        const positionsFor = tagPositions(taggedCards);
+        for (const item of taggedCards) {
+          const header = item.card.querySelector('.rr-notebook-cell-header') || item.card;
+          header.prepend(tagStrip(item, positionsFor(item), false));
         }
         return content;
       } catch {
@@ -2548,6 +2845,7 @@
   }
   function render(restoreFocus = true) {
     if (!state) return;
+    tagMenu?.remove(); tagMenu = null;
     // A failed save can leave the user's later typing parked. Make that draft
     // editable again as soon as the failed one is dismissed or saved, even
     // when an external change removed its row (the recovery editor handles it).
@@ -2599,6 +2897,7 @@
       filename.append(button(file.path, 'filename-link',
         () => post({ type: 'openTarget', filePath: file.path }),
         { key: file.path + ':original', title: 'Open original file' }));
+      if (!notebook && !closed) filename.append(refreshButton(file, busy));
       original.append(element('p', 'eyebrow', file.issue && !(closed && typeof file.currentText === 'string') ? 'REQUEST SNAPSHOT' : layout === 'unified' ? 'FILE' : 'ORIGINAL'), filename);
       const proposed = element('section', 'pane-banner right');
       proposed.append(element('p', 'eyebrow', 'REVISION REQUEST'));
@@ -2719,7 +3018,10 @@
       }
       const fallback = element('section', 'paired-document pending-editor-fallback');
       fallback.setAttribute('aria-label', 'Unsaved proposal draft');
-      fallback.append(renderEditorRow(file ? '' : editing.original || '', editing.oldStart || 1, editing.oldStart || 1));
+      fallback.classList.toggle('has-tags', Boolean(content.querySelector('.paired-document.has-tags')));
+      const gutter = element('div', 'action-gutter');
+      gutter.append(editorActions());
+      fallback.append(gutter, renderEditorRow(file ? '' : editing.original || '', editing.oldStart || 1, editing.oldStart || 1));
       content.prepend(fallback);
     }
     if (file && !notebook) {
@@ -2793,6 +3095,7 @@
       return;
     }
     if (message.type === 'revealFirstChange') {
+      requestedHunkId = typeof message.hunkId === 'string' ? message.hunkId : undefined;
       firstChangeNavigationPending = true;
       if (quickPending && quickPending.success !== true) openingDecision = quickPending;
       if (state) render();
@@ -2985,6 +3288,12 @@
     // Deliberately leave the native default enabled: it dispatches copy/cut/paste.
   }, true);
   for (const kind of ['copy','cut']) window.addEventListener(kind, event => {
+    if (kind === 'copy' && blockClipboardText !== null && event.clipboardData) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      event.clipboardData.setData('text/plain', blockClipboardText);
+      blockClipboardText = null;
+      return;
+    }
     if (event.defaultPrevented || !event.clipboardData || find.focused()) return;
     const text = selectedCodeText();
     if (text === null) return;

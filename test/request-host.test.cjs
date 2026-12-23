@@ -1721,13 +1721,13 @@ test('original-line navigation works with BOM and all line endings without requi
 });
 
 test('original-line navigation refuses stale requests, source mismatches, dirty buffers and unavailable original rows', async () => {
-  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','resolved']) {
+  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','pre-decision-revision']) {
     const item=await fixture();
     const {api}=service();let state=await ready(api,item),hunkId=state.files[0].hunks[0].id,dirty;
     if(kind==='source')await fs.writeFile(item.target.fsPath,'external\n'+item.before);
     if(kind.startsWith('dirty-')) {dirty=await vscode.workspace.openTextDocument(kind==='dirty-source'?item.target:item.request);dirty.isDirty=true;}
     if(kind==='stale-model') {dirty=await vscode.workspace.openTextDocument(item.target);dirty.staleText='outdated model';}
-    if(kind==='resolved') {await api.decide(item.request,item.relative,hunkId,'ignored',state.revision);state=await ready(api,item);}
+    if(kind==='pre-decision-revision') await api.decide(item.request,item.relative,hunkId,'ignored',state.revision);
     const beforeSource=await read(item.target),beforeRequest=await read(item.request),opens=sourceNavigations.length,writes=sourceWrites.length;
     try {
       await assert.rejects(api.openTargetLine(item.request,kind==='unknown-file'?'../outside.txt':item.relative,
@@ -2388,6 +2388,78 @@ test('acceptThrough recovers an interrupted prefix status save without replaying
 });
 
 
+async function assertReviewNavigation(api, item, state, expectedLines) {
+  const raw = await read(item.request), source = await read(item.target), writes = sourceWrites.length;
+  const jumps = [];
+  api.sourcePdfs.open = async (input, column, validate) => {
+    assert.equal(await validate(), true);
+    assert.equal(input.targetPath, item.target.fsPath);
+    assert.equal(column, 4);
+    jumps.push(input.line);
+  };
+  const hunks = state.files[0].hunks;
+  assert.equal(hunks.length, expectedLines.length);
+  for (const [index, hunk] of hunks.entries()) {
+    const opens = sourceNavigations.length;
+    await api.openTargetPdf(item.request, item.relative, hunk.id, state.revision, 4);
+    assert.equal(sourceNavigations.length, opens, 'PDF navigation leaves TeX closed');
+    await api.openTargetLine(item.request, item.relative, hunk.id, state.revision, 4);
+    const {options} = sourceNavigations.at(-1);
+    assert.equal(options.selection.start.line + 1, expectedLines[index]);
+    assert.equal(options.preserveFocus, true);
+  }
+  assert.deepEqual(jumps, expectedLines);
+  assert.equal(await read(item.request), raw);
+  assert.equal(await read(item.target), source);
+  assert.equal(sourceWrites.length, writes);
+}
+
+test('resolved TeX and PDF links follow the saved ranges through closure, reload and manual edits', async () => {
+  const item = await fixture('head\nexpand\nkeep\ndrop\ntail\n', [
+    {line:2, before:'expand', after:'one\ntwo', status:'pending'},
+    {line:3, before:null, after:'insert a\ninsert b', status:'pending'},
+    {line:3, before:'keep', after:'other', status:'pending'},
+    {line:4, before:'drop', after:null, status:'pending'},
+    {line:5, before:'tail', after:null, status:'pending'}
+  ], true, 'tex');
+  const first = service();
+  let state = await ready(first.api, item);
+  const ids = state.files[0].hunks.map(h => h.id);
+  for (const [index, decision] of ['accepted','accepted','ignored','accepted','ignored'].entries()) {
+    await first.api.decide(item.request, item.relative, ids[index], decision, state.revision);
+    state = await ready(first.api, item);
+    if (index === 3) await assertReviewNavigation(first.api, item, state, [2,4,6,7,7]);
+  }
+  const {api} = service(first.state);
+  await fs.writeFile(item.target.fsPath, 'manual\nhead\none\ntwo\ninsert a\ninsert b\nrevised keep\ntail\n');
+  state = await ready(api, item);
+  assert.equal(state.closed, true);
+  assert.ok(state.files[0].hunks[2].undoBlocked);
+  await assertReviewNavigation(api, item, state, [3,5,7,8,8]);
+});
+
+test('resolved navigation handles appended lines and empty anchors at EOF without exposing Undo tags', async () => {
+  for (const [before, line, remove, decision, expected] of [
+    ['first\nlast\n', 3, null, 'accepted', 3], ['first\nlast', 3, null, 'accepted', 3],
+    ['\uFEFFfirst\r\nlast', 3, null, 'accepted', 3], ['first\nlast', 3, null, 'ignored', 2],
+    ['first\nlast\n', 3, null, 'ignored', 2], ['first\nlast\n', 2, 'last', 'accepted', 1],
+    ['first\nlast', 2, 'last', 'accepted', 1], ['last\n', 1, 'last', 'accepted', 1]
+  ]) {
+    const item = await fixture(before, [{line, before:remove, after:remove ? null : 'one\ntwo',
+      status:'pending', tags:['move-1']}], true, 'tex');
+    const {api} = service();
+    const initial = await ready(api, item);
+    assert.equal(initial.files[0].reserveTagColumn, undefined);
+    await api.decide(item.request, item.relative, initial.files[0].hunks[0].id, decision, initial.revision);
+    const state = await ready(api, item);
+    assert.equal(state.closed, true);
+    assert.equal(state.files[0].reserveTagColumn, true);
+    assert.equal(state.files[0].hunks[0].tags, undefined);
+    assert.ok(!JSON.stringify(state).includes('undoTags'));
+    await assertReviewNavigation(api, item, state, [expected]);
+  }
+});
+
 test('pure insertions open TeX and PDF at the same source position, including appends and an empty file', async () => {
   for (const [before, insertAt, expected] of [
     ['first\nlast\n', 1, 1], ['\uFEFFfirst\r\nlast\r\n', 2, 2],
@@ -2513,13 +2585,13 @@ test('PDF navigation requires a trusted LaTeX target before resolving a PDF', as
 });
 
 test('PDF navigation shares original-line guards and never dispatches commands for invalid requests', async () => {
-  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','resolved']) {
+  for(const kind of ['revision','source','dirty-source','dirty-request','stale-model','unknown-hunk','unknown-file','pre-decision-revision']) {
     const item=await fixture(undefined,undefined,true,'tex');
     const {api}=service();let state=await ready(api,item),hunkId=state.files[0].hunks[0].id,dirty;
     if(kind==='source')await fs.writeFile(item.target.fsPath,'external\n'+item.before);
     if(kind.startsWith('dirty-')) {dirty=await vscode.workspace.openTextDocument(kind==='dirty-source'?item.target:item.request);dirty.isDirty=true;}
     if(kind==='stale-model') {dirty=await vscode.workspace.openTextDocument(item.target);dirty.staleText='outdated model';}
-    if(kind==='resolved') {await api.decide(item.request,item.relative,hunkId,'ignored',state.revision);state=await ready(api,item);}
+    if(kind==='pre-decision-revision') await api.decide(item.request,item.relative,hunkId,'ignored',state.revision);
     const raw=await read(item.request),source=await read(item.target),start=pdfCommands.length,opens=sourceNavigations.length;
     api.sourcePdfs.open = async () => assert.fail('Invalid navigation reached the PDF viewer');
     try {
@@ -2881,9 +2953,68 @@ test('PDF export preserves source and local statuses without implicitly importin
   state = await ready(created.api, item); assert.equal(state.pdfReview.imported, true); assert.equal(state.pdfReview.pending, 1);
   await ready(created.api, item); assert.equal(fake.calls.read, 1, 'refresh uses only the explicitly imported snapshot');
   const artifact = JSON.parse(await fs.readFile(item.request.fsPath + '.pdf', 'utf8'));
-  assert.deepEqual(artifact.manifest.request.request.map(entry => entry.status), ['accepted', 'pending']);
+  assert.deepEqual(artifact.manifest.request.request.map(entry => entry.status), ['pending']);
   assert.equal(artifact.manifest.entries[0].originalDecision, 'pending');
   assert.equal((await fs.readdir(path.join(created.state.globalStorageUri.fsPath, '.codex-pdf-review'))).length, 0, 'owned compiler scratch is removed');
+});
+
+test('a pending-only PDF preserves original change numbers and imports sparse choices after restart', async () => {
+  const {PDFDocument} = require('pdf-lib');
+  const {createPortableReviewPdf, readPortableReviewPdf} = require('../src/portableReviewPdf.ts');
+  const local = [
+    {line: 1, before: 'private old', after: 'ONE', status: 'accepted', reason: 'private accepted', tags: ['add'], undoTags: ['move-7', 'add']},
+    {line: 4, before: 'four', after: 'FOUR', status: 'pending', reason: 'public four', tags: ['delete']},
+    {line: 3, before: 'three', after: 'private alternative', status: 'ignored', reason: 'private ignored'},
+    {line: 2, before: 'two', after: 'TWO', status: 'pending', reason: 'public two'}
+  ];
+  const item = await fixture('ONE\ntwo\nthree\nfour\n', local, true, 'tex');
+  // Keep the real PDF worker and host import. Only replace the native TeX compiler.
+  const tools = {
+    create: createPortableReviewPdf, read: readPortableReviewPdf,
+    async compile({entries}) {
+      assert.deepEqual(entries.map(entry => entry.index), [3, 1]);
+      const pdf = await PDFDocument.create();
+      pdf.addPage([400, 500]);
+      const anchors = entries.map((entry, i) => ({entryId: entry.id, page: 0, x: 40, y: 400 - i * 45}));
+      return {pdf: await pdf.save(), anchors, warnings: []};
+    }
+  };
+  const created = service(undefined, undefined, tools);
+  await created.api.generateReviewPdf(item.request, (await ready(created.api, item)).revision);
+  const filename = item.request.fsPath + '.pdf', bytes = await fs.readFile(filename);
+  const {manifest} = await readPortableReviewPdf(bytes);
+  assert.equal(manifest.formatVersion, 2);
+  assert.deepEqual(manifest.entries.map(entry => [entry.index, entry.reason]), [[3, 'public two'], [1, 'public four']]);
+  assert.deepEqual(manifest.request.request.map(entry => entry.status), ['pending', 'pending']);
+  assert.doesNotMatch(JSON.stringify(manifest), /private|"tags"|"undoTags"|move-7/);
+  assert.deepEqual(JSON.parse(await read(item.request)).request, local);
+  const pdf = await PDFDocument.load(bytes);
+  for (const entry of manifest.entries) {
+    pdf.getForm().getRadioGroup('RRDecision_' + manifest.exportId + '_' + entry.id).select(entry.index === 3 ? 'accepted' : 'ignored');
+  }
+  await fs.writeFile(filename, await pdf.save({updateFieldAppearances: false}));
+  const api = service(created.state, undefined, tools).api, count = sourceWrites.length;
+  const result = await api.importPdfReview(item.request, (await ready(api, item)).revision);
+  assert.ok(result?.completionPrompt);
+  assert.equal(await read(item.target), 'ONE\nTWO\nthree\nfour\n');
+  const saved = await read(item.request);
+  assert.deepEqual(JSON.parse(saved).request, [local[0], {...local[1], status: 'ignored'}, local[2], {...local[3], status: 'accepted'}]);
+  assert.equal(await api.importPdfReview(item.request, (await ready(api, item)).revision), undefined);
+  assert.equal(await read(item.request), saved);
+  assert.equal(sourceWrites.length, count + 1);
+});
+
+test('Import rejects a pending-only PDF if a hidden ignored change has since been reopened', async () => {
+  const item = await pdfFixture({}, [
+    {line: 1, before: 'one', after: 'ONE', status: 'ignored'},
+    {line: 3, before: 'three', after: 'THREE', status: 'pending'}
+  ]);
+  await setPdfDecisions(item, ['accepted'], false);
+  await item.api.undo(item.request, item.relative, item.preview.files[0].hunks[0].id, item.preview.revision);
+  const state = await ready(item.api, item);
+  await assert.rejects(item.api.importPdfReview(item.request, state.revision), /changed|match|different/i);
+  assert.deepEqual(await statuses(item), ['pending', 'pending']);
+  assert.equal(await read(item.target), item.before);
 });
 
 test('an internal read-only PDF snapshot does not apply; compatibility Apply commits once and survives restart', async () => {
@@ -3426,6 +3557,170 @@ test('Manual group can undo a completed Ignore and preserves the separator on an
   }
 });
 
+test('MCP returns fresh numbers across pages and links the exact pending entries in Preview', async () => {
+  const {api,state} = service(), workspace = Uri.file(scratch).toString();
+  const host = new McpHost(state, api, async () => {}, () => false);
+  const call = (method,args) => host.handler(method,args,workspace);
+  const relative = 'linked-tags.tex', source = 'A\nB\nC\n';
+  const target = Uri.file(path.join(scratch,relative)), request = Uri.file(target.fsPath + '.rr');
+  await fs.writeFile(target.fsPath,source);
+  const {hash} = await call('read_target',{path: relative});
+  const {requestId} = await call('create_request',{path:relative,expectedHash:hash,clientRequestId:'linked-tags',
+    request:[{line:1,before:'A',after:'a',tags:['move-1']},
+      {line:2,before:'B',after:null,reason:'Relocate'}, {line:4,before:null,after:'B'}]});
+  const first = await ready(api,{request});
+  await api.decide(request,relative,first.files[0].hunks[0].id,'ignored',first.revision);
+  const page = await call('get_request',{requestId,offset:1,limit:1});
+  assert.equal(page.entries.length,1);
+  assert.equal(page.nextTagNumbers.move,2);
+  const link = 'move-' + page.nextTagNumbers.move;
+  const edit = {requestId,revision:page.revision,tags:[{entryIndex:1,tags:[link]},{entryIndex:2,tags:[link]}]};
+  assert.equal((await call('validate_update',edit)).valid,true);
+  const result = await call('update_request',edit);
+  assert.equal(result.requestId,requestId);
+  const live = await call('get_request',{requestId});
+  assert.equal(live.nextTagNumbers.move,3);
+  assert.equal(live.entries[1].reason,'Relocate');
+  assert.deepEqual(live.hunks.map(h=>h.tags),[undefined,['move-2'],['move-2']]);
+  assert.equal(JSON.stringify(live).includes('undoTags'),false);
+  await api.undo(request,relative,first.files[0].hunks[0].id,live.revision);
+  const restored = await ready(api,{request});
+  assert.deepEqual(restored.files[0].hunks.map(h=>h.tags),[['move-1'],['move-2'],['move-2']]);
+  await assert.rejects(call('update_request',edit), {code:'REQUEST_CHANGED'});
+  assert.equal(await read(target),source);
+});
+
+test('Tag amendments keep a partially applied PDF usable without allowing stale decisions', async () => {
+  const item = await pdfFixture();
+  await setPdfDecisions(item,['accepted','pending']);
+  const apply = async () => {
+    const state = await readReady(item.api,item);
+    await item.api.applyPdfReview(item.request,state.revision,state.pdfReview.pdfHash);
+  };
+  await apply();
+  const after = await ready(item.api,item);
+  const tag = async (revision,n) => item.api.amendPending(item.request,item.relative,revision,[
+    {entryIndex:1,line:3,before:'three',after:'THREE',tags:['add-'+n]}
+  ]);
+  await tag(after.revision,1);
+  await setPdfDecisions(item,['accepted','ignored']);
+  await apply();
+  assert.deepEqual(await statuses(item),['accepted','ignored']);
+  const state = await ready(item.api,item);
+  await item.api.undo(item.request,item.relative,state.files[0].hunks[1].id,state.revision);
+  await tag((await ready(item.api,item)).revision,2);
+  await assert.rejects(apply(),/original or local review decisions changed/i);
+  assert.deepEqual(await statuses(item),['accepted','pending']);
+});
+
+test('Tags follow a move pair through partial decisions, reload, Group, Undo and Clean', async () => {
+  const item = await fixture('A\nB\nC\n', [
+    {line:4, before:null, after:'A', status:'pending', tags:['move-1','add']},
+    {line:1, before:'A', after:null, status:'pending', tags:['delete','move-1']},
+    {line:2, before:'B', after:'BB', status:'pending', tags:['add-1']}
+  ], true, 'tex');
+  const first = service();
+  let state = await ready(first.api, item);
+  const ids = state.files[0].hunks.map(h => h.id);
+  const tags = () => state.files[0].hunks.map(h => h.tags);
+  const original = [['delete','move-1'], ['add-1'], ['move-1','add']];
+  assert.deepEqual(tags(), original);
+  await first.api.decide(item.request, item.relative, ids[0], 'ignored', state.revision);
+  const {api} = service(first.state);
+  state = await ready(api, item);
+  assert.deepEqual(tags(), [['delete'], ['add-1'], ['move-1','add']]);
+  assert.ok(!JSON.stringify(state).includes('undoTags'));
+  await api.undo(item.request, item.relative, ids[0], state.revision);
+  state = await ready(api, item);
+  assert.deepEqual(tags(), original);
+  const groupIds = state.files[0].hunks.filter(h => h.tags.includes('move-1')).map(h => h.id);
+  await api.decideGroup(item.request, item.relative, 'accepted', groupIds, state.revision);
+  state = await ready(api, item);
+  assert.equal(await read(item.target), 'B\nC\nA\n');
+  assert.deepEqual(tags(), [['delete'], ['add-1'], ['add']]);
+  const group = state.lastGroup.id;
+  const body = {line:2, before:'B', after:'BB', entryIndex:2, tags:['add-2']};
+  await api.amendPending(item.request, item.relative, state.revision, [body]);
+  state = await ready(api, item);
+  assert.equal(state.lastGroup.id, group);
+  await api.decideGroup(item.request, item.relative, 'pending', group, state.revision);
+  state = await ready(api, item);
+  assert.equal(await read(item.target), item.before);
+  assert.deepEqual(tags(), [original[0], ['add-2'], original[2]]);
+  await api.decideGroup(item.request, item.relative, 'ignored', groupIds, state.revision);
+  state = await ready(api, item);
+  await api.cleanRequest(item.request, item.relative, state.revision);
+  const saved = JSON.parse(await read(item.request));
+  assert.deepEqual(saved.request.map(e => e.tags), [['add-2']]);
+  assert.equal(JSON.stringify(saved).includes('undoTags'), false);
+  assert.equal(await read(item.target), item.before);
+});
+
+test('Tag-only amendments preserve draft identity, extension fields and source, including a denied late permission check', async () => {
+  const item = await fixture('one\r\ntwo\r\n', [
+    {line:1, before:'one', after:'ONE', status:'pending', additional:{key:'extra'}},
+    {line:2, before:'two', after:'TWO', status:'pending', tags:['add']}
+  ]);
+  const {api,state:storage} = service();
+  const readRR = () => read(item.request);
+  await fs.writeFile(item.request.fsPath, '\uFEFF'+(await readRR()).replace(/\n/g,'\r\n'));
+  let state = await ready(api, item);
+  await api.editPending(item.request, item.relative, state.files[0].hunks[0].id, 'edited', state.revision);
+  state = await ready(api, item);
+  const before = await readRR(), writes = sourceWrites.length;
+  const entries = JSON.parse(before.slice(1)).request.map(({line,before,after,reason}, entryIndex) =>
+    ({line,before,after,reason,entryIndex,tags: entryIndex ? [] : ['move-3']}));
+  const args = [item.request,item.relative,state.revision,entries];
+  const invalid = [...args.slice(0,3), [{...entries[0],tags:['move-3','add']}, entries[1]]];
+  await assert.rejects(api.validatePending(...invalid), /at most one tag/);
+  await assert.rejects(api.amendPending(...invalid), /at most one tag/);
+  await api.validatePending(...args);
+  assert.equal(await readRR(), before);
+  await assert.rejects(api.amendPending(...args, undefined, () => {throw Error('Tag type removed.');}), /type removed/);
+  assert.equal(await readRR(), before);
+  assert.deepEqual(journals(storage), []);
+  await api.amendPending(...args);
+  const next = await ready(api, item);
+  assert.notEqual(next.revision,state.revision);
+  assert.equal(next.requestIdentity,state.requestIdentity);
+  assert.deepEqual(next.files[0].hunks.map(h=>h.id),state.files[0].hunks.map(h=>h.id));
+  assert.deepEqual(next.files[0].hunks.map(h=>h.tags),[['move-3'],undefined]);
+  assert.equal(next.files[0].hunks[0].editedInReview,true);
+  const raw = await readRR();
+  assert.ok(raw.startsWith('\uFEFF') && !/(?<!\r)\n/.test(raw));
+  assert.deepEqual(JSON.parse(raw.slice(1)).request[0].additional,{key:'extra'});
+  await assert.rejects(api.amendPending(...args),/changed/i);
+  await assert.rejects(api.amendPending(item.request,item.relative,next.revision,entries),/does not change/);
+  const [{tags,...keep},second] = entries;
+  await api.amendPending(item.request,item.relative,next.revision,[{...keep,reason:'why'}, {...second,after:'second',tags:['add-4']}]);
+  const edited = await ready(api, item);
+  assert.deepEqual(edited.files[0].hunks.map(h=>h.tags),[['move-3'],['add-4']]);
+  assert.equal(edited.files[0].hunks[0].editedInReview,true);
+  assert.equal(await read(item.target),item.before);
+  assert.equal(sourceWrites.length,writes);
+});
+
+test('Review PDF keeps tags and undo history local and applies decisions to the latest tag-only revision', async () => {
+  const item = await pdfFixture({},[
+    {line:1, before:'one', after:'ONE\nnew line', status:'pending', tags:['move-3','delete']},
+    {line:3, before:'three', after:'THREE', status:'pending', tags:['move-3']}
+  ]);
+  const artifact = await setPdfDecisions(item,['accepted','ignored']);
+  assert.ok(!JSON.stringify(artifact.manifest).includes('move-3'));
+  const pending = JSON.parse(await read(item.request)).request.map(({status,...entry},entryIndex) =>
+    ({...entry,entryIndex,tags:entryIndex ? ['move-4'] : ['delete','move-4']}));
+  await item.api.amendPending(item.request,item.relative,item.preview.revision,pending);
+  let state = await readReady(item.api, item);
+  assert.equal(state.pdfReview.canApply,true,state.pdfReview.error);
+  await item.api.applyPdfReview(item.request, state.revision, state.pdfReview.pdfHash);
+  state = await ready(item.api,item);
+  assert.deepEqual(state.files[0].hunks.map(h=>h.tags),[['delete'],undefined]);
+  await item.api.undoFile(item.request,item.relative,state.revision);
+  state = await ready(item.api,item);
+  assert.deepEqual(state.files[0].hunks.map(h=>h.tags),[['delete','move-4'],['move-4']]);
+  assert.equal(await read(item.target),item.before);
+});
+
 test('Manual group rejects stale, conflicting and partial choices without applying a subset', async () => {
   const item = await fixture(), {api,state:storage} = service();
   const before = await ready(api,item), ids = before.files[0].hunks.map(h => h.id);
@@ -3897,6 +4192,32 @@ test('repeated Import and restart preserve the same decisions without replaying 
   assert.equal(await restarted.importPdfReview(item.request, state.revision), undefined);
   assert.equal(await read(item.request), raw); assert.equal(await read(item.target), source);
   assert.equal(sourceWrites.length, afterCount);
+});
+
+test('Preview PDF navigation checks the current .rr identity without reading or importing form choices', async () => {
+  const item = await pdfFixture(), reveals = [];
+  item.api.setPdfReviewReveal(async (...args) => {reveals.push(args);});
+  await setPdfDecisions(item, ['ignored', 'accepted'], false);
+  const first = await ready(item.api, item);
+  await item.api.decide(item.request, item.relative, first.files[0].hunks[0].id, 'accepted', first.revision);
+  const state = await ready(item.api, item), raw = await read(item.request), source = await read(item.target);
+  const pdf = item.request.fsPath + '.pdf', bytes = await fs.readFile(pdf), reads = item.calls.read;
+  const navigate = (...args) => item.api.openPdfReviewChange(item.request, ...args);
+  for (const hunk of state.files[0].hunks) {
+    await navigate(item.relative, hunk.id, state.revision, 2);
+    assert.deepEqual(reveals.pop(), [Uri.file(pdf), {hunkId: hunk.id, entryIndex: hunk.entryIndex, requestIdentity: state.requestIdentity}, 2]);
+  }
+  const id = state.files[0].hunks[0].id;
+  await assert.rejects(navigate(item.relative, id, first.revision, 2), /request changed/i);
+  await assert.rejects(navigate('../elsewhere.tex', id, state.revision, 2), /existing change/i);
+  await assert.rejects(navigate(item.relative, '__proto__', state.revision, 2), /existing change/i);
+  assert.equal(item.calls.read, reads);
+  assert.equal(await read(item.request), raw);
+  assert.equal(await read(item.target), source);
+  assert.deepEqual(await fs.readFile(pdf), bytes);
+  await fs.unlink(pdf);
+  await assert.rejects(navigate(item.relative, id, state.revision, 2), /No companion review PDF/);
+  assert.deepEqual(reveals, []);
 });
 
 test('Import waits for this companion viewer to flush selections before reading or applying the PDF', async () => {

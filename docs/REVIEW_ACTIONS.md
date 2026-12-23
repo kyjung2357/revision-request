@@ -23,13 +23,27 @@ Press **Ctrl+F** (**Cmd+F** on macOS) or select **Find in Review** in the previe
 
 Press **Ctrl+H** or expand the arrow beside the search box to replace text. **Tab** moves to the replacement field. **Replace** (**Enter**) changes the selected match. **Replace All** (**Ctrl+Enter**) saves all matches together. The count includes only text stored in the `after` field of pending `.rr` proposals. Original text, accepted and ignored entries, and conflicts stay untouched. Finish editing any open draft first. A replacement that restores the original removes the redundant proposal.
 
-The 15px scrollbar marks pending removals in red and additions in green. Accepted blocks keep only a green marker and ignored blocks keep only a red one. Undo restores the pending markers. Click a marker to jump to its block, or drag the thumb to scroll. In side-by-side view, drag the divider immediately left of the scrollbar to resize the columns; double-click it to restore equal widths. Both code areas keep the same wrapping width.
+The 15px scrollbar marks pending removals in red and additions in green. Accepted blocks fill the scrollbar width in green and ignored blocks fill it in red. Nearby decisions stack vertically so each marker still takes you to its own change. Undo restores the pending markers. Click a marker to jump to its block, or drag the thumb to scroll. In side-by-side view, drag the divider immediately left of the scrollbar to resize the columns; double-click it to restore equal widths. Both code areas keep the same wrapping width.
 
-Use **TeX** or **PDF** to open the original beside the preview. For replacements and deletions, these buttons appear on the first removed row. For an insertion, they sit below **Accept** and **Ignore** and jump to the line that will follow the new text, or to the last source line for an append. The preview keeps its focus and both buttons reuse the group on its right. **TeX** centers the original line. **PDF** opens the compiled document in a read-only viewer and briefly highlights that line using SyncTeX. It leaves the TeX editor closed and never starts a build. Other file types show **Source** and disable **PDF**.
+Pending changes that fit on one visible line show **Accept**, **Ignore**, and **▼** in the left margin. Select **▼** to reveal the source, PDF, and **⋯** buttons. Longer changes show **⋯** beside **Ignore** and keep navigation visible on the second row.
+
+For LaTeX changes, **.rr.pdf** opens the corresponding change in the review PDF to the right. If **⋯** occupies that slot, choose **⋯ → Go to .rr.pdf**. The shortcut is disabled until a review PDF exists. A PDF generated after a decision may no longer contain that change.
+
+The copy button at the upper right of a red block copies all its original lines. The one on a green block copies the proposal, including any unsaved edits. Both preserve indentation and blank lines and omit the line numbers and diff markers.
+
+Use **.tex** or **.pdf** to open the original beside the preview. Both buttons stay in the same row after **Accept** or **Ignore**, including in a retained, completed review. They jump to the first line of the accepted text or the original text you kept. For a pending or ignored insertion or an accepted deletion, they use the next surviving line, or the last source line at the end of the file. The preview keeps its focus and both buttons reuse the group on its right. **.tex** centers the original line. **.pdf** opens the compiled document in a read-only viewer and briefly highlights that line using SyncTeX. It leaves the TeX editor closed and never starts a build. Other file types show **Source** and disable **.pdf**.
 
 PDF navigation needs a trusted workspace and a compiled PDF inside it. It uses the document root and the LaTeX Workshop output directory, job name, and auxiliary directory settings. For line jumps, compile the original with `-synctex=1` and make `synctex` available on PATH. If the position is unavailable, the PDF opens with a notice.
 
-Earlier accepted changes and tracked manual insertions and deletions are included when locating the current line. Both buttons work in either layout and while editing a proposal; they do not apply or discard the draft. Insertions without original rows have no navigation buttons. Unsaved source edits must be saved or undone first; navigation is unavailable for a conflicting or unverifiable entry.
+Earlier accepted changes and tracked manual insertions and deletions are included when locating the current line. Both buttons work in either layout and while editing a proposal; they do not apply or discard the draft. Unsaved source edits must be saved or undone first; navigation is unavailable for a conflicting or unverifiable entry.
+
+## Follow related changes
+
+A tag on the left of a change links entries with the same name in this preview. A new change with at most one line on each side can have one optional tag. For example, **move-1** can link a removed theorem to its new location. Hover over a tag or focus it with the keyboard to see its position. **1/2** means the first of two changes with that exact tag, regardless of the Group selection. Click the tag to visit the next match or hold **Shift** and click to go back. Navigation wraps at both ends.
+
+In a text review, right-click the tag and choose **Select all with this tag**. The [Group dialog](#review-related-changes-together) opens with matching pending changes selected. Check the selection before deciding. **move-1** and **move-2** stay separate. You can still review entries individually.
+
+Plain tags such as **move**, **add** and **delete** remain visible after a decision. **Accept** and **Ignore** remove numbered tags from the selected changes only. **Undo** restores them, even after reopening a retained request. **Clean** removes the resolved entries and their undo history. Tags stay in the `.rr` file, outside the original and the exported review PDF.
 
 ## Review related changes together
 
@@ -61,7 +75,7 @@ VS Code keeps the active review in workspace state. When local workspace storage
 | An accepted or ignored area | Keep the manual text and its decision badge; disable Undo for that entry. |
 | A pending original block, its insertion anchor, or an ambiguous location | Mark that entry as conflicting. Accept, proposal editing, Keep original as comments, and source/PDF navigation are unavailable for it. Other entries remain reviewable. |
 
-On a pending change with original text, click **Refresh original** beside **PDF** to use the latest saved text as that block’s baseline. The proposal stays pending with the same proposed text, and its `.rr` entry is updated. If the saved text already matches the proposal, the entry is removed. Refresh requires a verified local review and a block whose boundaries can be mapped safely. Later Undo restores the refreshed baseline.
+Click **Refresh original** next to the filename to use the latest saved text as a pending block’s baseline. Conflicting blocks take priority. Choose a block if several qualify. Insertions have no original text to refresh. The proposal stays pending with the same proposed text, and its `.rr` entry is updated. If the saved text already matches the proposal, the entry is removed. Refresh requires a verified local review and a block whose boundaries can be mapped safely. Later Undo restores the refreshed baseline.
 
 A manual change to the final newline can make the separator for a pending append ambiguous. The extension marks that append as conflicting. If you remove the separator needed to restore a deleted last line, Undo for that deletion can become unavailable. Other independent changes remain reviewable.
 
@@ -105,7 +119,7 @@ An agent can [add or revise a pending explanation](MCP.md#change-only-the-explan
 
 ## Change menu
 
-Open **⋯** beside a pending change. The menu contains **Accept all up to here**, **Show change explanation**, and **Keep original as comments**, in that order.
+Open **⋯** on a pending change to use **Accept all up to here**, **Show change explanation**, or **Keep original as comments**. For a single visible line, first expand **▼**.
 
 **Accept all up to here** accepts every pending change above and including this block, following the displayed source order. Earlier accepted or ignored decisions and later pending changes stay as they are. While editing this block, the action includes its current draft. All selected changes are applied together; a conflicting pending change in this range blocks the whole action. A conflict below this block does not block it. Completing the review uses the same request-deletion question as Accept all.
 
@@ -151,4 +165,4 @@ Clicking in the preview, activating a control with Enter or Space, editing a pro
 
 ## Portable PDF review
 
-For LaTeX requests, **Generate PDF from RR** creates or rebuilds the separate `.rr.pdf`. **Open PDF review** opens the built-in viewer with automatic saving. **Import review from PDF** waits for pending saves, then applies saved decisions to the original and `.rr`; undecided entries remain pending. Opening the request or replacing the PDF never imports decisions automatically. See [PDF review](PDF_REVIEW.md) for returning the document, viewer support, and generation requirements.
+For LaTeX requests, **Generate PDF from RR** creates or rebuilds the separate `.rr.pdf`. **Open PDF review** opens the built-in viewer with automatic saving. In the viewer, use **⋯ → Go to .rr** to open the matching change in the preview to the right of the PDF. **Import review from PDF** waits for pending saves, then applies saved decisions to the original and `.rr`; undecided entries remain pending. Opening the request or replacing the PDF never imports decisions automatically. See [PDF review](PDF_REVIEW.md) for returning the document, viewer support, and generation requirements.

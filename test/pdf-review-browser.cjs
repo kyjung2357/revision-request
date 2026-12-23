@@ -6,14 +6,14 @@ const {spawn}=require('node:child_process'),{createHash}=require('node:crypto'),
 const {proposalIdentity}=require('../src/request.ts'),{createPortableReviewPdf,updatePortableReviewPdfDecision}=require('../src/portableReviewPdf.ts');
 const {ReviewPdfDocumentStore}=require('../src/reviewPdfDocument.ts');
 const originalLoad=Module._load;
-const vscode={Uri:{joinPath:(base,...parts)=>({toString:()=>base.toString()+'/'+parts.join('/')})},
+const vscode={Uri:{file:fsPath=>({fsPath}),joinPath:(base,...parts)=>({toString:()=>base.toString()+'/'+parts.join('/')})},
  workspace:{get isTrusted(){return !readOnly;},getWorkspaceFolder(){return {uri:{scheme:'file',fsPath:runDir}};}}};
 Module._load=function(name,...args){if(name==='vscode')return vscode;return originalLoad.call(this,name,...args);};
 const {createReviewPdfViewHtml}=require('../src/reviewPdfView.ts'),{ReviewPdfEditor}=require('../src/reviewPdfEditor.ts');Module._load=originalLoad;
 const root=path.resolve(__dirname,'..'),runDir=path.join(root,'.codex-pdf-viewer',new Date().toISOString().replace(/[:.]/g,'-'));
 const filename=path.join(runDir,'sample.tex.rr.pdf'),store=new ReviewPdfDocumentStore(),pause=ms=>new Promise(r=>setTimeout(r,ms));
 let browser,server,cdp,origin,log='',saveMessages=[],results=[],failSave=false,readOnly=false;
-let receive,externalOverwrite,sourceState;
+let receive,externalOverwrite,sourceState,openedChange;
 const replies=new Map();
 let releaseFirstState,workerRequested=false;
 const firstStateGate=new Promise(resolve=>{releaseFirstState=resolve;});
@@ -27,6 +27,11 @@ async function fixture(){
  const request={path:'sample.tex',request:[{line:1,before:'old',after:'new',reason:'Use α ≤ β. <img src=x onerror=window.__xss=1>',status:'pending'},{line:2,before:'x',after:'y',status:'pending'},{line:3,before:null,after:'New paragraph.',reason:'Add the conclusion.',status:'pending'}]};
  request.request.push({line:4,before:'Deleted text.',after:null,status:'pending'});
  const manifest={format:'revision-request-pdf',formatVersion:1,exportId:'viewer-test',createdAt:'2026-11-15T12:00:00Z',path:request.path,proposalIdentity:proposalIdentity(request),sourceHash:createHash('sha256').update('source').digest('hex'),request,entries:request.request.map((r,index)=>({id:'entry'+index,index,originalDecision:'pending',reason:r.reason}))};
+ // Original numbering has a gap. The explanation, overview and .rr jump
+ // must refer to the very same pending change after compact export.
+ request.request.splice(1,0,{line:1,before:'old',after:'private',status:'ignored'});
+ manifest.proposalIdentity=proposalIdentity(request);
+ for(const entry of manifest.entries)if(entry.index>=1)entry.index++;
  const pdf=await PDFDocument.create(),page=pdf.addPage([400,500]),font=await pdf.embedFont(StandardFonts.Helvetica);
  page.drawText('Revision Request PDF autosave',{x:30,y:465,size:16,font});
  for(let i=0;i<3;i++)page.drawText('Original and revised source line '+(i+1),{x:30,y:400-i*35,size:11,font});
@@ -52,8 +57,8 @@ async function setupEditor(){
    if(externalOverwrite){await fs.writeFile(filename,externalOverwrite);externalOverwrite=undefined;}
    return store.saveDecision(file,expectedPdfHash,...args);
   },
- });
- const panel={webview:{cspSource:origin,asWebviewUri:value=>value,onDidReceiveMessage(listener){receive=listener;return {dispose(){}};},
+ },async (uri,location)=>{openedChange={filename:uri.fsPath,...location};});
+ const panel={viewColumn:1,webview:{cspSource:origin,asWebviewUri:value=>value,onDidReceiveMessage(listener){receive=listener;return {dispose(){}};},
   async postMessage(value){replies.set(value.sequence??'ready',value);return true;}},onDidDispose(){return {dispose(){}};}};
  await provider.resolveCustomEditor(await provider.openCustomDocument(uri),panel);
 }
@@ -252,6 +257,22 @@ async function checkOverview(){
  await poll('document.getElementById("pages").scrollTop===0 && !!document.querySelector(\'[data-page-number="1"] canvas\')');
  results.push('Pending insertions, deletions and replacements have source-preview markers. Clicking reaches an unpainted page and Home returns.');
 }
+async function checkPreviewJump(){
+ const reveal=(id,exportId='viewer-test')=>({type:'revealReviewChange',entryId:id,exportId});
+ const send=(...messages)=>cdp.eval('for(const data of '+JSON.stringify(messages)+')window.dispatchEvent(new MessageEvent("message",{data}))');
+ const centered=id=>'(()=>{const b=document.querySelector('+JSON.stringify(control(id,'accepted'))+'),p=document.getElementById("pages");return b&&b.closest(".pdf-page").querySelector(".source-location")&&Math.abs(b.getBoundingClientRect().top+b.offsetHeight/2-p.getBoundingClientRect().top-p.clientHeight/2)<3})()';
+ await send(await snapshot(),reveal('entry3'));
+ await poll(centered('entry3'));
+ await capture('preview-jump');
+ await send(reveal('entry0','stale'));
+ assert.ok(await cdp.eval(centered('entry3')));
+ await send(reveal('entry2'));
+ await poll('!!document.querySelector(\'[data-page-number="1"] .source-location\')');
+ await poll('document.getElementById("pages").scrollTop<350');
+ assert.equal(saveMessages.length,0);
+ await cdp.eval('document.getElementById("pages").scrollTop=0');
+ results.push('Preview jumps before PDF.js is ready, reuses the view, skips stale exports and leaves decisions untouched.');
+}
 async function checkFitReview(){
  const toolbar=await cdp.eval('('+(()=>{
   const input=document.getElementById('page-number'),style=getComputedStyle(input);
@@ -427,6 +448,7 @@ async function main(){
  await poll(idle);
  await checkScrollbar();
  await checkOverview();
+ await checkPreviewJump();
  await checkRasterDensity();
  await checkWheelZoom();
  await checkFitReview();
@@ -448,9 +470,21 @@ async function main(){
  await click('.more-control[data-entry-id="entry1"]');
  await click('.review-menu button:nth-child(2)');
  assert.deepEqual(await cdp.eval('[...document.querySelectorAll("#explanation-text pre")].map(element=>element.textContent)'),['x','y']);
- assert.equal(await cdp.eval('document.getElementById("explanation-title").textContent'),'Change 2 · line 2');
+ assert.equal(await cdp.eval('document.getElementById("explanation-title").textContent'),'Change 3 · line 2');
  await click('#close-explanation');
  results.push('TeX fragments are visible for changes without explanations.');
+ const beforeJump=saveMessages.length;
+ await click('.more-control[data-entry-id="entry1"]');
+ assert.deepEqual(await cdp.eval('[...document.querySelectorAll(".review-menu button")].map(b=>b.textContent)'),
+  ['Show change explanation','Show TeX change','Go to .rr','Accept all up to here']);
+ await capture('go-to-rr');
+ await click('.review-menu button:nth-child(3)');
+ for(let i=0;i<100&&!openedChange;i++)await pause(15);
+ assert.deepEqual(openedChange,{filename:filename.slice(0,-4),hunkId:'entry1',entryIndex:2,
+  requestIdentity:(await store.load(filename)).review.manifest.proposalIdentity,pdfColumn:1});
+ assert.equal(saveMessages.length,beforeJump);
+ assert.equal(await cdp.eval('document.querySelector(".review-menu").hidden'),true);
+ results.push('Go to .rr sends the exact PDF change to the adjacent request preview without saving.');
  await click(control('entry0','ignored'));assert.equal((await saved()).entry0,'pending');
  await checkMarker('entry0','removed added');
  await click('.more-control[data-entry-id="entry1"]');await click('.review-menu button:last-child');assert.deepEqual(await saved(),{entry0:'accepted',entry1:'accepted',entry2:'ignored',entry3:'pending'});results.push('Selected choice can reset to pending; Why and Accept up to here work without PDF JavaScript.');

@@ -33,7 +33,8 @@ class Panel {
   dispose() {if (!this.disposed) {this.disposed = true; void this.closed.fire();}}
 }
 let current;
-const vscode = {Uri, window: {showErrorMessage(message) {current.errors.push(message);}}, workspace: {
+const vscode = {Uri, commands: {executeCommand: async (...args) => current.commands.push(args)},
+  window: {showErrorMessage(message) {current.errors.push(message);}, showWarningMessage(message) {current.warnings.push(message);}}, workspace: {
   get isTrusted() {return current.trusted;},
   getWorkspaceFolder(uri) {
     if (current.claimEveryPath) return {uri: current.workspace};
@@ -61,7 +62,7 @@ async function setup(t, options = {}) {
   fs.mkdirSync(scratch, {recursive: true});
   const folder = fs.mkdtempSync(path.join(scratch, 'host-')), workspace = path.join(folder, 'workspace');
   fs.mkdirSync(workspace);
-  current = {workspace: Uri.file(workspace), trusted: options.trusted !== false, errors: []};
+  current = {workspace: Uri.file(workspace), trusted: options.trusted !== false, errors: [], warnings: [], commands: []};
   const uri = Uri.joinPath(current.workspace, 'sample.tex.rr.pdf'), panel = new Panel(), changed = [];
   const store = {
     state: snapshot(), loads: [], knownHashes: [], saves: [], flushes: [],
@@ -79,7 +80,7 @@ async function setup(t, options = {}) {
     },
     async flush(filename) {this.flushes.push(filename); if (this.onFlush) await this.onFlush(filename);},
   };
-  const editor = new ReviewPdfEditor(Uri.file(root), changedUri => changed.push(changedUri.toString()), store);
+  const editor = new ReviewPdfEditor(Uri.file(root), changedUri => changed.push(changedUri.toString()), store, options.openChange);
   t.after(() => {editor.dispose(); const resolved = path.resolve(folder); assert.equal(path.dirname(resolved), scratch); fs.rmSync(resolved, {recursive: true, force: true});});
   const document = await editor.openCustomDocument(uri);
   await editor.resolveCustomEditor(document, panel);
@@ -134,6 +135,62 @@ test('a source PDF opens beside Preview, reuses its renderer and never accepts a
   fs.writeFileSync(pdfPath, '%PDF-third');
   await open(6, async () => { panel.dispose(); return true; });
   assert.equal(opens.length, 1, 'a closed PDF stays closed after an asynchronous lookup');
+});
+
+test('Explorer uses the review editor for *.rr.pdf without claiming ordinary PDF files', () => {
+  const {customEditors, configurationDefaults} = require('../package.json').contributes;
+  const editor = customEditors.find(entry => entry.viewType === PDF_REVIEW_VIEW);
+  assert.equal(editor.priority, 'default');
+  assert.deepEqual(editor.selector, [{filenamePattern: '*.rr.pdf'}]);
+  assert.deepEqual(configurationDefaults['workbench.editorAssociations'], {'*.rr.pdf': PDF_REVIEW_VIEW});
+});
+
+test('Preview opens the corresponding RR PDF to the right, waits for ready and reuses it without saving', async t => {
+  const {editor, panel, uri, store, document} = await setup(t, {ready: false});
+  panel.dispose();
+  store.state.review.manifest.proposalIdentity = A;
+  store.state.review.manifest.entries[1].index = 7;
+  const reveals = [], pdf = new Panel();
+  pdf.reveal = (...args) => reveals.push(args);
+  const location = {hunkId: 'change-1', entryIndex: 7, requestIdentity: A};
+  await editor.revealChange(uri, location, 3);
+  assert.deepEqual(current.commands, [['vscode.openWith', uri, PDF_REVIEW_VIEW, {preview: false, preserveFocus: true, viewColumn: 3}]]);
+  await editor.resolveCustomEditor(document, pdf);
+  assert.deepEqual(pdf.webview.messages, []);
+  await pdf.send({type: 'ready'});
+  assert.deepEqual(pdf.webview.messages.map(m => m.type), ['pdfState', 'revealReviewChange']);
+  assert.deepEqual(pdf.webview.messages.at(-1), {type: 'revealReviewChange', exportId: 'provider-test', entryId: 'change-1'});
+  await editor.revealChange(uri, {...location, hunkId: 'change-0', entryIndex: 0}, 4);
+  assert.deepEqual(reveals, [[4, true]]);
+  assert.equal(pdf.webview.messages.at(-1).entryId, 'change-0');
+  for (const incorrect of [{entryIndex: 1}, {requestIdentity: B}, {hunkId: 'absent'}]) {
+    await editor.revealChange(uri, {...location, ...incorrect}, 4);
+  }
+  assert.equal(current.warnings.length, 3);
+  assert.equal(pdf.webview.messages.length, 3);
+  assert.equal(store.loads.length, 1);
+  assert.deepEqual(store.saves, []);
+  assert.deepEqual(store.flushes, []);
+});
+
+test('Go to .rr binds the clicked entry to the loaded export and adjacent request without saving', async t => {
+  const jumps = [];
+  const {panel, uri, store} = await setup(t, {ready: false, openChange: async (request, location) => jumps.push([request.fsPath, location])});
+  store.state.review.manifest.proposalIdentity = A;
+  store.state.review.manifest.entries[1].index = 7;
+  panel.viewColumn = 2;
+  const jump = {type: 'openReviewChange', exportId: 'provider-test', entryId: 'change-1'};
+  await panel.send(jump);
+  await panel.send({type: 'ready'});
+  await panel.send({...jump, entryId: 'unknown'});
+  await panel.send({...jump, exportId: 'stale'});
+  await panel.send({...jump, path: 'elsewhere.tex.rr'});
+  assert.equal(current.errors.length, 4);
+  assert.deepEqual(jumps, []);
+  await panel.send(jump);
+  assert.deepEqual(jumps, [[uri.fsPath.slice(0, -4), {hunkId: 'change-1', entryIndex: 7, requestIdentity: A, pdfColumn: 2}]]);
+  assert.deepEqual(store.saves, []);
+  assert.equal(store.loads.length, 1);
 });
 
 test('ready loads the document bytes, verified manifest and existing choices into a local-only webview', async t => {

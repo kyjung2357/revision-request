@@ -158,9 +158,9 @@ export class McpPdfBuilds {
     const entry = request.request[index];
     if (this.permission(folder) !== 'allowed' || !canRetry || diagnostic?.action !== 'inspect_tex' ||
         job.requestId !== status.requestId || job.revision !== status.revision || job.amendment ||
-        args.add || args.remove || args.reasons || !entry || entry.status !== 'pending' || !hunk ||
+        args.add || args.remove || args.reasons || args.tags || !entry || entry.status !== 'pending' || !hunk ||
         hunk.editedInReview || hunk.conflict || (diagnostic.entryIndex ?? (status.pending === 1 ? index : -1)) !== index ||
-        entry.line !== replacement.line || entry.before !== replacement.before || replacement.reason !== undefined ||
+        entry.line !== replacement.line || entry.before !== replacement.before || replacement.reason !== undefined || replacement.tags !== undefined ||
         entry.after === null || !replacement.after?.trim() || replacement.after === entry.after) {
       throw new McpBridgeError('PDF_REPAIR_UNAVAILABLE',
         'Only the identified pending suggestion from a current, retryable compiler failure can be corrected. Preserve its original range and reason.');

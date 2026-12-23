@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import schema from '../schemas/revision-request.schema.json';
+import {DEFAULT_TAG_TYPES, MAX_TAGS, TAG_PATTERN, TAG_TYPE_PATTERN, tagBase, validateTagType} from '../src/reviewTags';
 import { computeHunks, renderAccepted, type Decision } from '../src/core';
-import { parseRequestDocument, proposalIdentity, resolveRequest, patchRequestStatuses,
-  editPendingRequest, ensureRequestTime, minimalLineReplacement, type RevisionRequest, type RequestEntry } from '../src/request';
+import { parseRequestDocument, parseSavedRequestDocument, replacePendingDrafts, patchRequestOriginalBlock, proposalIdentity, resolveRequest, patchRequestStatuses,
+  patchPendingTags, keepPendingEntries, editPendingRequest, ensureRequestTime, minimalLineReplacement, type RevisionRequest, type RequestEntry } from '../src/request';
 const entry = (line: number, before: string | null, after: string | null, status: Decision = 'pending', reason?: string): RequestEntry => ({line, before, after, status, ...(reason === undefined ? {} : {reason})});
 const request = (...entries: RequestEntry[]): RevisionRequest => ({path: 'src/sample.tex', request: entries});
 const raw = (doc: RevisionRequest) => JSON.stringify(doc, null, 2) + '\n';
@@ -134,6 +136,103 @@ test('surgical status and timestamp writes preserve raw JSON metadata and format
   assert.equal(ensureRequestTime(stamped, 'unused'), stamped);
   assert.equal(proposalIdentity(parseRequestDocument(stamped)), proposalIdentity(parseRequestDocument(text)));
 });
+test('tag names and numbers follow the saved request schema, with no change to proposal identity', () => {
+  const entrySchema = schema.properties.request.items;
+  assert.equal(entrySchema.properties.tags.items.pattern, TAG_PATTERN);
+  assert.equal(entrySchema.properties.tags.maxItems, MAX_TAGS);
+  assert.equal(entrySchema.else.properties.tags.items.pattern, TAG_TYPE_PATTERN);
+  assert.deepEqual(DEFAULT_TAG_TYPES, ['move', 'add', 'delete']);
+  assert.equal(validateTagType('정리-이동'), '정리-이동');
+  assert.equal(tagBase('proof-fix-19'), 'proof-fix');
+  assert.equal(tagBase('review2'), 'review2');
+  assert.throws(() => validateTagType('move-1'), /tag type/);
+  const original = request(entry(1, 'old', 'new\nline'));
+  for (const tags of [[], ['move-1', 'add-3', 'proof-fix', '정리-이동-7', 'delete', 'a'.repeat(32) + '-999999999'],
+      Array.from({length: 16}, (_, i) => 'a' + i)]) {
+    const doc = request({...original.request[0]!, tags});
+    assert.deepEqual(parseRequestDocument(raw(doc)), doc);
+    assert.equal(proposalIdentity(doc), proposalIdentity(original));
+    assert.deepEqual(resolveRequest(doc, 'old').hunks, resolveRequest(original, 'old').hunks);
+  }
+  for (const invalid of [null, 'move', ['move', 'move'], [2], Array.from({length: 17}, (_, i) => 'a' + i),
+      ...['', '2', 'bad input', '-move', 'Move', 'a-', 'move-0', 'move-01', 'move-1-2', 'move-1000000000',
+        'a'.repeat(33), 'a'.repeat(33) + '-1', 'a\n', 'a--b', '<img>'].map(t => [t])]) {
+    const doc = {path: original.path, request: [{...original.request[0], tags: invalid}]};
+    assert.throws(() => parseRequestDocument(JSON.stringify(doc)), /request\[0\]\.tags/);
+  }
+});
+
+test('one tag is optional on a single logical line, including insertions, deletions and replacements', () => {
+  const tags = ['move-1', 'delete'];
+  for (const change of [entry(1, null, ''), entry(1, 'old', null), entry(1, 'x', 'y'.repeat(1000))]) {
+    for (const allowed of [undefined, [], ['move-1']]) {
+      assert.doesNotThrow(() => parseRequestDocument(raw(request({...change, tags: allowed}))));
+    }
+    const text = raw(request({...change, tags}));
+    assert.throws(() => parseRequestDocument(text), /at most one tag/);
+    assert.throws(() => patchPendingTags(raw(request(change)), new Map([[0, tags]])), /at most one tag/);
+    assert.deepEqual(parseSavedRequestDocument(text).request[0]?.tags, tags);
+    assert.deepEqual(parseRequestDocument(patchPendingTags(text, new Map([[0, ['move-1']]]))).request[0]?.tags, ['move-1']);
+    assert.equal(patchRequestStatuses(patchRequestStatuses(text, {0:'ignored'}), {0:'pending'}), text);
+  }
+  for (const change of [entry(1, null, 'a\nb'), entry(1, 'a\n', null), entry(1, 'a\nb', 'x')]) {
+    assert.doesNotThrow(() => parseRequestDocument(raw(request({...change, tags}))));
+  }
+});
+
+test('shrinking a tagged block to one line is rejected before writing a draft, replacement or refresh', () => {
+  const doc = request({...entry(1, 'old', 'new\nmore'), tags:['move-1', 'add']});
+  const savedText = raw(doc), review = resolveRequest(doc, 'old'), hunkId = review.hunks[0]!.id;
+  assert.throws(() => editPendingRequest(savedText, 'old', hunkId, 'new'), /at most one tag/);
+  assert.throws(() => replacePendingDrafts({savedText, resolved: {request: doc, review}}, [{hunkId, draft:'new'}]), /at most one tag/);
+  assert.throws(() => patchRequestOriginalBlock(savedText, 0, 1, 1, 'old', 'new'), /at most one tag/);
+});
+
+test('tag-only edits preserve source JSON, unrelated metadata, escapes, BOM, EOLs and reviewed entries', () => {
+  const text = '\uFEFF{\r\n "path":"sample.tex", "request":[\r\n  {"line":1,"before":"a","after":"\\u0062\\nextra","extra":900719925474099312345,"status":"pending"},\r\n  {"line":2,"before":"b","after":"x","status":"accepted","tags":["move"]}\r\n ]\r\n}\r\n';
+  const tagged = patchPendingTags(text, new Map([[0, ['add-1', 'move']]]));
+  assert.equal(tagged, text.replace('"pending"', '"pending","tags":["add-1","move"]'));
+  assert.equal(patchPendingTags(tagged, new Map([[0, ['add-1', 'move']]])), tagged);
+  assert.equal(patchPendingTags(tagged, new Map([[0, []]])), tagged.replace('["add-1","move"]', '[]'));
+  assert.throws(() => patchPendingTags(text, new Map([[0, ['move']], [1, ['move-1']]])), /pending/);
+  assert.throws(() => patchPendingTags(text, new Map([[0, ['move-0']]])), /tags/);
+  assert.throws(() => patchPendingTags(text, new Map([[2, ['move']]])), /pending/);
+});
+
+test('Accept and Ignore expire numbered tags only on selected entries, with exact round-trip through Undo', () => {
+  const doc = request({...entry(1, 'move me', null), tags: ['move-1', 'delete', '추가-7', 'proof-fix']},
+    {...entry(2, null, 'move me'), tags: ['move-1']},
+    {...entry(2, 'old', 'new'), tags: ['add']});
+  const text = '\uFEFF' + raw(doc).replace(/\n/g, '\r\n').replace('"tags"', '"t\\u0061gs"').replace('"move-1"', '"m\\u006fve-1"');
+  const accepted = patchRequestStatuses(text, {0: 'accepted'});
+  const firstPass = parseSavedRequestDocument(accepted);
+  assert.deepEqual(firstPass.request[0], {...doc.request[0], status: 'accepted', tags: ['delete', 'proof-fix'], undoTags: doc.request[0]!.tags});
+  assert.deepEqual(firstPass.request.slice(1), doc.request.slice(1));
+  assert.equal(proposalIdentity(firstPass), proposalIdentity(doc));
+  const finished = patchRequestStatuses(accepted, {1: 'ignored', 2: 'ignored'});
+  const snapshot = parseSavedRequestDocument(finished);
+  assert.deepEqual(snapshot.request[1], {...doc.request[1], status: 'ignored', tags: [], undoTags: ['move-1']});
+  assert.deepEqual(snapshot.request[2], {...doc.request[2], status: 'ignored'});
+  assert.equal(patchRequestStatuses(finished, {1: 'ignored'}), finished);
+  const changedDecision = patchRequestStatuses(finished, {1: 'accepted'});
+  assert.equal(patchRequestStatuses(changedDecision, {0: 'pending', 1: 'pending', 2: 'pending'}), text);
+  const cleaned = keepPendingEntries(accepted, new Map([[1, 1], [2, 1]])).text;
+  assert.equal(cleaned.includes('undoTags'), false);
+  assert.deepEqual(parseRequestDocument(cleaned).request.map(item => item.tags), [['move-1'], ['add']]);
+});
+
+test('Undo handles reordered JSON properties and rejects inconsistent restoration metadata', () => {
+  const item = entry(1, 'a', 'b', 'ignored');
+  const archived = {undoTags: ['move-1', 'add'], ...item, tags: ['add']};
+  const undo = (change: RequestEntry) => parseSavedRequestDocument(patchRequestStatuses(raw(request(change)), {0: 'pending'}));
+  assert.deepEqual(undo(archived), request({...item, status: 'pending', tags: archived.undoTags}));
+  assert.deepEqual(undo({...item, undoTags: ['move-1']}), request({...item, status: 'pending', tags: ['move-1']}));
+  for (const malformed of [{...archived, status: 'pending' as const}, {...item, tags: ['move-2']},
+      {...archived, tags: ['delete']}, {...archived, undoTags: ['add']}]) {
+    assert.throws(() => parseRequestDocument(raw(request(malformed))), /tags|undoTags/);
+  }
+});
+
 test('inline editing stores minimal fragments and supports exact multiline drafts', () => {
   const baseline = 'old one\r\nold two\r\nold three';
   const doc = request(entry(1, 'old', 'new', 'accepted'), entry(2, 'old', 'new'), entry(3, 'old', 'new', 'ignored'));

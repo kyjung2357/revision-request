@@ -1,5 +1,7 @@
 import {isMainThread} from 'node:worker_threads';
 import {pdfReviewMenuScript} from './pdfReviewMenu';
+import {pendingPdfManifest, pdfChangeAt} from './pdfReviewManifest';
+import {assertSafeReviewPdf, assertSafeSourcePdf} from './pdfReviewSecurity';
 import {isStructureOnlyChange} from './latexReviewRules';
 import {createHash} from 'node:crypto';
 import {PDFDocument, PDFName, PDFDict, PDFArray, PDFString, PDFHexString, PDFRawStream,
@@ -33,8 +35,10 @@ function validString(value: unknown, limit: number): value is string {
 }
 function validateManifest(value: unknown): PdfReviewManifest {
   const data = object(value, 'PDF review manifest');
-  knownKeys(data, ['format', 'formatVersion', 'exportId', 'createdAt', 'path', 'proposalIdentity', 'sourceHash', 'request', 'entries'], 'PDF review manifest');
-  if (data.format !== 'revision-request-pdf' || data.formatVersion !== 1) throw new Error('Unsupported PDF review format.');
+  const compact = data.formatVersion === 2;
+  knownKeys(data, ['format', 'formatVersion', 'exportId', 'createdAt', 'path', 'proposalIdentity', 'sourceHash', 'request', 'entries',
+    ...(compact ? ['pendingIdentity'] : [])], 'PDF review manifest');
+  if (data.format !== 'revision-request-pdf' || (data.formatVersion !== 1 && !compact)) throw new Error('Unsupported PDF review format.');
   if (typeof data.exportId !== 'string' || !idPattern.test(data.exportId)) throw new Error('Invalid PDF review export ID.');
   if (typeof data.createdAt !== 'string' || !/^\d{4}-\d\d-\d\dT.+(?:Z|[+-]\d\d:\d\d)$/.test(data.createdAt) || !Number.isFinite(Date.parse(data.createdAt))) throw new Error('Invalid PDF review creation time.');
   if (typeof data.sourceHash !== 'string' || !hashPattern.test(data.sourceHash) || typeof data.proposalIdentity !== 'string' || !hashPattern.test(data.proposalIdentity)) throw new Error('Invalid PDF review fingerprint.');
@@ -43,20 +47,21 @@ function validateManifest(value: unknown): PdfReviewManifest {
   if (Array.isArray(requestData.request)) for (const item of requestData.request) knownKeys(object(item, 'Embedded request entry'), ['line', 'before', 'after', 'reason', 'status'], 'Embedded request entry');
   const request = parseRequestDocument(JSON.stringify(data.request));
   parseRequestDocument(JSON.stringify({path: request.path, time: data.createdAt, request: []}));
-  if (data.path !== request.path || data.proposalIdentity !== proposalIdentity(request)) throw new Error('The embedded PDF request does not match its identity.');
+  if (data.path !== request.path || (compact ? data.pendingIdentity : data.proposalIdentity) !== proposalIdentity(request)) throw new Error('The embedded PDF request does not match its identity.');
   if (!Array.isArray(data.entries) || !data.entries.length || data.entries.length > MAX_ENTRIES) throw new Error('A PDF review requires 1 to 10000 pending entries.');
   const ids = new Set<string>(), indexes = new Set<number>();
-  for (const raw of data.entries) {
+  if (compact && request.request.length !== data.entries.length) throw new Error('Invalid compact PDF review entry count.');
+  for (const [order, raw] of data.entries.entries()) {
     const entry = object(raw, 'PDF review entry');
     knownKeys(entry, ['id', 'index', 'originalDecision', 'reason'], 'PDF review entry');
     if (typeof entry.id !== 'string' || !idPattern.test(entry.id) || entry.id === '__proto__' || ids.has(entry.id)) throw new Error('Invalid or duplicate PDF review entry ID.');
-    if (!Number.isSafeInteger(entry.index) || (entry.index as number) < 0 || (entry.index as number) >= request.request.length || indexes.has(entry.index as number)) throw new Error('Invalid or duplicate PDF review entry index.');
-    const original = request.request[entry.index as number]!;
+    if (!Number.isSafeInteger(entry.index) || (entry.index as number) < 0 || (entry.index as number) >= (compact ? MAX_ENTRIES : request.request.length) || indexes.has(entry.index as number)) throw new Error('Invalid or duplicate PDF review entry index.');
+    const original = request.request[compact ? order : entry.index as number]!;
     if (entry.originalDecision !== 'pending' || original.status !== 'pending') throw new Error('PDF controls must refer only to originally pending entries.');
     if (entry.reason !== undefined && (!validString(entry.reason, 50000) || entry.reason !== (original.reason ?? ''))) throw new Error('Invalid PDF review explanation.');
     ids.add(entry.id); indexes.add(entry.index as number);
   }
-  if (request.request.some((entry, index) => entry.status === 'pending' && !indexes.has(index))) throw new Error('The PDF review is missing pending entries.');
+  if (!compact && request.request.some((entry, index) => entry.status === 'pending' && !indexes.has(index))) throw new Error('The PDF review is missing pending entries.');
   return data as unknown as PdfReviewManifest;
 }
 function checkPdf(bytes: Uint8Array) {
@@ -66,11 +71,11 @@ function checkPdf(bytes: Uint8Array) {
 function decodeString(value: unknown): string | undefined {
   return value instanceof PDFString || value instanceof PDFHexString ? value.decodeText() : undefined;
 }
-function embeddedManifests(pdf: PDFDocument): PDFRawStream[] {
+function embeddedManifests(pdf: PDFDocument, strict = true) {
   const names = pdf.catalog.lookupMaybe(name('Names'), PDFDict);
   const tree = names?.lookupMaybe(name('EmbeddedFiles'), PDFDict);
   if (!tree) return [];
-  const found: PDFRawStream[] = [], seen = new Set<PDFDict>();
+  const found: {spec: PDFDict; stream: PDFRawStream}[] = [], seen = new Set<PDFDict>();
   let count = 0;
   const walk = (node: PDFDict, depth: number) => {
     if (depth > 32 || seen.has(node) || ++count > 20000) throw new Error('Invalid PDF attachment tree.');
@@ -80,14 +85,17 @@ function embeddedManifests(pdf: PDFDocument): PDFRawStream[] {
       if (pairs.size() % 2) throw new Error('Invalid PDF attachment names.');
       for (let index = 0; index < pairs.size(); index += 2) {
         const filename = decodeString(pdf.context.lookup(pairs.get(index)));
-        if (filename !== ATTACHMENT) continue;
+        if (filename !== ATTACHMENT) {
+          if (strict) throw new Error('Blocked PDF: unexpected attachment. Only revision-request.json is allowed.');
+          continue;
+        }
         const spec = pdf.context.lookup(pairs.get(index + 1), PDFDict);
         const actualName = decodeString(spec.lookup(name('UF'))) ?? decodeString(spec.lookup(name('F')));
         if (actualName !== ATTACHMENT) throw new Error('Ambiguous PDF review attachment.');
         const ef = spec.lookup(name('EF'), PDFDict);
         const stream = ef.lookup(name('UF')) ?? ef.lookup(name('F'));
         if (!(stream instanceof PDFRawStream)) throw new Error('Invalid PDF review attachment stream.');
-        found.push(stream);
+        found.push({spec, stream});
       }
     }
     const children = node.lookupMaybe(name('Kids'), PDFArray);
@@ -157,16 +165,18 @@ function addChoice(pdf: PDFDocument, page: PDFPage, font: PDFFont, manifest: Pdf
   group.acroField.dict.set(name('TU'),string('Choose Accept or Ignore, then save this PDF. '+(reason ? 'Why: '+reason : 'No explanation provided.')));
   pdf.getForm().markFieldAsClean(group.ref);
 }
-function addMenu(pdf: PDFDocument, page: PDFPage, font: PDFFont, manifest: PdfReviewManifest, index: number, x: number, y: number, reason: string) {
+function addMenu(pdf: PDFDocument, page: PDFPage, font: PDFFont, manifest: PdfReviewManifest, index: number, x: number, y: number, reason: string, embedMenuScript: boolean) {
   const entry = manifest.entries[index]!;
   drawStaticControl(page,font,'...',x,y,MENU_WIDTH);
   const button = pdf.getForm().createButton(moreName(manifest,entry.id));
   button.addToPage('...',page,{x,y,width:MENU_WIDTH,height:CONTROL_HEIGHT,font,borderWidth:0,backgroundColor:rgb(.96,.97,.98),textColor:rgb(.17,.22,.28)});
   const widget = button.acroField.getWidgets()[0]!;
-  widget.dict.set(name('A'),pdf.context.obj({S:'JavaScript',JS:string('RRReviewMenu.call(this,'+index+');')}));
+  if (embedMenuScript) widget.dict.set(name('A'),pdf.context.obj({S:'JavaScript',JS:string('RRReviewMenu.call(this,'+index+');')}));
   const ap = appearance(pdf,font,'...',MENU_WIDTH,CONTROL_HEIGHT,false,false);
   widget.dict.set(name('AP'),pdf.context.obj({N:ap,D:ap}));
-  button.acroField.dict.set(name('TU'),string('Why / Accept all up to here. Menu requires a PDF viewer with JavaScript support. '+(reason?'Why: '+reason:'')));
+  const tip = string((embedMenuScript ? 'Review menu. ' : 'Open in Revision Request for the review menu. ') + (reason ? 'Why: '+reason : ''));
+  button.acroField.dict.set(name('TU'),tip);
+  widget.dict.set(name('TU'),tip);
   pdf.getForm().markFieldAsClean(button.ref);
   // A standard text annotation keeps explanations accessible in viewers without PDF JavaScript.
   if (reason) {
@@ -197,9 +207,9 @@ function marginCues(list: OrderedAnchor[], manifest: PdfReviewManifest, font: PD
     }
     let position = 1;
     for (let i = start; i < end; i++) {
-      const anchor = list[i]!, entry = manifest.entries[anchor.order]!;
+      const anchor = list[i]!;
       if (i > start && anchor.x !== list[i - 1]!.x) position++;
-      const {before, after} = manifest.request.request[entry.index]!;
+      const {before, after} = pdfChangeAt(manifest, anchor.order);
       const structure = anchor.structureOnly || isStructureOnlyChange(before, after);
       const label = [structure ? 'TeX' : '', count > 1 ? position + '/' + count : ''].filter(Boolean).join(' ');
       labels.push(label);
@@ -213,9 +223,9 @@ function marginCues(list: OrderedAnchor[], manifest: PdfReviewManifest, font: PD
 }
 
 /** Create a standard PDF with form decisions; the source document is never modified. */
-export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input: PdfReviewManifest, anchors: PdfReviewAnchor[], rightPadding?: Record<number,number>): Promise<Uint8Array> {
+export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input: PdfReviewManifest, anchors: PdfReviewAnchor[], rightPadding?: Record<number,number>, embedMenuScript = false): Promise<Uint8Array> {
   checkPdf(compiledPdf);
-  const manifest = validateManifest(JSON.parse(JSON.stringify(input)));
+  const manifest = pendingPdfManifest(validateManifest(JSON.parse(JSON.stringify(input))));
   const serialized = JSON.stringify(manifest);
   if (Buffer.byteLength(serialized,'utf8') > MAX_MANIFEST) throw new Error('The PDF review manifest exceeds the size limit.');
   const pdf = await PDFDocument.load(compiledPdf,{updateMetadata:false,throwOnInvalidObject:true});
@@ -229,7 +239,7 @@ export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input
           !Number.isFinite(points) || points<0 || points>720) throw new Error('Invalid PDF page or right padding.');
     }
   }
-  if (embeddedManifests(pdf).length) throw new Error('The source PDF already contains review data.');
+  if (embeddedManifests(pdf, false).length) throw new Error('The source PDF already contains review data.');
   sanitizeCompiledPdf(pdf);
   const pageAnchors = new Map<number, OrderedAnchor[]>(), ids = new Set<string>();
   const entryOrders = new Map(manifest.entries.map((entry, index) => [entry.id, index]));
@@ -243,7 +253,8 @@ export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input
     const group=pageAnchors.get(anchor.page)??[];group.push({...anchor,order});pageAnchors.set(anchor.page,group);
   }
   const font = await pdf.embedFont(StandardFonts.Helvetica);
-  const numberGutter=LEADER_GUTTER+Math.max(12,Math.ceil(font.widthOfTextAtSize(String(manifest.request.request.length),6))+4);
+  const lastNumber = Math.max(...manifest.entries.map(entry => entry.index + 1));
+  const numberGutter=LEADER_GUTTER+Math.max(12,Math.ceil(font.widthOfTextAtSize(String(lastNumber),6))+4);
   const rowHeight=14;
   for (const [pageIndex,list] of pageAnchors) {
     const page=pdf.getPage(pageIndex),box=page.getMediaBox();
@@ -269,7 +280,7 @@ export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input
       for(let i=ys.length-1;i>=0;i--)ys[i]=Math.max(ys[i]!,i===ys.length-1?bottom:ys[i+1]!+rowHeight);
       for(let i=0;i<chunk.length;i++) {
         const anchor=chunk[i]!,entry=manifest.entries[anchor.order]!,y=ys[i]!,x=startX+numberGutter+cues.width;
-        const reason=entry.reason??manifest.request.request[entry.index]!.reason??'';
+        const reason=entry.reason??pdfChangeAt(manifest,anchor.order).reason??'';
         const numberX=startX+LEADER_GUTTER+2,centerY=y+CONTROL_HEIGHT/2,elbowX=startX+2;
         page.drawText(String(entry.index+1),{x:numberX,y:centerY-3,size:6,font,color:rgb(.32,.4,.47)});
         const cue=cues.labels[lane*capacity+i]!;
@@ -282,14 +293,14 @@ export async function createPortableReviewPdfCore(compiledPdf: Uint8Array, input
         // number, manuscript text, or controls in a previous overflow lane.
         const leader=[{x:numberX-2,y:centerY},{x:elbowX,y:centerY},{x:elbowX,y:anchor.y},{x:startX,y:anchor.y}];
         for(let segment=1;segment<leader.length;segment++)page.drawLine({start:leader[segment-1]!,end:leader[segment]!,color:rgb(.62,.7,.77),thickness:.45});
-        addChoice(pdf,page,font,manifest,entry.id,x,y,reason);addMenu(pdf,page,font,manifest,anchor.order,x+2*(CHOICE_WIDTH+CONTROL_GAP),y,reason);
+        addChoice(pdf,page,font,manifest,entry.id,x,y,reason);addMenu(pdf,page,font,manifest,anchor.order,x+2*(CHOICE_WIDTH+CONTROL_GAP),y,reason,embedMenuScript);
       }
     }
   }
   pdf.getForm().acroForm.dict.set(name('NeedAppearances'),PDFBool.False);
   await pdf.attach(Buffer.from(JSON.stringify({manifest,sha256:sha256(serialized)}),'utf8'),ATTACHMENT,
     {mimeType:'application/json',description:'Revision Request proposal and export identity. Decisions are stored in the PDF form fields.',creationDate:new Date(manifest.createdAt)});
-  pdf.addJavaScript('RevisionRequestMenu',pdfReviewMenuScript(manifest));
+  if (embedMenuScript) pdf.addJavaScript('RevisionRequestMenu',pdfReviewMenuScript(manifest));
   pdf.setTitle('Revision Request - '+manifest.path);pdf.setProducer('Revision Request');
   const result=await pdf.save({updateFieldAppearances:false});
   if(result.length>MAX_PDF)throw new Error('The generated PDF exceeds the 50 MiB limit.');
@@ -326,21 +337,34 @@ function overviewPage(page: PDFPage) {
   } catch { return; } // Older reviews may have unusable page boxes.
 }
 
-/** Read saved form decisions without executing PDF actions or embedded JavaScript. */
-export async function readPortableReviewPdfCore(bytes: Uint8Array): Promise<ImportedPdfReview> {
+/** Run both PDF viewers through the same structural limits before rendering. */
+async function loadBoundedPdf(bytes: Uint8Array) {
   checkPdf(bytes);
   const pdf=await PDFDocument.load(bytes,{updateMetadata:false,throwOnInvalidObject:true});
   inspectPageTree(pdf);
   if(pdf.isEncrypted||pdf.getPageCount()>2000)throw new Error('Unsupported encrypted PDF or page count.');
+  return pdf;
+}
+
+export async function checkSourcePdfCore(bytes: Uint8Array) {
+  assertSafeSourcePdf(await loadBoundedPdf(bytes));
+  return true;
+}
+
+/** Read saved form decisions without executing PDF actions or embedded JavaScript. */
+export async function readPortableReviewPdfCore(bytes: Uint8Array): Promise<ImportedPdfReview> {
+  const pdf = await loadBoundedPdf(bytes);
   const attachments=embeddedManifests(pdf);
   if(attachments.length!==1)throw new Error('The PDF must contain exactly one Revision Request attachment.');
-  const contents=decodePDFRawStream(attachments[0]!).getBytes(MAX_MANIFEST+1);
+  const contents=decodePDFRawStream(attachments[0]!.stream).getBytes(MAX_MANIFEST+1);
   if(contents.length>MAX_MANIFEST)throw new Error('The PDF review attachment exceeds the size limit.');
   let raw:unknown;try{raw=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(contents));}catch{throw new Error('Invalid PDF review attachment JSON.');}
   const envelope=object(raw,'PDF review attachment');knownKeys(envelope,['manifest','sha256'],'PDF review attachment');
   const manifest=validateManifest(envelope.manifest);
   if(envelope.sha256!==sha256(JSON.stringify(manifest)))throw new Error('The embedded PDF review data was changed or damaged.');
   inspectFieldTree(pdf);
+  // Inspect before getForm(), which can silently discard XFA.
+  assertSafeReviewPdf(pdf, manifest, attachments[0]!);
   const fields=pdf.getForm().getFields(),names=new Set<string>(),byName=new Map<string,typeof fields[number]>();
   for(const field of fields){const key=field.getName();if(names.has(key))throw new Error('Duplicate PDF form field names.');names.add(key);byName.set(key,field);}
   const expected=new Set(manifest.entries.map(entry=>fieldName(manifest,entry.id)));
@@ -478,6 +502,11 @@ function sanitizeCompiledPdf(pdf:PDFDocument) {
   for(const object of seen){
     if(!(object instanceof PDFDict||object instanceof PDFRawStream))continue;
     const dict=object instanceof PDFRawStream?object.dict:object;
+    if (dict.lookup(name('Type')) === name('Filespec') || dict.has(name('EF')) ||
+        ['FileAttachment','RichMedia','Screen','Movie','Sound','3D'].some(type => dict.lookup(name('Subtype')) === name(type))) {
+      for (const key of dict.keys()) dict.delete(key);
+      continue;
+    }
     for(const key of ['AA','OpenAction','JS','JavaScript','Launch','EmbeddedFiles','AF','EF','XFA','RichMediaContent','RichMediaSettings','Movie','Sound','3DD','3DA'])dict.delete(name(key));
     const action=dict.lookup(name('A'));
     if(action instanceof PDFDict&&action.lookup(name('S'))===name('GoTo')){

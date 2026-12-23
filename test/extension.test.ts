@@ -11,8 +11,8 @@ import type { McpBridge } from '../src/mcpBridge';
 import { createRequestFromSnapshots } from '../src/createRequest';
 import type { McpDiagnosticReport } from '../src/mcpDiagnostics';
 import { PDFDocument } from 'pdf-lib';
-import { readPortableReviewPdf } from '../src/portableReviewPdf';
-import { resolveRequest } from '../src/request';
+import { createPortableReviewPdf, readPortableReviewPdf } from '../src/portableReviewPdf';
+import { proposalIdentity, resolveRequest } from '../src/request';
 
 interface ExtensionApi {
   getReadyCount(): number;
@@ -441,6 +441,51 @@ export async function run(): Promise<void> {
     } finally {
       watcher.dispose();
       await groups.close(groups.all.flatMap(g => g.tabs).filter(tab => hasSource(tab) || tab.label === pdfName || tab.label === title), true);
+    }
+  });
+
+  await check('Explorer selects the RR PDF editor over a generic PDF association and honors an exact override', async () => {
+    const config = vscode.workspace.getConfiguration('workbench');
+    const previous = config.inspect<Record<string, string>>('editorAssociations')?.workspaceValue;
+    const generic = {...previous, '*.pdf': 'default'};
+    const file = vscode.Uri.joinPath(workspace!, 'review-opener.tex.rr.pdf');
+    const ordinary = vscode.Uri.joinPath(workspace!, 'review-opener.pdf');
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText('Example proposal');
+    const source = await pdf.save();
+    const request = createRequestFromSnapshots('review-opener.tex', 'Old text\n', 'New text\n');
+    const review = await createPortableReviewPdf(source, {
+      format: 'revision-request-pdf', formatVersion: 1, exportId: 'opener-test', createdAt: new Date().toISOString(),
+      path: request.path, proposalIdentity: proposalIdentity(request), sourceHash: createHash('sha256').update('Old text\n').digest('hex'), request,
+      entries: [{id: 'entry', index: 0, originalDecision: 'pending'}],
+    }, [{entryId: 'entry', page: 0, x: 40, y: 100}]);
+    await vscode.workspace.fs.writeFile(file, review);
+    await vscode.workspace.fs.writeFile(ordinary, source);
+    const open = async (uri: vscode.Uri, expected: string) => {
+      await vscode.commands.executeCommand('vscode.open', uri);
+      const groups = vscode.window.tabGroups;
+      const deadline = Date.now() + 5000;
+      while (groups.activeTabGroup.activeTab?.label !== path.basename(uri.fsPath) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+      const tab = groups.activeTabGroup.activeTab;
+      assert.ok(tab && tab.label === path.basename(uri.fsPath));
+      try {
+        const input = tab.input;
+        assert.equal(input instanceof vscode.TabInputCustom ? input.viewType : input instanceof vscode.TabInputText ? 'default' : undefined, expected);
+      } finally { await groups.close(tab); }
+    };
+    try {
+      // Let VS Code resolve each editor as it would in Explorer. Avoid vscode.openWith.
+      await open(file, 'revisionRequest.pdfReview');
+      await config.update('editorAssociations', generic, vscode.ConfigurationTarget.Workspace);
+      await open(file, 'revisionRequest.pdfReview');
+      await open(ordinary, 'default');
+      await config.update('editorAssociations', {...generic, '*.rr.pdf': 'default'}, vscode.ConfigurationTarget.Workspace);
+      await open(file, 'default');
+      assert.deepEqual(await bytes(file), Buffer.from(review));
+    } finally {
+      await config.update('editorAssociations', previous, vscode.ConfigurationTarget.Workspace);
     }
   });
 

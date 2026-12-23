@@ -1,6 +1,6 @@
 # Connect an agent through MCP
 
-Revision Request 1.1.4 runs a local MCP adapter over stdio. The adapter talks to the extension in an open, trusted VS Code window. An agent can read saved text and create or amend a `.rr` proposal. The original stays unchanged until a reviewer applies a change. Agent decision tools are disabled by default.
+Revision Request 1.2.0 runs a local MCP adapter over stdio. The adapter talks to the extension in an open, trusted VS Code window. An agent can read saved text and create or amend a `.rr` proposal. The original stays unchanged until a reviewer applies a change. Agent decision tools are disabled by default.
 
 ## Start here
 
@@ -133,12 +133,33 @@ Keep `path`, exact `content`, `hash` and `existingRequestPaths`. The sample hash
 
 ### Entry rules
 
-- A new entry contains `line`, `before`, `after` and optionally `reason`. Omit `time`, `status`, `entryIndex` and other metadata on creation. The server supplies the timestamp and pending statuses.
+- A new entry contains `line`, `before`, `after` and optionally `reason` and `tags`. Omit `time`, `status`, `entryIndex` and other metadata on creation. The server supplies the timestamp and pending statuses.
 - `line` is the first original line, starting at 1. Match `before` uniquely on that line, including indentation where relevant. Use LF (`\n` in JSON) between consecutive lines. The first and last lines may be partial matches. Interior lines must match in full. Leave the BOM and final physical line ending out of fragments.
 - Split at **every unchanged line**, including a blank, label, comment or environment delimiter. Keep prose, displays and neighboring LaTeX environments independently reviewable. A whole block of newly inserted or deleted lines can stay together. Two replacements cannot consume the same source line.
 - `before: null` inserts complete lines before the anchor. Use the original line count plus one to append. Insertions at the same anchor follow array order. An insertion strictly inside a consumed block is invalid.
 - `after: null` deletes full lines, so include the entire original block in `before`. An empty string means empty text. Both fields cannot be null. See [format examples](FORMAT.md#add-or-delete-lines).
 - For `.ipynb`, use physical JSON line numbers and preserve escaping and punctuation. Keep unrelated cells separate. Both snapshots must be valid nbformat 4 notebooks. The preview can split eligible cell source lines on an explicit review action. Read the updated request before relying on old coordinates.
+
+### Tag related entries
+
+On a host with `review-tags`, call `rr_list_tag_types` for the active types in the selected workspace folder. The defaults are `move`, `add` and `delete`. Tags are optional. A change can have at most one tag unless `before` or `after` contains LF. Assign a registered type or its numbered variants directly on pending entries. Keep the deletion and insertion of a move independently reviewable and give both the same tag.
+
+To link two existing pending entries, use the latest `requestId` and `revision` with `rr_validate_update`, followed by `rr_update_request` with the same arguments. Include the selected `workspaceUri` when needed. This also works after `rr_create_request_from_files`. The entries and hunks returned by `rr_get_request` show only active tags. For a new group, use the number in `nextTagNumbers` for its type. This accounts for the entire request, including tags that Undo could restore.
+
+```json
+{
+  "requestId": "<current-request-id>",
+  "revision": "<current-revision>",
+  "tags": [
+    {"entryIndex": 1, "tags": ["move-1"]},
+    {"entryIndex": 7, "tags": ["move-1"]}
+  ]
+}
+```
+
+Each list replaces the tags on that entry. Include any assignments you want to keep. Use `[]` to clear them. A `replace` with no `tags` preserves the existing tags. Tag-only updates advance the revision and retain the proposal ID and source. Use the returned revision for subsequent updates.
+
+To register or remove a type, call `rr_update_tag_types` with `add` or `remove`, such as `{"add":["proof-fix"]}`. VS Code shows the folder and requested changes for approval. Respect cancellation. Removing a type prevents new assignments and leaves existing requests intact. A numbered tag such as `proof-fix-1` needs only its base type registered. No tag operation grants decision permissions.
 
 ### Write a useful explanation
 
@@ -339,13 +360,15 @@ Use the client’s tool list for the active input schemas. Only the arguments li
 | `rr_get_format` | None | Guide, schema, example, compatibility metadata and resources |
 | `rr_read_target` | `path`, [`startLine`, `endLine`, `includeLineNumbers`] | Exact saved text, full hash and existing request paths |
 | `rr_search_target` | `path`, `query`, [`caseSensitive`, `startLine`, `endLine`, `limit`] | Matching lines with excerpts, full hash and optional continuation |
+| `rr_list_tag_types` | None | Active default and custom tag types for this folder |
+| `rr_update_tag_types` | [`add`], [`remove`] | Request local approval for changes to the folder's tag types |
 | `rr_validate_request` | `path`, `expectedHash`, `request` | Validity, blocking errors, advisory warnings and size when available |
 | `rr_create_request` | `path`, `expectedHash`, `clientRequestId`, `request` | Save a proposal from explicit entries |
 | `rr_create_request_from_files` | `path`, `proposedPath`, `expectedHash`, `expectedProposedHash`, `clientRequestId`, [`reason`] | Compare saved files and save a proposal |
 | `rr_list_requests` | [`includeCompleted`, `summary`, `offset`, `limit`] | Request or summary rows, errors and scan metadata |
 | `rr_get_request` | `requestId`, [`offset`, `limit`] | Live request, paged entries with saved reasons, and corresponding hunks |
-| `rr_validate_update` | `requestId`, `revision`, one or more of `add`, `replace`, `remove`, `reasons` | Check an existing amendment without writing |
-| `rr_update_request` | `requestId`, `revision`, one or more of `add`, `replace`, `remove`, `reasons` | Amend pending entries. A PDF correction uses `repairOf` and one `replace`. |
+| `rr_validate_update` | `requestId`, `revision`, one or more of `add`, `replace`, `remove`, `reasons`, `tags` | Check an existing amendment without writing |
+| `rr_update_request` | `requestId`, `revision`, one or more of `add`, `replace`, `remove`, `reasons`, `tags` | Amend pending entries. A PDF correction uses `repairOf` and one `replace`. |
 | `rr_get_request_status` | `requestId` | Current review status or a retained completion receipt |
 | `rr_open_preview` | `requestId` | Open the live comparison and return status |
 | `rr_generate_pdf` | `requestId`, `revision`, [`retryOf`] | Start a review PDF build and return its build ID |

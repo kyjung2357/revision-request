@@ -3,7 +3,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {PDFDocument, PDFName, PDFDict, PDFArray, PDFHexString, PDFRawStream, PDFRef, PDFBool, PDFNumber, PDFWriter, StandardFonts, decodePDFRawStream} from 'pdf-lib';
-import {createPortableReviewPdf, readPortableReviewPdf, readPortableReviewAnchors, pdfReviewMenuScript} from '../src/portableReviewPdf';
+import {checkSourcePdf, createPortableReviewPdf, readPortableReviewPdf, readPortableReviewAnchors, pdfReviewMenuScript, updatePortableReviewPdfDecision} from '../src/portableReviewPdf';
+import {pendingPdfManifest} from '../src/pdfReviewManifest';
 import {proposalIdentity, type RevisionRequest} from '../src/request';
 import type {PdfReviewManifest, PdfReviewAnchor} from '../src/pdfReviewTypes';
 
@@ -59,7 +60,9 @@ function embedded(pdf:PDFDocument) {
 
 test('standard PDF retains the manuscript and adds non-overlapping right-margin form controls',async()=>{
   const bytes=await fixture(),pdf=await PDFDocument.load(bytes),result=await readPortableReviewPdf(bytes);
-  assert.deepEqual(result.manifest,fixtureManifest());
+  assert.deepEqual(result.manifest,pendingPdfManifest(fixtureManifest()));
+  assert.deepEqual(result.manifest.request.request.map(item => item.line),[1,5,7]);
+  assert.equal(pdf.catalog.lookup(name('Names'),PDFDict).has(name('JavaScript')),false);
   assert.deepEqual(result.decisions,{first:'pending',second:'pending',third:'pending'});
   assert.equal(result.pdfHash,hash(bytes));assert.equal(pdf.getPage(0).getWidth(),526);
   assert.equal(pdf.getForm().getFields().length,6);
@@ -70,6 +73,7 @@ test('standard PDF retains the manuscript and adds non-overlapping right-margin 
     markers:result.manifest.entries.map(({id},i)=>({entryId:id,page:0,top:(500-rects[i]!.y-rects[i]!.height)/500,height:rects[i]!.height/500})),
   });
   for(const entry of fixtureManifest().entries) {
+    assert.equal(pdf.getForm().getButton('RRMore_export-test-1_'+entry.id).acroField.getWidgets()[0]!.dict.has(name('A')),false);
     const more=pdf.getForm().getButton('RRMore_export-test-1_'+entry.id).acroField.getWidgets()[0]!.getRectangle();
     assert.equal(more.width,16); assert.equal(more.height,12);
   }
@@ -202,6 +206,63 @@ test('incrementally saved AcroForm updates use the latest canonical values',asyn
   chunks.push(Buffer.from(xref+'trailer\n<< /Size '+(pdf.context.largestObjectNumber+1)+' /Root '+pdf.context.trailerInfo.Root!.toString()+' /Prev '+previous+' >>\nstartxref\n'+length+'\n%%EOF\n'));
   assert.equal((await readPortableReviewPdf(Buffer.concat(chunks))).decisions.third,'accepted');
 });
+test('only the exact optional RR menu is allowed, including on legacy exports', async () => {
+  const legacy = fixtureManifest();
+  const bytes = await createPortableReviewPdf(await sourceFixture(), legacy, fixtureAnchors, undefined, undefined, true);
+  const review = await readPortableReviewPdf(bytes);
+  assert.equal(review.manifest.formatVersion, 2);
+  const pdf = await PDFDocument.load(bytes);
+  const scripts = pdf.catalog.lookup(name('Names'),PDFDict).lookup(name('JavaScript'),PDFDict).lookup(name('Names'),PDFArray);
+  assert.equal(scripts.size(),2);
+  const action = scripts.lookup(1,PDFDict);
+  assert.equal(action.lookup(name('JS'),PDFHexString).decodeText(),pdfReviewMenuScript(review.manifest));
+  // Reconstruct a pre-upgrade v1 attachment. Its controls use the same IDs.
+  const previous = Buffer.from(JSON.stringify({manifest:legacy,sha256:hash(JSON.stringify(legacy))}));
+  pdf.context.assign(embedded(pdf).ref, pdf.context.flateStream(previous,{Type:'EmbeddedFile'}));
+  const old = await pdf.save({updateFieldAppearances:false});
+  assert.deepEqual((await readPortableReviewPdf(old)).manifest,legacy);
+  const saved = await updatePortableReviewPdfDecision(old,'first','accepted');
+  assert.equal((await readPortableReviewPdf(saved.bytes)).decisions.first,'accepted');
+  action.set(name('JS'),PDFHexString.fromText('/* changed */'));
+  await assert.rejects(readPortableReviewPdf(await pdf.save()),/blocked.*javascript/i);
+  action.set(name('JS'),PDFHexString.fromText(pdfReviewMenuScript(legacy)));
+  const menu = pdf.getForm().getButton('RRMore_export-test-1_first').acroField.getWidgets()[0]!;
+  menu.dict.lookup(name('A'),PDFDict).set(name('JS'),PDFHexString.fromText('RRReviewMenu.call(this,1);'));
+  await assert.rejects(readPortableReviewPdf(await pdf.save()),/blocked.*javascript/i);
+});
+
+test('preflight blocks foreign actions and attachments before display, saving or import', async () => {
+  const extra = await modified(pdf => pdf.attach(Buffer.from('test'),'extra.txt'));
+  await assert.rejects(readPortableReviewPdf(extra),/blocked.*attachment/i);
+  await assert.rejects(updatePortableReviewPdfDecision(extra,'first','accepted'),/blocked.*attachment/i);
+  const changes: Array<(pdf: PDFDocument) => void> = [
+    pdf => {pdf.addJavaScript('other','/* test */');},
+    pdf => {pdf.catalog.set(name('OpenAction'),pdf.context.obj({S:'Launch'}));},
+    pdf => {pdf.getPage(0).node.set(name('AA'),pdf.context.obj({}));},
+    pdf => {pdf.catalog.lookup(name('AcroForm'),PDFDict).set(name('XFA'),pdf.context.obj([]));},
+    pdf => {pdf.getForm().getRadioGroup(field('first')).acroField.dict.set(name('A'),pdf.context.obj({S:'SubmitForm'}));},
+    pdf => {pdf.getPage(0).node.addAnnot(pdf.context.register(pdf.context.obj({Type:'Annot',Subtype:'FileAttachment'})));},
+    pdf => {pdf.context.register(pdf.context.flateStream('test',{Type:'EmbeddedFile'}));},
+    pdf => {embedded(pdf).ef.set(name('UF'),pdf.context.register(pdf.context.flateStream('other')));},
+    pdf => {pdf.catalog.lookup(name('AF'),PDFArray).push(pdf.context.obj({Type:'Filespec'}));},
+    pdf => {pdf.context.register(pdf.context.obj({S:'GoTo',D:[pdf.getPage(0).ref,'Fit'],Next:{S:'URI'}}));},
+    pdf => {pdf.context.register(pdf.context.flateStream('test',{nested:[{S:'GoToR'}]}));},
+  ];
+  for (const change of changes) await assert.rejects(readPortableReviewPdf(await modified(change)),/blocked|attachment/i);
+});
+
+test('read-only source PDF preflight accepts local navigation but no scripts or attachments', async () => {
+  const pdf = await PDFDocument.load(await sourceFixture()), page = pdf.getPage(0);
+  pdf.catalog.set(name('OpenAction'),pdf.context.obj([page.ref,'Fit']));
+  page.node.addAnnot(pdf.context.register(pdf.context.obj({Type:'Annot',Subtype:'Link',A:{S:'URI',URI:PDFHexString.fromText('https://example.org')}})));
+  await checkSourcePdf(await pdf.save());
+  pdf.addJavaScript('other','/* test */');
+  await assert.rejects(checkSourcePdf(await pdf.save()), /blocked/i);
+  const withFile = await PDFDocument.load(await sourceFixture());
+  await withFile.attach(Buffer.from('test'),'other.txt');
+  await assert.rejects(checkSourcePdf(await withFile.save()), /blocked/i);
+});
+
 test('prefix menu follows display order, changes only pending choices, and preserves later entries',()=>{
   const manifest=fixtureManifest(),values=new Map(manifest.entries.map(entry=>[field(entry.id),{value:'Off'}]));
   values.get(field('second'))!.value='ignored';
@@ -263,7 +324,9 @@ test('manifest validates pending coverage, hashes, identities, indexes, and safe
 test('each pending entry requires one valid anchor and no reviewed entry gets controls',async()=>{
   const source=await sourceFixture(),manifest=fixtureManifest();
   for(const anchors of [fixtureAnchors.slice(1),[fixtureAnchors[0]!,fixtureAnchors[0]!,fixtureAnchors[2]!],fixtureAnchors.map(a=>({...a,y:-3})),fixtureAnchors.map(a=>({...a,page:1}))])await assert.rejects(createPortableReviewPdf(source,manifest,anchors),/anchor/i);
-  const result=await readPortableReviewPdf(await fixture());assert.equal(Object.keys(result.decisions).length,3);assert.equal(result.manifest.request.request[1]!.status,'accepted');
+  const result=await readPortableReviewPdf(await fixture());assert.equal(Object.keys(result.decisions).length,3);
+  assert.deepEqual(result.manifest.request.request.map(change=>change.status), ['pending','pending','pending']);
+  assert.deepEqual(result.manifest.entries.map(entry=>entry.index),[2,0,3]);
 });
 test('crowded pages add lanes instead of overlapping controls or covering source content',async()=>{
   const source=await sourceFixture(),manifest=fixtureManifest();manifest.request.request=Array.from({length:32},(_,i)=>({line:i+1,before:'a',after:'b',status:'pending'}));manifest.proposalIdentity=proposalIdentity(manifest.request);
@@ -300,7 +363,7 @@ test('same-line change cues follow horizontal position and preserve independent 
   const anchors=fixtureAnchors.map((anchor,i)=>({...anchor,x:[120,240,50][i]!,y:330}));
   const bytes=await createPortableReviewPdf(await sourceFixture(),manifest,anchors);
   const pdf=await PDFDocument.load(bytes),review=await readPortableReviewPdf(bytes);
-  assert.deepEqual(review.manifest,manifest);
+  assert.deepEqual(review.manifest,pendingPdfManifest(manifest));
   assert.deepEqual(review.decisions,{first:'pending',second:'pending',third:'pending'});
   const positions=['third','first','second'].map(id=>pdf.getForm().getRadioGroup(field(id)).acroField.getWidgets()[0]!.getRectangle());
   assert.ok(positions.every(({x},i)=>x>418 && (!i || positions[i-1]!.y>=positions[i]!.y+14)));
@@ -324,7 +387,7 @@ test('a compact label-key edit gets a TeX cue without changing the embedded requ
   assert.equal(cues.length,1);
   const button=pdf.getForm().getRadioGroup(field('second')).acroField.getWidgets()[0]!.getRectangle();
   assert.ok(cues[0].y>=button.y && cues[0].y<button.y+button.height);
-  assert.deepEqual(review.manifest,manifest);
+  assert.deepEqual(review.manifest,pendingPdfManifest(manifest));
   assert.deepEqual(review.decisions,{first:'pending',second:'pending',third:'pending'});
 });
 
@@ -409,8 +472,8 @@ test('compiled PDFs lose inherited scripts, external actions, widgets and embedd
   const output=await createPortableReviewPdf(await pdf.save(),fixtureManifest(),fixtureAnchors),clean=await PDFDocument.load(output);
   assert.equal(clean.catalog.has(name('OpenAction')),false);assert.equal(clean.catalog.lookup(name('AF'),PDFArray).size(),1);assert.equal(clean.getPage(0).node.has(name('AA')),false);
   assert.equal(clean.getForm().getFields().some(item=>item.getName()==='OldForm'),false);
-  const names=clean.catalog.lookup(name('Names'),PDFDict),scripts=names.lookup(name('JavaScript'),PDFDict).lookup(name('Names'),PDFArray);
-  assert.equal(scripts.size(),2);assert.equal((scripts.lookup(0) as PDFHexString).decodeText(),'RevisionRequestMenu');
+  const names=clean.catalog.lookup(name('Names'),PDFDict);
+  assert.equal(names.has(name('JavaScript')),false);
   const attachments=names.lookup(name('EmbeddedFiles'),PDFDict).lookup(name('Names'),PDFArray);assert.equal(attachments.size(),2);
   let localLinks=0;
   for(const [,obj] of clean.context.enumerateIndirectObjects()){

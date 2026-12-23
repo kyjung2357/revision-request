@@ -11,6 +11,7 @@ const reviewFit=document.getElementById('zoom-review'),fitWarning=document.getEl
 let pages=[],scale=1,minScale=.25,fit='width',widest=0,rendering=0,frame=0,flushes=[],pdfReady=false,readOnly=false,reloadRequired=false;
 let wheelZoom=null,zoomTimer=0;
 let sourceMode=false,sourceTarget=null,sourceNotice='',noticeTimer=0;
+let reviewTarget=null,reviewMarkers=[];
 const allowed=new Set(['pending','accepted','ignored']);
 const post=message=>vscode.postMessage(message);
 let entriesById=new Map(),fields=new Map(),more=new Map();
@@ -61,7 +62,7 @@ function updateStatus(){
  const saving=queue.length>0;
  statusNode.classList.toggle('saving',saving&&!lastError);
  statusNode.textContent=sourceMode?(lastError?'':pdfReady?sourceNotice:'Loading PDF…'):
-  lastError?'Not saved':saving?'Saving…':pdfReady?(readOnly?'Read only · trust this workspace to save':''):'Loading PDF…';
+  lastError?'Not saved':saving?'Saving…':pdfReady?sourceNotice||(readOnly?'Read only · trust this workspace to save':''):'Loading PDF…';
  statusNode.hidden=!statusNode.textContent;
  errorBar.hidden=!lastError;
  document.getElementById('error-message').textContent=lastError;
@@ -125,6 +126,10 @@ function openMenu(entryId,anchor){
  for(const [label,callback,disabled]of [
   ['Show change explanation',()=>details(false),!reason.trim()],
   ['Show TeX change',()=>details(true),!change],
+  ['Go to .rr',()=>{
+   closeMenu();anchor.focus({preventScroll:true});
+   post({type:'openReviewChange',entryId,exportId:manifest.exportId});
+  },!change],
   ['Accept all up to here',()=>choose(entryId,'accepted',true),readOnly]
  ]){
   const item=document.createElement('button');item.type='button';item.textContent=label;item.disabled=disabled;item.setAttribute('role','menuitem');item.addEventListener('click',callback);menu.append(item);
@@ -246,6 +251,7 @@ async function renderPage(page){
   page.canvas=canvas;page.paintScale=paintScale;page.paintDpr=dpr;
   page.ready=true;page.failedScale=null;
   if(sourceTarget?.location?.page===page.number)revealSource();
+  if(reviewTarget?.page===page.number)revealReviewChange();
  }catch(error){if(error?.name!=='RenderingCancelledException'&&!stale()){page.failedScale=paintScale;page.failedDpr=dpr;showFailure(error);}}
  finally{
   if(canvas&&canvas!==page.canvas)canvas.width=canvas.height=0;
@@ -363,10 +369,34 @@ function revealSource(){
  const box=page.node.getBoundingClientRect(),bounds=pagesNode.getBoundingClientRect();
  pagesNode.scrollBy(box.left+x*box.width-bounds.left-pagesNode.clientWidth/2,
   box.top+y*box.height-bounds.top-pagesNode.clientHeight/2);
+ highlightRow(page,y);
+ schedule();
+}
+function highlightRow(page,y){
  const marker=document.createElement('div');
  marker.className='source-location';marker.setAttribute('aria-hidden','true');
  marker.style.top=100*y+'%';
  page.node.append(marker);setTimeout(()=>marker.remove(),3000);
+}
+// A jump can arrive while PDF.js is still parsing the export or before its page is painted.
+function revealReviewChange(){
+ if(!pdfReady||!reviewTarget)return;
+ const {entryId,exportId}=reviewTarget;
+ if(exportId!==manifest.exportId||!entriesById.has(entryId)){reviewTarget=null;return;}
+ const row=reviewMarkers.find(marker=>marker.entryId===entryId),page=row&&pages[row.page];
+ if(page&&!page.ready){
+  reviewTarget.page=page.number;
+  pagesNode.scrollTop=page.node.offsetTop+row.top*page.node.offsetHeight-pagesNode.clientHeight/2;
+  schedule();return;
+ }
+ reviewTarget=null;
+ const control=page?.node.querySelector('.pdf-control.accepted[data-entry-id="'+CSS.escape(entryId)+'"]');
+ if(!control){
+  sourceNotice='Could not locate this change in the review PDF.';updateStatus();
+  noticeTimer=setTimeout(()=>{sourceNotice='';updateStatus();},6000);return;
+ }
+ control.scrollIntoView({block:'center',inline:'nearest'});
+ highlightRow(page,row.top+row.height*.75);
  schedule();
 }
 async function load(message){
@@ -376,12 +406,20 @@ async function load(message){
  const generation=++loadGeneration;pdfReady=false;lastError='';reloadRequired=false;closeMenu();explanation.hidden=true;
  pdfHash=message.pdfHash;readOnly=sourceMode||message.readOnly===true;
  if(sourceMode)setSourceTarget(message);
+ else {reviewTarget=null;reviewMarkers=[];clearTimeout(noticeTimer);sourceNotice='';}
  clearTimeout(zoomTimer);zoomTimer=0;wheelZoom=null;widest=0;fitWarning.hidden=true;reviewFit.removeAttribute('aria-busy');
  for(const page of pages)page.task?.cancel();pages=[];rendering=0;pagesNode.replaceChildren();overview.load();updateStatus();
  try{
   await loadingTask?.destroy();if(generation!==loadGeneration)return;pdfDocument=null;
   if(!sourceMode){
    manifest=message.manifest;if(!decisionsValid(message.decisions))throw Error('Invalid PDF review decisions.');
+   // The overview and TeX menu use the original .rr numbers. Compact PDFs
+   // supply only pending fragments, in the same order as their controls.
+   if(manifest.formatVersion===2){
+    const byIndex=[];
+    manifest.entries.forEach((entry,order)=>{byIndex[entry.index]=manifest.request.request[order];});
+    manifest={...manifest,request:{...manifest.request,request:byIndex}};
+   }
    entriesById=new Map(manifest.entries.map(entry=>[entry.id,entry]));
    fields=new Map();more=new Map();
    for(const {id} of manifest.entries){fields.set('RRDecision_'+manifest.exportId+'_'+id,id);more.set('RRMore_'+manifest.exportId+'_'+id,id);}
@@ -410,10 +448,11 @@ async function load(message){
    setPageSize(page,size.width,size.height);pages.push(page);clearRender(page);sections.append(node);
   }
   pagesNode.append(sections);
+  reviewMarkers=layout?.markers??[];
   overview.load(layout,pages,manifest);
   document.getElementById('page-number').max=String(loaded.numPages);document.getElementById('page-count').textContent='/ '+loaded.numPages;
   pdfReady=true;updateStatus();schedule();
-  if(sourceMode)revealSource();
+  if(sourceMode)revealSource();else revealReviewChange();
   if(fit==='review')void fitReview();
  }catch(error){if(generation===loadGeneration)showFailure(error);}
 }
@@ -430,6 +469,13 @@ window.addEventListener('message',event=>{
   return;
  }
  if(message.type==='pdfState'){void load(message);return;}
+ if(message.type==='revealReviewChange'){
+  if(typeof message.entryId!=='string'||typeof message.exportId!=='string')return;
+  if(pdfReady&&message.exportId!==manifest.exportId)return;
+  closeMenu();explanation.hidden=true;pagesNode.querySelector('.source-location')?.remove();
+  clearTimeout(noticeTimer);sourceNotice='';updateStatus();
+  reviewTarget={entryId:message.entryId,exportId:message.exportId};revealReviewChange();return;
+ }
  if(message.type==='pdfSaved'){
   if(!sending.delete(message.sequence))return;
   if(message.sequence!==queue[0]?.sequence||typeof message.pdfHash!=='string'||!/^[a-f0-9]{64}$/.test(message.pdfHash)||!decisionsValid(message.decisions)){reloadRequired=true;showFailure('The save confirmation was invalid. Reload the saved PDF.');return;}

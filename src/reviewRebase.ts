@@ -1,6 +1,6 @@
 import { diffArrays } from 'diff';
 import { computeHunks, renderAccepted, type Decision, type Hunk, type RequestFile } from './core';
-import { keepPendingEntries, parseRequestDocument, patchRequestOriginalBlock, resolveRequest, type ResolvedRequest } from './request';
+import { keepPendingEntries, parseSavedRequestDocument, patchRequestOriginalBlock, resolveRequest, type ResolvedRequest } from './request';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const CONFLICT = 'The original changed inside this pending block. Refresh its original, ignore the change, or create a fresh request.';
@@ -249,7 +249,7 @@ export function refreshPendingOriginal(text: string, baseline: string, tracking:
   if (!selected || selected.decision !== 'pending' || !selected.hunk.oldLines) throw new Error('Only an original block of a pending change can be refreshed.');
   if (!selected.conflict) return {text, baseline, tracking};
 
-  const request = parseRequestDocument(text);
+  const request = parseSavedRequestDocument(text);
   const previous = resolveRequest(request, '', baseline);
   const expected = createTrackedReview(previous.file, previous.decisions);
   const anchor = expected.entries.find(entry => entry.hunk.id === hunkId);
@@ -275,7 +275,7 @@ export function refreshPendingOriginal(text: string, baseline: string, tracking:
   const after = request.request[selectedIndex]!.after === null ? null : oldBlock.draftAfter;
   if (after === undefined) throw new Error('The proposed text is unavailable. Reopen the request before refreshing.');
   const updated = patchRequestOriginalBlock(text, selectedIndex, oldBlock.oldLines, countLines(savedBlock), before, after);
-  const next = resolveRequest(parseRequestDocument(updated), '', nextBaseline);
+  const next = resolveRequest(parseSavedRequestDocument(updated), '', nextBaseline);
   const removed = before === after;
   const oldByIndex = new Map(current.entries.map(entry => [previous.entryIndexByHunkId[entry.hunk.id], entry]));
   const entries = next.hunks.map(hunk => {
@@ -314,7 +314,7 @@ export function cleanPendingReview(text: string, previous: ResolvedRequest, trac
   }
   const {text: updated, indices} = keepPendingEntries(text, lines);
   // Resolve without a cached baseline, just as a new workspace would.
-  const next = resolveRequest(parseRequestDocument(updated), baseline);
+  const next = resolveRequest(parseSavedRequestDocument(updated), baseline);
   const result = createTrackedReview(next.file, next.decisions);
   for (const [i, entry] of result.entries.entries()) {
     const old = pending[i]!, hunk = entry.hunk;

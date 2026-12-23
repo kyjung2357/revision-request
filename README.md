@@ -19,6 +19,8 @@ Search for **Revision Request** in VS Code’s Extensions view or install it fro
 3. Compare the two versions. Click the proposed text to edit it, then choose **Accept** or **Ignore**.
 4. When the review ends, keep the request if you want to use **Undo** later.
 
+Click a [tag](docs/REVIEW_ACTIONS.md#follow-related-changes) to jump to the next match. Right-click **move-1**, for example, to review a removal and insertion together.
+
 Try the [examples](examples/README.md). For Jupyter notebooks, you can [review cells and individual lines](docs/REVIEW_ACTIONS.md#notebook-review) without running code.
 
 ### Buttons
@@ -32,7 +34,9 @@ Try the [examples](examples/README.md). For Jupyter notebooks, you can [review c
 
 ## Share a LaTeX review as a PDF
 
-Choose **Generate PDF from RR** and send the `.tex.rr.pdf` to your reviewer. In the original workspace, replace the PDF with the returned copy and choose **Import review from PDF**. The PDF includes the request and its explanations.
+Choose **Generate PDF from RR** and send the `.tex.rr.pdf` to your reviewer. In the original workspace, replace the PDF with the returned copy and choose **Import review from PDF**. New PDFs include only pending proposals and their explanations in the review attachment. The built-in menu works without embedded JavaScript, which is off by default.
+
+In VS Code Explorer, `*.rr.pdf` opens in **Revision Request PDF Review** by default. To change it, search Settings for `workbench.editorAssociations` and choose an editor for `*.rr.pdf`. Leave `*.pdf` unchanged to keep your usual PDF viewer for other files.
 
 ![Generate a PDF, review it on another computer, and import the saved decisions](media/pdf-review.gif)
 
@@ -69,7 +73,8 @@ This creates `paper/section.tex.rr`. Run `npm run request -- --help` for more op
 ## Other functions
 
 - Click a scrollbar marker to jump to a change. Drag the divider to resize the columns.
-- **Source** or **TeX** opens the original line to the right of the preview. **PDF** opens the compiled PDF there and uses SyncTeX to highlight the line.
+- **Source** or **.tex** opens the original line to the right of the preview. **.pdf** highlights that line in the compiled PDF using SyncTeX. **.rr.pdf** jumps to the change in an existing review PDF. Expand **▼** for navigation on a single visible line.
+- Copy the original or proposed text with the button at the upper right of each red or green block.
 - You can [edit the original during review](docs/REVIEW_ACTIONS.md#edit-the-original-during-review). Save your work before accepting a change.
 
 ## Settings

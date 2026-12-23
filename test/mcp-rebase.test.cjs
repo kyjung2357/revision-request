@@ -19,6 +19,7 @@ class Uri {
 }
 const vscode = {
   Uri, RelativePattern: class {},
+  window: {showWarningMessage: (...args) => current.confirm(...args)},
   workspace: {
     isTrusted: true,
     get workspaceFolders() {return [{uri: current.folder, name: 'Fixture'}];},
@@ -76,6 +77,165 @@ async function setup() {
   assert.equal(requests.length, 1);
   return {call, listed: requests[0], text, host};
 }
+
+test('tag types require explicit local approval per folder including removal of default types', async () => {
+  const {host, call, text} = await setup();
+  const prompts = [];
+  let response;
+  current.confirm = (...args) => {prompts.push(args); return response;};
+  const original = {builtIn:['move','add','delete'],custom:[]};
+  const change = {add:['proof-fix'], remove:['delete']};
+  const writes = current.writes;
+  assert.deepEqual(await call('list_tag_types'), original);
+  assert.deepEqual(await call('update_tag_types',{add:['move']}), original);
+  for (const invalid of [{...change,approved:true}, {add:['move-1']}, {add:['a'],remove:['a']}, {remove:[]}, {}]) {
+    await assert.rejects(call('update_tag_types',invalid), e => e.code === 'INVALID_ARGUMENT');
+  }
+  assert.equal(prompts.length, 0);
+  current.allowed = true; // Decision permission is independent.
+  await assert.rejects(call('update_tag_types', change), e => e.code === 'TAG_TYPES_DENIED');
+  assert.equal(current.writes, writes);
+  assert.equal(prompts[0][1].modal, true);
+  assert.ok(prompts[0][1].detail.includes(current.folder.fsPath));
+  assert.match(prompts[0][1].detail, /proof-fix[\s\S]+delete/);
+  response = 'Allow';
+  const changed = {builtIn:['move','add'],custom:['proof-fix']};
+  assert.deepEqual(await call('update_tag_types', change), changed);
+  const restart = new McpHost(host.context, host.service, async () => {}, () => false);
+  const saved = current.folder;
+  assert.deepEqual(await restart.handler('list_tag_types', {}, saved.toString()), changed);
+  current.folder = Uri.file(path.join(scratch, 'other'));
+  assert.deepEqual(await restart.handler('list_tag_types', {}, current.folder.toString()), original);
+  current.folder = saved;
+  assert.deepEqual(await call('update_tag_types', {remove:['proof-fix'], add:['delete']}), original);
+  assert.equal(prompts.length, 3);
+  assert.equal(await fs.readFile(current.request.fsPath, 'utf8'), text);
+});
+
+test('cancellation, concurrent prompts and lost trust cannot grant tag types', async () => {
+  const {host,call} = await setup();
+  const writes = current.writes;
+  let finish;
+  current.confirm = () => new Promise(resolve => {finish = resolve;});
+  const abort = new AbortController();
+  const pending = host.handler('update_tag_types',{add:['proof']},current.folder.toString(),abort.signal);
+  await assert.rejects(call('update_tag_types',{add:['extra']}), e => e.code === 'BUSY');
+  abort.abort();
+  finish('Allow');
+  await assert.rejects(pending,{name:'AbortError'});
+  current.confirm = () => {vscode.workspace.isTrusted = false;return 'Allow';};
+  try { await assert.rejects(call('update_tag_types',{add:['proof']}), e => e.code === 'UNTRUSTED_WORKSPACE'); }
+  finally { vscode.workspace.isTrusted = true; }
+  assert.equal(current.writes,writes);
+});
+
+test('create validates registered tags, idempotent retries and same-tag movement pairs', async () => {
+  const {host,call} = await setup();
+  const source = 'one\ntwo\n';
+  const original = path.join(current.folder.fsPath,'pair.tex');
+  await fs.writeFile(original,source);
+  const base = {path:'pair.tex',expectedHash:hash(source)};
+  const proposed = name => [{line:1,before:'one',after:null,tags:[name]},
+    {line:3,before:null,after:'one',tags:[name]}];
+  let prompts = 0;
+  current.confirm = () => {prompts++;return 'Allow';};
+  assert.equal((await call('validate_request',{...base,request:proposed('move-1')})).valid,true);
+  const extra = {...base,request:proposed('move-1')};
+  extra.request[0].tags.push('delete');
+  assert.match((await call('validate_request',extra)).errors[0].message, /at most one tag/);
+  await assert.rejects(call('create_request',{...extra,clientRequestId:'extra-tags'}), /at most one tag/);
+  const bad = {...base,request:proposed('proof-1')};
+  assert.equal((await call('validate_request',bad)).errors[0].code,'UNKNOWN_TAG_TYPE');
+  const create = {...bad,clientRequestId:'with-tags'};
+  await assert.rejects(call('create_request',create), e => e.code === 'UNKNOWN_TAG_TYPE');
+  await assert.rejects(fs.stat(original+'.rr'), {code:'ENOENT'});
+  assert.equal(prompts,0);
+  await call('update_tag_types',{add:['proof']});
+  host.service.changed = () => {};
+  host.service.getState = async uri => {
+    const text = await fs.readFile(uri.fsPath,'utf8');
+    return {revision:hash(text),verified:true,files:[{hunks:JSON.parse(text).request.map(({tags,status},i)=>
+      ({id:String(i),decision:status,entryIndex:i,tags}))}]};
+  };
+  const created = await call('create_request',create);
+  assert.equal(created.pending,2);
+  assert.deepEqual(created.hunks.map(h=>h.tags),[['proof-1'],['proof-1']]);
+  assert.equal(prompts,1);
+  const raw = await fs.readFile(original+'.rr','utf8');
+  await call('update_tag_types',{remove:['proof']});
+  assert.equal((await call('create_request',create)).requestId,created.requestId);
+  await assert.rejects(call('create_request',{...create,request:proposed('move-1')}), e => e.code === 'IDEMPOTENCY_CONFLICT');
+  assert.equal(await fs.readFile(original+'.rr','utf8'),raw);
+  assert.equal(await fs.readFile(original,'utf8'),source);
+});
+
+test('pending tag amendments preserve explanations, user edits and unregistered prior tags without exposing Undo data', async () => {
+  const {host,call,listed,text} = await setup();
+  const doc = JSON.parse(text);
+  doc.request[0].tags = ['carried-3'];
+  doc.request[2].tags = ['delete'];
+  doc.request[2].undoTags = ['delete','move-1'];
+  const raw = JSON.stringify(doc);
+  await fs.writeFile(current.request.fsPath,raw);
+  current.state.rawRevision = hash(raw);
+  current.state.revision = hash(raw+'v2');
+  current.state.files[0].hunks.forEach((h,i)=>{h.entryIndex=i;h.tags=doc.request[i].tags;});
+  current.state.files[0].hunks[0].editedInReview = true;
+  const requestId = listed.requestId;
+  const inspect = await call('get_request',{requestId});
+  assert.deepEqual(inspect.entries[2].tags,['delete']);
+  assert.deepEqual(inspect.hunks[0].tags,['carried-3']);
+  assert.ok(!JSON.stringify(inspect).includes('undoTags'));
+  const summary = await call('list_requests',{summary:true});
+  assert.equal(summary.requests[0].requestId,requestId);
+  assert.ok(!JSON.stringify(summary).includes('undoTags'));
+  const key = {requestId,revision:inspect.revision};
+  const tags = [{entryIndex:0,tags:['move-2']},{entryIndex:1,tags:['move-2']}];
+  const tooMany = {...key,tags:[...tags.slice(0,1),{entryIndex:1,tags:['add','move-2']}]};
+  const issue = (await call('validate_update',tooMany)).errors[0];
+  assert.equal(issue.entryIndex,1);
+  assert.match(issue.message,/at most one tag/);
+  await assert.rejects(call('update_request',tooMany), /at most one tag/);
+  assert.equal(await fs.readFile(current.request.fsPath,'utf8'),raw);
+  const invalid = {entryIndex:1,tags:['carried-3']};
+  for (const updates of [{tags:[invalid]},{replace:[{...doc.request[1],status:undefined,...invalid}]},
+    {add:[{line:6,before:null,after:'more',tags:['unknown-1']}]}]) {
+    // As on the wire, omit absent properties.
+    const args = JSON.parse(JSON.stringify({...key,...updates}));
+    assert.equal((await call('validate_update',args)).errors[0].code,'UNKNOWN_TAG_TYPE');
+    await assert.rejects(call('update_request',args), e => e.code === 'UNKNOWN_TAG_TYPE');
+  }
+  await assert.rejects(call('update_request',{...key,tags:[{entryIndex:2,tags:[]}]}), e => e.code === 'NOT_PENDING');
+  await assert.rejects(call('update_request',{...key,tags,remove:[1]}), e => e.code === 'INVALID_ARGUMENT');
+  const {pendingChanges} = require('../src/mcpProposals.ts');
+  const block = {line:1,before:'one',after:'ONE\nmore',tags:['add','move-1'],status:'pending'};
+  const single = {line:1,before:'one',after:'ONE',entryIndex:0};
+  assert.throws(() => pendingChanges({path:doc.path,request:[block]},{replace:[single]}), /at most one tag/);
+  assert.doesNotThrow(() => pendingChanges({path:doc.path,request:[block]},{replace:[{...single,tags:['move-1']}]}));
+  const legacy = {...block,after:'ONE'};
+  assert.deepEqual(pendingChanges({path:doc.path,request:[legacy]}, {add:[{line:2,before:null,after:'more'}]})[0].tags, legacy.tags);
+  const changes = pendingChanges(doc,{tags});
+  host.service.validatePending = async (uri,file,revision,entries) => {
+    assert.deepEqual(entries,changes);
+    return {review:{hunks:[],decisions:{}},serializedBytes:raw.length};
+  };
+  assert.equal((await call('validate_update',{...key,tags})).valid,true);
+  host.service.changed = () => {};
+  let committed = false;
+  host.service.amendPending = async (uri,file,revision,entries,signal,check) => {
+    check();
+    assert.deepEqual(entries,changes);
+    committed = true;
+  };
+  await call('update_request',{...key,tags});
+  assert.ok(committed);
+  doc.request[0].reason='keep';
+  assert.deepEqual(pendingChanges(doc,{tags:[{entryIndex:0,tags:[]} ]})[0],
+    {entryIndex:0,line:1,before:'one',after:'ONE',reason:'keep',tags:[]});
+  assert.deepEqual(pendingChanges(doc,{reasons:[{entryIndex:0,reason:'new'}]})[0].tags,['carried-3']);
+  assert.deepEqual(pendingChanges(doc,{replace:[{entryIndex:0,line:1,before:'one',after:'new'}]})[0].tags,['carried-3']);
+  assert.equal(await fs.readFile(current.request.fsPath,'utf8'),raw);
+});
 
 test('MCP binds raw JSON independently and returns source-aware review revisions with stable request IDs', async () => {
   const {call, listed, text} = await setup();

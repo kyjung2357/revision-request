@@ -10,6 +10,7 @@
     "amendment-validation",
     "request-summaries",
     "reason-updates",
-    "review-pdf"
+    "review-pdf",
+    "review-tags"
   ]
 }

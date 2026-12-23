@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { renderAccepted, validateRequestPath, type Decision, type Hunk, type RequestFile } from './core';
+import { checkTagLimit, permanentTags, readEntryTags, validateTags } from './reviewTags';
 
-export interface RequestEntry { line: number; before: string | null; after: string | null; reason?: string; status: Decision }
+export interface RequestEntry {
+  line: number; before: string | null; after: string | null; reason?: string; status: Decision;
+  tags?: string[]; undoTags?: string[];
+}
 export interface RevisionRequest { path: string; time?: string; request: RequestEntry[] }
 export interface ResolvedRequest {
   file: RequestFile; hunks: Hunk[]; decisions: Record<string, Decision>;
@@ -40,6 +44,13 @@ function timestamp(value: unknown): string {
   return result;
 }
 export function parseRequestDocument(text: string): RevisionRequest {
+  const doc = parseSavedRequestDocument(text);
+  doc.request.forEach((entry, index) => checkTagLimit(entry, index));
+  return doc;
+}
+/** Keep pre-limit reviews readable, including their original tag list on Undo.
+ * New entries and changes to proposal text or tags validate the limit separately. */
+export function parseSavedRequestDocument(text: string): RevisionRequest {
   if (Buffer.byteLength(text, 'utf8') > MAX_REQUEST) throw new Error('The revision request exceeds the 20 MiB limit.');
   let input: unknown;
   try { input = JSON.parse(text.replace(/^\uFEFF/, '')); }
@@ -52,7 +63,9 @@ export function parseRequestDocument(text: string): RevisionRequest {
     const before = fragment(entry.before, label + '.before'), after = fragment(entry.after, label + '.after');
     if (before === null && after === null) throw new Error(label + ' cannot have both before and after null.');
     if (!validStatus(entry.status)) throw new Error(label + '.status must be pending, ignored, or accepted.');
-    return {line: entry.line as number, before, after, ...(entry.reason === undefined ? {} : {reason: textValue(entry.reason, label + '.reason', 50000)}), status: entry.status};
+    return {line: entry.line as number, before, after,
+      ...(entry.reason === undefined ? {} : {reason: textValue(entry.reason, label + '.reason', 50000)}),
+      ...readEntryTags(entry, label), status: entry.status};
   });
   return {path, ...(source.time === undefined ? {} : {time: timestamp(source.time)}), request: entries};
 }
@@ -286,7 +299,7 @@ function requestEntries(text: string, array = requestArray(text)): Range[] {
 /** Keep the original JSON for pending entries, changing only their line tokens.
  * Other metadata, escapes, line endings and the optional BOM are untouched. */
 export function keepPendingEntries(text: string, lines: ReadonlyMap<number, number>) {
-  const doc = parseRequestDocument(text), array = requestArray(text), entries = requestEntries(text, array);
+  const doc = parseSavedRequestDocument(text), array = requestArray(text), entries = requestEntries(text, array);
   // Accepted deletions can merge insertion points. In those slots retain
   // source order (Map iteration order), even for an unsorted request.
   const insertions = new Map<number, number[]>();
@@ -324,27 +337,85 @@ function removeRequestEntry(text: string, entries: Range[], index: number): stri
   return text.slice(0, start) + text.slice(end);
 }
 
-function replaceTokens(text: string, replacements: (Range & {value: string})[]): string {
-  let result = text;
-  for (const item of [...replacements].sort((a, b) => b.start - a.start)) result = result.slice(0, item.start) + item.value + result.slice(item.end);
-  parseRequestDocument(result); return result;
+type Replacement = Range & {value: string};
+function replaceTokens(text: string, replacements: Replacement[]): string {
+  // A bulk decision can touch several tokens per entry. Copy each byte once.
+  let cursor = 0;
+  const parts: string[] = [];
+  for (const item of replacements.sort((a, b) => a.start - b.start)) {
+    if (item.start < cursor) throw new Error('Conflicting request metadata edits.');
+    parts.push(text.slice(cursor, item.start), item.value);
+    cursor = item.end;
+  }
+  parts.push(text.slice(cursor));
+  const result = parts.join('');
+  parseSavedRequestDocument(result); return result;
 }
-/** Only status tokens change; unrelated metadata, BOM, escaping and EOLs survive. */
+function followingField(text: string, token: Range, key: string, value: string) {
+  const keyStart = token.keyStart!;
+  let first = keyStart;
+  while (/\s/.test(text[first - 1]!)) first--;
+  return ',' + text.slice(first, keyStart) + JSON.stringify(key) + text.slice(stringEnd(text, keyStart), token.start) + value;
+}
+function removeField(text: string, token: Range): Replacement {
+  let start = token.keyStart!;
+  while (/\s/.test(text[start - 1]!)) start--;
+  if (text[start - 1] === ',') return {start: start - 1, end: token.end, value: ''};
+  // An external formatter may have placed the snapshot first.
+  return {start: token.keyStart!, end: whitespace(text, whitespace(text, token.end) + 1), value: ''};
+}
+
+/** Change only active tag fields on explicitly selected pending entries. */
+export function patchPendingTags(text: string, updates: ReadonlyMap<number, string[]>): string {
+  const doc = parseSavedRequestDocument(text), entries = requestEntries(text), replacements: Replacement[] = [];
+  for (const [index, update] of updates) {
+    const entry = doc.request[index];
+    if (!Number.isSafeInteger(index) || entry?.status !== 'pending') throw new Error('Only pending changes can receive tag updates.');
+    const tags = validateTags(update);
+    if (JSON.stringify(tags) === JSON.stringify(entry.tags ?? [])) continue;
+    checkTagLimit({...entry, tags}, index);
+    const offset = entries[index]!.start, token = property(text, offset, 'tags');
+    const value = JSON.stringify(tags);
+    if (token) replacements.push({...token, value});
+    else {
+      const status = property(text, offset, 'status')!;
+      replacements.push({start: status.end, end: status.end, value: followingField(text, status, 'tags', value)});
+    }
+  }
+  return replaceTokens(text, replacements);
+}
+
+/** Status and numbered tags change together. Keep the raw tag array for Undo. */
 export function patchRequestStatuses(text: string, updates: Record<number, Decision>): string {
-  const doc = parseRequestDocument(text), entries = requestEntries(text), replacements: (Range & {value: string})[] = [];
+  const doc = parseSavedRequestDocument(text), entries = requestEntries(text), replacements: (Range & {value: string})[] = [];
   for (const [key, status] of Object.entries(updates)) {
     const index = Number(key);
     if (!Number.isSafeInteger(index) || index < 0 || index >= entries.length || String(index) !== key || !validStatus(status)) throw new Error('Invalid request status update.');
-    if (doc.request[index]!.status === status) continue;
-    const token = property(text, entries[index]!.start, 'status'); if (!token) throw new Error('The request status is missing.');
+    const entry = doc.request[index]!, offset = entries[index]!.start;
+    if (entry.status === status) continue;
+    const token = property(text, offset, 'status'); if (!token) throw new Error('The request status is missing.');
     replacements.push({...token, value: JSON.stringify(status)});
+    if (entry.status === 'pending' && entry.tags?.length) {
+      const retained = permanentTags(entry.tags);
+      if (retained.length === entry.tags.length) continue;
+      const tags = property(text, offset, 'tags')!;
+      replacements.push({...tags, value: JSON.stringify(retained) +
+        followingField(text, tags, 'undoTags', text.slice(tags.start, tags.end))});
+    } else if (status === 'pending' && entry.undoTags) {
+      const saved = property(text, offset, 'undoTags')!, tags = property(text, offset, 'tags');
+      if (tags) {
+        replacements.push({...tags, value: text.slice(saved.start, saved.end)}, removeField(text, saved));
+      } else {
+        replacements.push({start: saved.keyStart!, end: stringEnd(text, saved.keyStart!), value: '"tags"'});
+      }
+    }
   }
   return replaceTokens(text, replacements);
 }
 /** Update one pending original block and the original line numbers after it. */
 export function patchRequestOriginalBlock(text: string, index: number, oldLines: number, newLines: number,
   before: string, after: string | null): string {
-  const request = parseRequestDocument(text);
+  const request = parseSavedRequestDocument(text);
   const selected = request.request[index];
   if (selected?.status !== 'pending' || selected.before === null) throw new Error('Only an original block of a pending change can be refreshed.');
   const entries = requestEntries(text);
@@ -360,19 +431,20 @@ export function patchRequestOriginalBlock(text: string, index: number, oldLines:
     if (entry.line >= selected.line + oldLines) replace(entryIndex, 'line', entry.line + shift);
   });
   if (before !== after) {
+    checkTagLimit({...selected, before, after}, index, selected);
     replace(index, 'before', before);
     replace(index, 'after', after);
     return replaceTokens(text, replacements);
   }
   const shifted = replaceTokens(text, replacements);
   const updated = removeRequestEntry(shifted, requestEntries(shifted), index);
-  parseRequestDocument(updated);
+  parseSavedRequestDocument(updated);
   return updated;
 }
 
 /** Add the creation timestamp after the effective path without rewriting the JSON. */
 export function ensureRequestTime(text: string, time: string): string {
-  const doc = parseRequestDocument(text); if (doc.time !== undefined) return text;
+  const doc = parseSavedRequestDocument(text); if (doc.time !== undefined) return text;
   const checked = timestamp(time), root = whitespace(text, text.startsWith('\uFEFF') ? 1 : 0);
   const token = property(text, root, 'path'); if (!token) throw new Error('The request path is missing.');
   const keyStart = token.keyStart!;
@@ -381,7 +453,7 @@ export function ensureRequestTime(text: string, time: string): string {
   const newline = text.match(/\r\n|\r|\n/)?.[0] ?? '\n';
   const separator = /^[ \t]*$/.test(prefix) ? newline + prefix : ' ';
   const inserted = text.slice(0, token.end) + ',' + separator + '"time": ' + JSON.stringify(checked) + text.slice(token.end);
-  parseRequestDocument(inserted); return inserted;
+  parseSavedRequestDocument(inserted); return inserted;
 }
 /** Only .rr's after belongs to the proposal. A compact edit may appear in
  * a reconstructed line containing identical text on either side of it. */
@@ -433,6 +505,7 @@ export function replacePendingDrafts(
     previousIds.push(oldIds[index]!);
     if (after === undefined || after === entry.after) parts.push(text.slice(start, end));
     else {
+      checkTagLimit({...entry, after}, index, entry);
       const token = property(text, start, 'after');
       if (!token) throw new Error('The selected entry has no after field.');
       parts.push(text.slice(start, token.start), JSON.stringify(after), text.slice(token.end, end));
@@ -444,7 +517,7 @@ export function replacePendingDrafts(
 
 /** Edit one displayed block, keeping other entries and the target unchanged. */
 export function editPendingRequest(text: string, baseline: string, hunkId: string, draft: string): {text: string; request: RevisionRequest; review: ResolvedRequest; changed: boolean} {
-  const request = parseRequestDocument(text), review = resolveRequest(request, baseline, baseline);
+  const request = parseSavedRequestDocument(text), review = resolveRequest(request, baseline, baseline);
   return editResolvedPendingRequest({savedText: text, resolved: {request, review}}, hunkId, draft);
 }
 
@@ -469,11 +542,12 @@ export function editResolvedPendingRequest(
     updated = removeRequestEntry(text, entries, index);
   } else {
     const replacement = entry.before === null ? {before: null, after: content} : minimalBlockReplacement(source, content);
+    checkTagLimit({...entry, ...replacement}, index, entry);
     const beforeToken = property(text, entries[index]!.start, 'before'), afterToken = property(text, entries[index]!.start, 'after');
     if (!beforeToken || !afterToken) throw new Error('The selected entry has no before/after text.');
     updated = replaceTokens(text, [{...beforeToken, value: JSON.stringify(replacement.before)}, {...afterToken, value: JSON.stringify(replacement.after)}]);
   }
-  const nextRequest = parseRequestDocument(updated), nextReview = resolveRequest(nextRequest, review.expectedTarget, baseline);
+  const nextRequest = parseSavedRequestDocument(updated), nextReview = resolveRequest(nextRequest, review.expectedTarget, baseline);
   if (nextReview.expectedTarget !== review.expectedTarget) throw new Error('Editing a pending proposal must preserve the current original.');
   for (const previous of review.hunks) {
     if (review.decisions[previous.id] !== 'pending' && !nextReview.hunks.some(item => item.id === previous.id && nextReview.decisions[item.id] === review.decisions[previous.id])) {

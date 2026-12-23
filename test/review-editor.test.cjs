@@ -36,7 +36,8 @@ class Panel {
     onDidReceiveMessage: this.received.event,
     postMessage: async message => {this.webview.messages.push(message); return true;},
   };
-  reveal() {
+  reveal(column, preserveFocus) {
+    this.lastReveal = {column, preserveFocus};
     if (this.failReveal) {this.failReveal = false; throw new Error('Injected reveal failure');}
     assert.equal(this.disposed, false); this.reveals++; this.active = true; this.visible = true;
     this.changed.fire({webviewPanel: this});
@@ -68,7 +69,7 @@ const vscode = {
     createWebviewPanel(_viewType, title, _column, options) {
       current.attempts++;
       if (current.failCreate) {current.failCreate = false; throw new Error('Injected create failure');}
-      const panel = new Panel(); panel.title = title; panel.webview.options = options;
+      const panel = new Panel(); panel.title = title; panel.webview.options = options; panel.createdIn = _column;
       panel.failReveal = current.failReveal; current.failReveal = false;
       current.created.push(panel); return panel;
     },
@@ -949,6 +950,33 @@ test('normal opening jumps to first change after ready; focus and updates do not
   assert.equal(panel.webview.messages.filter(message => message.type === 'revealFirstChange').length, 2);
 });
 
+test('Go to .rr opens or reuses Preview beside the PDF and targets only a matching change after ready', async t => {
+  const {editor, service} = setup(t);
+  const uri = Uri.joinPath(current.workspace, 'sample.tex.rr');
+  const location = {hunkId: 'second', entryIndex: 5, requestIdentity: 'matching', pdfColumn: 2};
+  service.getState = async () => ({type: 'state', requestIdentity: 'matching', files: [{hunks: [
+    {id: 'first', entryIndex: 1}, {id: 'second', entryIndex: 5, decision: 'ignored'}
+  ]}]});
+  for (const stale of [{hunkId: 'first'}, {entryIndex: 1}, {requestIdentity: 'changed'}]) {
+    await assert.rejects(editor.openPdfChange(uri, {...location, ...stale}), /no longer matches/);
+  }
+  assert.equal(current.created.length, 0);
+  await editor.openPdfChange(uri, location);
+  const panel = current.created[0];
+  assert.deepEqual(panel.createdIn, {viewColumn: 3, preserveFocus: true});
+  const reveals = () => panel.webview.messages.filter(m => m.type === 'revealFirstChange');
+  assert.deepEqual(reveals(), []);
+  await [...panel.received.listeners][0]({type: 'ready'});
+  assert.deepEqual(reveals(), [{type: 'revealFirstChange', hunkId: 'second'}]);
+  await editor.openPdfChange(uri, {...location, pdfColumn: 1, hunkId: 'first', entryIndex: 1});
+  assert.equal(current.created.length, 1);
+  assert.deepEqual(panel.lastReveal, {column: 2, preserveFocus: true});
+  assert.deepEqual(reveals().at(-1), {type: 'revealFirstChange', hunkId: 'first'});
+  await editor.openPreview(uri);
+  assert.deepEqual(reveals().at(-1), {type: 'revealFirstChange'});
+  assert.deepEqual(current.sourceOpens, []);
+});
+
 test('a retained preview requests layout on visibility or focus return without reading or navigating', async t => {
   const {editor, uri} = setup(t);
   await editor.openPreview(uri);
@@ -1470,7 +1498,15 @@ test('Open PDF review is bound to its preview and cannot open an arbitrary URI',
   service.openPdfReview = async (...args) => {calls.push(args);};
   panel.webview.messages = []; await receive({type: 'openPdfReview'});
   assert.deepEqual(calls, [[uri]]);
-  for(const extra of [{uri:'file:///outside.pdf'},{filePath:'outside.pdf'},{revision:'obsolete'}]) {
+  panel.viewColumn = 3;
+  service.openPdfReviewChange = async (...args) => {panel.active = false; calls.push(args);};
+  const change = {filePath: 'sample.tex', hunkId: 'change-2', revision: 'current'};
+  panel.webview.messages = []; await receive({type:'openPdfReview', ...change});
+  assert.deepEqual(calls.pop(), [uri, change.filePath, change.hunkId, change.revision, 4]);
+  assert.deepEqual(panel.lastReveal, {column: 3, preserveFocus: false});
+  assert.equal(panel.active, true);
+  assert.equal(panel.webview.messages.some(message => message.type === 'state'), false);
+  for(const extra of [{uri:'file:///outside.pdf'},{filePath:'outside.pdf'},{revision:'obsolete'}, {...change, viewColumn: 1}, {...change, entryIndex: 1}]) {
     panel.webview.messages = []; await receive({type:'openPdfReview',...extra});
     const state = panel.webview.messages.find(item=>item.type==='state');
     assert.match(state.pdfReview?.error || state.error, /Invalid PDF/);

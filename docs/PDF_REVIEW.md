@@ -19,7 +19,11 @@ You can stop a build from the request preview or ask the agent to stop it. On fa
 3. Replace your companion with the returned file, then click **Import review from PDF**. The extension immediately applies accepted entries to the original and saves accepted/ignored statuses in `.rr`. Undecided entries remain pending; the review does not have to be complete. Import waits for any pending saves in the built-in PDF viewer.
 4. Continue reviewing and import again when needed. The same choices are not applied twice. Changed PDF choices can update an earlier import while the source and request still match that import; unrelated local edits block application. When no pending entries remain, the usual completion cleanup is offered.
 
-In VS Code, use **Open PDF review** for the built-in viewer. Use the page field or arrows to navigate. Scroll with the wheel and hold Ctrl while scrolling to zoom at the pointer. The toolbar shows the current zoom level.
+In a local VS Code workspace, click a `*.rr.pdf` in Explorer to open **Revision Request PDF Review**. To change the default, search Settings for `workbench.editorAssociations` and set the `*.rr.pdf` entry to your preferred editor. An explicit `*.rr.pdf` setting takes precedence. To restore the built-in viewer, set that entry to `revisionRequest.pdfReview`. This leaves ordinary `*.pdf` files alone.
+
+**Open PDF review** in the request preview always uses the built-in viewer. Use the page field or arrows to navigate. Scroll with the wheel and hold Ctrl while scrolling to zoom at the pointer. The toolbar shows the current zoom level.
+
+In the menu for a change, choose **⋯ → Go to .rr** below **Show TeX change** to open the matching entry in Preview to the right. The PDF keeps focus and your decisions stay unchanged. Keep the matching `.rr` next to the PDF. If the request no longer matches, regenerate the review PDF to refresh the links.
 
 - **Fit width** uses the width of the first page. Wider review pages may require horizontal scrolling.
 - **Fit review** fits the widest page, including the right-hand controls and any additional space for long equations. The viewer keeps this setting when you resize the pane. Zooming manually leaves either fit mode.
@@ -38,13 +42,19 @@ If a build fails, the toolbar shows the stage and the error. If the LaTeX compar
 
 You can also check **Generate a review PDF** in **Create Revision Request**. The option starts unchecked and disabled; selecting a saved workspace original with a `.tex`, `.ltx`, or `.latex` extension enables it. Git-commit originals remain disabled. Creation saves the `.rr` first, then runs the same PDF build and trust confirmation. A cancelled or failed PDF build leaves the request available in its preview.
 
-Only entries that were pending at export receive PDF controls. The PDF is compiled from the current saved original: already accepted edits appear as ordinary text, and ignored edits retain the original wording. Only pending proposals receive red/blue comparison markup. Previously accepted or ignored entries keep their existing decisions; the printed change numbers retain their positions in the original request array. The **⋯** menu contains **Why** and **Accept all up to here**; the latter accepts still-pending entries through that change and preserves existing choices. In external PDF apps this menu requires PDF JavaScript support. The built-in viewer supplies its own menu. The explanation is also supplied as a PDF note/tooltip for other viewers.
+Only entries that were pending at export receive PDF controls. The PDF is compiled from the current saved original: already accepted edits appear as ordinary text, and ignored edits retain the original wording. Only pending proposals receive red/blue comparison markup. Previously accepted or ignored entries keep their existing decisions; the printed change numbers retain their positions in the original request array. The **⋯** menu contains **Why** and **Accept all up to here**; the latter accepts still-pending entries through that change and preserves existing choices. The built-in viewer supplies its own menu. Other viewers can display the explanation as a note or tooltip.
 
 If several changes land at the same height on a page, the margin shows their distinct positions from left to right as `1/3`, `2/3`, `3/3`, for example. Identical positions share the same fraction. Each entry keeps its own number and decision. The `TeX` cue identifies a recognized structural or layout change that may have no visible redline. Use **⋯ → Show TeX change** in the built-in viewer to inspect both source fragments, even when the author supplied no explanation.
 
 ### What the recipient can read
 
-A review PDF embeds the request JSON for import. The attachment can include original fragments, proposed text, decisions and reasons for **all** entries, including ones already accepted or ignored. Only pending entries get interactive controls. Inspect the entire request before sharing a PDF. For each pending entry, the reviewer can read a supplied `reason` under **⋯ → Show change explanation** in the built-in PDF viewer. A missing or blank reason leaves that action unavailable.
+New PDFs attach the original and proposed fragments, line numbers and explanations for **changes pending at export**. The attachment also contains the relative source path, original change numbers and fingerprints for matching the export. Previously accepted or ignored entries, local tags and undo history stay out of the attachment. The pages still show the current manuscript, including accepted edits.
+
+Older exports can contain every proposal and explanation. Saving a choice preserves that attachment. Before sharing an older file, import any decisions you want to keep and generate a fresh PDF. When a request has prior decisions, the new compact attachment requires an updated Revision Request viewer. Standard PDF readers can still display the pages and edit the form fields.
+
+New PDFs omit JavaScript by default. The **⋯** menu works in Revision Request. To include the menu script for compatible external readers, enable `revisionRequest.pdf.embedMenuJavaScript` in VS Code User Settings before generating the PDF. Workspace settings cannot enable it.
+
+Review the pending explanations before sharing. For each pending entry, the reviewer can read a supplied `reason` under **⋯ → Show change explanation** in the built-in PDF viewer. A missing or blank reason leaves that action unavailable.
 
 ## Viewer support
 
@@ -53,7 +63,7 @@ A review PDF embeds the request JSON for import. The attachment can include orig
 | Windows / macOS VS Code | Generate, import, and apply reviews using the locally installed LaTeX tools. This implementation has been tested on Windows; macOS has not been device-tested. |
 | Revision Request PDF viewer in VS Code | Open `.rr.pdf` with **Revision Request PDF Review**, or use **Open PDF review** in the request. Choices save automatically to the file; the **⋯** menu works without PDF JavaScript. |
 | VS Code LaTeX Workshop PDF viewer | Form selections can change in memory without reaching the file, so Import cannot read them. Use **Open PDF review** to review and save with Revision Request. LaTeX Workshop also disables the PDF JavaScript menu. |
-| Desktop PDF apps | Accept/Ignore use standard AcroForm fields. The app must preserve filled fields and embedded attachments when saving. JavaScript support is additionally required for the **⋯** menu. |
+| Desktop PDF apps | Accept/Ignore use standard AcroForm fields. The app must preserve filled fields and embedded attachments when saving. The external **⋯** menu requires the optional embedded script and a viewer that supports it. |
 | Android / iPhone / iPad | The PDF can be read normally. Decision editing depends on the PDF app's form-and-save support; the complete menu is not guaranteed. These devices have not been tested. |
 | Overleaf internal preview | Read the rendered red/blue comparison. Uploaded PDFs are rendered to canvases, and the compiled-PDF viewer explicitly disables form input. Accept/Ignore and saving decisions inside that viewer are not supported. Use a form-enabled PDF app for decisions. |
 
@@ -130,6 +140,10 @@ Keep the exporting workspace and original `.rr`. The extension records the expor
 
 **Generate PDF from RR** and **Import review from PDF** remain separate buttons, regardless of which file was edited most recently. Generate rebuilds the PDF from the current pending entries. Confirming a replacement in the manual workflow replaces the existing companion and its saved choices once the build succeeds. Automatic builds protect saved review choices. Cancelling the build or a compilation error keeps the previous PDF. Import is disabled when no PDF exists or the workspace is untrusted. Import always checks the latest saved PDF against the local export and source before applying it. A file that arrives or changes during generation is protected, and import errors leave ordinary source review available.
 
-Companion PDFs are limited to 50 MiB. Generation also bounds copied dependencies, compiler output, and execution time. PDF parsing runs in a separate worker with time, heap, decompression, and object-tree limits. PDF scripts are never executed while importing; only the embedded request and field values are read. Export removes inherited scripts, external actions, attachments, and forms before adding the review controls. Internal document links are retained.
+Companion PDFs are limited to 50 MiB. Generation also bounds copied dependencies, compiler output, and execution time. PDF parsing runs in a separate worker with time, heap, decompression, and object-tree limits. Export removes inherited scripts, external actions, attachments and forms before adding the review controls. Internal document links are retained.
+
+Before displaying a review, saving a choice or importing decisions, Revision Request checks the PDF objects for unexpected attachments, scripts and external actions. It accepts the single review attachment and recognizes the built-in menu script by comparing its contents and button actions with the expected code. Revision Request never runs embedded PDF scripts. A blocked review leaves the saved choices and source untouched. Request a fresh export if the file was altered.
+
+The read-only original PDF view also checks for scripts, attachments and external actions. It permits ordinary web and email links in the document and disables interactive annotations. These checks only apply inside Revision Request. Files opened directly in another PDF app follow that app's security settings.
 
 The returned PDF is not a digital signature. Its fields do not prove who made the decisions, and the manifest checks do not authenticate the visible page content. Use a trusted return channel and apply only reviews you trust. See the [security review](SECURITY_REVIEW.md) for verified protections and remaining limits.

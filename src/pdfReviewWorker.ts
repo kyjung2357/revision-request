@@ -1,6 +1,6 @@
 import {parentPort,workerData} from 'node:worker_threads';
 import {installPdfDecodeBudget} from './pdfReviewLimits';
-import {createPortableReviewPdfCore,readPortableReviewPdfCore,readPortableReviewAnchorsCore,updatePortableReviewPdfDecisionCore} from './portableReviewPdfCore';
+import {checkSourcePdfCore,createPortableReviewPdfCore,readPortableReviewPdfCore,readPortableReviewAnchorsCore,updatePortableReviewPdfDecisionCore} from './portableReviewPdfCore';
 
 async function main(){
   if(!parentPort)throw new Error('PDF worker requires a parent.');
@@ -8,7 +8,8 @@ async function main(){
     installPdfDecodeBudget();
     const job=workerData;
     const value=job.operation==='read'?await readPortableReviewPdfCore(job.bytes):
-      job.operation==='create'?await createPortableReviewPdfCore(job.bytes,job.manifest,job.anchors,job.rightPadding):
+      job.operation==='create'?await createPortableReviewPdfCore(job.bytes,job.manifest,job.anchors,job.rightPadding,job.embedMenuScript===true):
+      job.operation==='checkSource'?await checkSourcePdfCore(job.bytes):
       job.operation==='anchors'?await readPortableReviewAnchorsCore(job.bytes,job.ids):
       job.operation==='decision'?await updatePortableReviewPdfDecisionCore(job.bytes,job.entryId,job.decision,job.through):undefined;
     if(value===undefined)throw new Error('Unknown PDF worker operation.');

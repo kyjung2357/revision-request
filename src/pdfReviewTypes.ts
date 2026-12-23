@@ -9,11 +9,13 @@ export interface PdfReviewEntry {
 }
 export interface PdfReviewManifest {
   format: 'revision-request-pdf';
-  formatVersion: 1;
+  formatVersion: 1 | 2;
   exportId: string;
   createdAt: string;
   path: string;
   proposalIdentity: string;
+  /** v2 keeps the full identity for local navigation and fingerprints the shared subset separately. */
+  pendingIdentity?: string;
   sourceHash: string;
   request: RevisionRequest;
   entries: PdfReviewEntry[];

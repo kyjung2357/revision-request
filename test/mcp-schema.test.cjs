@@ -35,6 +35,61 @@ test('saved request schema accepts LF blocks, optional reasons, and multiline in
   assert.equal(validate(request({before: 'old', after: 'new', reason: null})).valid, false);
 });
 
+test('saved request tags allow numbering only while pending and preserve the private Undo snapshot', () => {
+  const valid = entry => validate(request({before:'old', after:'new', ...entry})).valid;
+  const tags = ['move-1', 'custom-label'];
+  assert.ok(!valid({tags}));
+  assert.ok(!valid({before:null, tags}));
+  assert.ok(!valid({after:null, tags}));
+  assert.ok(valid({tags:['add']}));
+  assert.ok(valid({before:'old\nline', tags}));
+  assert.ok(valid({after:'new\nline', tags}));
+  assert.ok(!valid({status:'accepted',tags:['move'],undoTags:['move','move-1']}));
+  assert.ok(valid({status:'accepted',after:'new\nline',tags:['move'],undoTags:['move','move-1']}));
+  assert.ok(!valid({status:'ignored', tags:['move-1']}));
+  assert.ok(!valid({status:'accepted', tags:['move-1']}));
+  assert.ok(!valid({undoTags:['move-1']}));
+  assert.ok(!valid({tags:['same','same']}));
+});
+
+test('review tag tools and tagged entries require the feature and never accept agent-supplied approval or Undo data', async t => {
+  const features = ['pending-amendments','proposal-validation','amendment-validation','multiline-blocks'];
+  const older = await connected(t, features);
+  const {client, calls} = await connected(t, [...features, 'review-tags']);
+  const tools = (await client.listTools()).tools;
+  assert.equal(tools.find(t => t.name === 'rr_list_tag_types').annotations.readOnlyHint, true);
+  assert.equal(tools.find(t => t.name === 'rr_update_tag_types').annotations.destructiveHint, true);
+  assert.match(client.getInstructions(), /move-1/);
+  const base = {path:'file.tex', expectedHash:'a'.repeat(64)};
+  const entry = {line:1, before:'alpha', after:'beta\nmore', tags:['move-1','설명-수정']};
+  const update = {requestId:'stored', revision:'b'.repeat(64)};
+  for (const [method, args] of [
+    ['list_tag_types', {}], ['update_tag_types', {add:['proof-edit'],remove:['add']}],
+    ['validate_request', {...base,request:[entry]}], ['create_request', {...base,clientRequestId:'tagged',request:[entry]}],
+    ['validate_update', {...update, tags:[{entryIndex:0,tags:[]}]}],
+    ['update_request', {...update, tags:[{entryIndex:0,tags:['move-1']}]}],
+    ['update_request', {...update, add:[entry]}], ['update_request', {...update,replace:[{...entry,entryIndex:0}]}]
+  ]) {
+    const command = {name:'rr_'+method,arguments:args};
+    assert.equal((await older.client.callTool(command)).structuredContent.error.code, 'UNSUPPORTED_FEATURE');
+    assert.notEqual((await client.callTool(command)).isError, true);
+    assert.deepEqual(calls.at(-1), {method,args});
+  }
+  assert.deepEqual(older.calls, []);
+  const count = calls.length;
+  for (const [name,args] of [
+    ['rr_validate_request',{...base,request:[{...entry,after:'beta'}]}],
+    ['rr_update_request',{...update,add:[{...entry,after:null}]}],
+    ['rr_update_request',{...update,replace:[{...entry,entryIndex:0,after:'beta'}]}],
+    ['rr_update_tag_types',{add:['move-1']}],
+    ['rr_update_tag_types',{add:['proof'],approved:true}],
+    ['rr_validate_request',{...base,request:[{...entry,undoTags:['move-1']}]}],
+    ['rr_update_request',{...update,tags:[{entryIndex:0,tags:['move-1','move-1']}]}],
+    ['rr_update_request',{...update,replace:[{...entry,entryIndex:0,tags:['add-0']}]}]
+  ]) assert.equal((await client.callTool({name,arguments:args})).structuredContent.error.code, 'INVALID_ARGUMENTS');
+  assert.equal(calls.length, count);
+});
+
 async function connected(t, features) {
   const calls = [];
   const server = createMcpServer({call: async (method, args) => {

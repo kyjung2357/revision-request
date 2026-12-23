@@ -6,7 +6,7 @@ import type {Decision} from './core';
 export {pdfReviewMenuScript} from './pdfReviewMenu';
 
 const MAX_PDF=50*1024*1024;
-type Job={operation:'read'|'create'|'anchors'|'decision';bytes:Uint8Array;manifest?:PdfReviewManifest;anchors?:PdfReviewAnchor[];rightPadding?:Record<number,number>;ids?:string[];entryId?:string;decision?:Decision;through?:boolean};
+type Job={operation:'read'|'create'|'anchors'|'decision'|'checkSource';embedMenuScript?:boolean;bytes:Uint8Array;manifest?:PdfReviewManifest;anchors?:PdfReviewAnchor[];rightPadding?:Record<number,number>;ids?:string[];entryId?:string;decision?:Decision;through?:boolean};
 let active=false;
 const waiting:(()=>void)[]=[];
 function run<T>(job:Job,signal?:AbortSignal):Promise<T>{
@@ -56,9 +56,12 @@ function run<T>(job:Job,signal?:AbortSignal):Promise<T>{
   });
 }
 /** Page-specific right padding in PDF points keeps controls clear of overfull TeX boxes. Page indices start at zero. */
-export async function createPortableReviewPdf(bytes:Uint8Array,manifest:PdfReviewManifest,anchors:PdfReviewAnchor[],rightPadding?:Record<number,number>,signal?:AbortSignal):Promise<Uint8Array>{
+export async function createPortableReviewPdf(bytes:Uint8Array,manifest:PdfReviewManifest,anchors:PdfReviewAnchor[],rightPadding?:Record<number,number>,signal?:AbortSignal,embedMenuScript=false):Promise<Uint8Array>{
   if(!Array.isArray(anchors)||anchors.length>10000||Buffer.byteLength(JSON.stringify(manifest),'utf8')>22*1024*1024)return Promise.reject(new Error('The PDF review manifest exceeds the size limit.'));
-  return run({operation:'create',bytes,manifest,anchors,rightPadding},signal);
+  return run({operation:'create',bytes,manifest,anchors,rightPadding,embedMenuScript},signal);
+}
+export async function checkSourcePdf(bytes:Uint8Array):Promise<void>{
+  await run({operation:'checkSource',bytes});
 }
 /** Reads data only: no PDF actions or scripts are executed. */
 export async function readPortableReviewPdf(bytes:Uint8Array):Promise<ImportedPdfReview>{return run({operation:'read',bytes});}

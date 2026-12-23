@@ -1,7 +1,8 @@
 import {diffArrays} from 'diff';
 import {createLatexGrouping} from './latexSnapshotGroups';
 import {isNotebookPath, validateNotebookText} from './notebookReview';
-import {parseRequestDocument, resolveRequest, sourceLines, type RevisionRequest} from './request';
+import {checkTagLimit} from './reviewTags';
+import {parseRequestDocument, parseSavedRequestDocument, resolveRequest, sourceLines, type RevisionRequest} from './request';
 import {McpBridgeError, type PendingEntry} from './mcpTypes';
 
 export interface ProposalIssue {code: string; message: string; entryIndex?: number; line?: number; actual?: string}
@@ -13,7 +14,7 @@ export function onlyKeys(args: Record<string, unknown>, keys: string[]) {
 function inputEntry(value: unknown, indexed: boolean): PendingEntry {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new McpBridgeError('INVALID_ARGUMENT', 'Each change must be an object.');
   const item = value as Record<string,unknown>;
-  onlyKeys(item, ['line','before','after','reason',...(indexed ? ['entryIndex'] : [])]);
+  onlyKeys(item, ['line','before','after','reason','tags',...(indexed ? ['entryIndex'] : [])]);
   return item as unknown as PendingEntry;
 }
 export function parseProposal(path: string, input: unknown) {
@@ -23,7 +24,7 @@ export function parseProposal(path: string, input: unknown) {
 }
 // Updates address saved array positions, never projected screen positions.
 export function pendingChanges(request: RevisionRequest, args: Record<string,unknown>): PendingEntry[] {
-  onlyKeys(args,['requestId','revision','replace','remove','add','reasons']);
+  onlyKeys(args,['requestId','revision','replace','remove','add','reasons','tags']);
   const edits = new Map<number,PendingEntry | null>();
   const list = (key: string): unknown[] => {
     const value = args[key];
@@ -42,10 +43,10 @@ export function pendingChanges(request: RevisionRequest, args: Record<string,unk
   for (const value of list('replace')) {
     const item = inputEntry(value,true);
     const prior = item.entryIndex === undefined ? undefined : request.request[item.entryIndex];
-    // Omitting a reason on a text edit keeps the existing explanation. An
-    // explicit empty string clears it, including for a reason-only update.
-    edit(item.entryIndex, item.reason === undefined && prior?.reason !== undefined
-      ? {...item, reason: prior.reason} : item);
+    // Omission keeps existing metadata. An empty string or list explicitly clears it.
+    edit(item.entryIndex, {...item,
+      ...(item.reason === undefined && prior?.reason !== undefined ? {reason: prior.reason} : {}),
+      ...(item.tags === undefined && prior?.tags !== undefined ? {tags: prior.tags} : {})});
   }
   for (const value of list('reasons')) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -58,10 +59,24 @@ export function pendingChanges(request: RevisionRequest, args: Record<string,unk
       throw new McpBridgeError('INVALID_ARGUMENT','Supply a zero-based entryIndex and a reason string.');
     }
     const prior = request.request[entryIndex];
-    edit(entryIndex, prior ? {entryIndex, line: prior.line, before: prior.before, after: prior.after, reason} : null);
+    edit(entryIndex, prior ? {entryIndex, line: prior.line, before: prior.before, after: prior.after, reason, tags: prior.tags} : null);
+  }
+  for (const value of list('tags')) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new McpBridgeError('INVALID_ARGUMENT', 'Each tag update needs entryIndex and tags.');
+    }
+    const fields = value as Record<string, unknown>;
+    onlyKeys(fields, ['entryIndex','tags']);
+    const {entryIndex, tags} = fields;
+    if (typeof entryIndex !== 'number' || !Array.isArray(tags)) {
+      throw new McpBridgeError('INVALID_ARGUMENT', 'Supply a zero-based entryIndex and a tags array. Use [] to clear tags.');
+    }
+    const prior = request.request[entryIndex];
+    edit(entryIndex, prior ? {entryIndex, line: prior.line, before: prior.before, after: prior.after,
+      reason: prior.reason, tags} : null);
   }
   const add = list('add').map(value => inputEntry(value,false));
-  if (!edits.size && !add.length) throw new McpBridgeError('INVALID_ARGUMENT','Supply add, replace, remove or reasons.');
+  if (!edits.size && !add.length) throw new McpBridgeError('INVALID_ARGUMENT','Supply add, replace, remove, reasons or tags.');
   const pending: PendingEntry[] = [];
   request.request.forEach(({status,...entry},entryIndex) => {
     if (status !== 'pending') return;
@@ -71,8 +86,13 @@ export function pendingChanges(request: RevisionRequest, args: Record<string,unk
   pending.push(...add);
   if (!pending.length) throw new McpBridgeError('NO_PENDING','Keep at least one pending entry. Only the reviewer can close this request.');
   // Parse the adjusted entries with the same strict text and size checks as creation.
-  const parsed = parseProposal(request.path,pending.map(({entryIndex,...entry})=>entry));
-  return parsed.request.map(({status,...entry},i)=>({...entry,entryIndex:pending[i]!.entryIndex}));
+  const parsed = parseSavedRequestDocument(JSON.stringify({path: request.path,
+    request: pending.map(({entryIndex, ...entry}) => ({...entry, status: 'pending'}))}));
+  return parsed.request.map(({status, ...entry}, i) => {
+    const {entryIndex} = pending[i]!;
+    checkTagLimit(entry, entryIndex ?? i, entryIndex === undefined ? undefined : request.request[entryIndex]);
+    return {...entry, entryIndex};
+  });
 }
 
 export function serializeProposal(proposal: RevisionRequest, source: string) {

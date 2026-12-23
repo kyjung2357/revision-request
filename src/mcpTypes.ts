@@ -5,7 +5,7 @@ export const BRIDGE_METHODS = [
   'capabilities', 'client_status', 'read_target', 'create_request', 'create_request_from_files', 'list_requests',
   'get_request_status', 'open_preview', 'decide', 'undo',
   'validate_request', 'get_request', 'validate_update', 'update_request', 'search_target',
-  'generate_pdf', 'get_pdf_build', 'cancel_pdf_build', 'open_pdf_review'
+  'generate_pdf', 'get_pdf_build', 'cancel_pdf_build', 'open_pdf_review', 'list_tag_types', 'update_tag_types'
 ] as const;
 export type BridgeMethod = typeof BRIDGE_METHODS[number];
 export interface McpWorkspace { uri: string; name: string }
@@ -50,7 +50,7 @@ export interface McpCapabilities {
   automaticPdfBuilds?: 'ask' | 'allowed' | 'disabled';
   workspaceUri: string;
 }
-export type PendingEntry = Omit<import('./request').RequestEntry, 'status'> & {entryIndex?: number};
+export type PendingEntry = Omit<import('./request').RequestEntry, 'status' | 'undoTags'> & {entryIndex?: number};
 export interface McpStatus {
   requestId: string;
   requestPath: string;
@@ -67,7 +67,7 @@ export interface McpStatus {
   targetHash?: string;
   hunks: { id: string; oldStart: number; newStart: number; oldLines: number; newLines: number;
     entryIndex?: number; originalLine?: number; operation?: 'insert' | 'delete' | 'replace';
-    originalLineCount?: number; proposedLineCount?: number; editedInReview?: true; hasReason?: boolean;
+    originalLineCount?: number; proposedLineCount?: number; editedInReview?: true; hasReason?: boolean; tags?: string[];
     decision: 'pending' | 'accepted' | 'ignored'; explanation?: string; conflict?: string; undoBlocked?: string }[];
 }
 export class McpBridgeError extends Error {
