@@ -2754,6 +2754,26 @@ test('MCP PDF keeps bounded logs, diagnoses the right entry and caps comparison 
   assert.deepEqual(await statuses(item), ['pending','pending']);
 });
 
+test('MCP PDF reports the original position when comparison retries are exhausted', async t => {
+  const message = 'latexdiff split a LaTeX environment or math delimiter in change 2 at source line 3.';
+  const {item, call, args, calls} = await automaticPdfFixture(t, {compile: async (input, report) => {
+    report({stage:'diffing', message:'Comparing'});
+    if (!input.recoveryAttempt) throw Error(message);
+    throw Error('No distinct safe comparison remains. ' + message);
+  }});
+  const first = await waitForPdf(call, await call('generate_pdf', args));
+  const job = await waitForPdf(call, await call('generate_pdf', {...args, retryOf:first.buildId}));
+  assert.equal(job.status, 'failed');
+  assert.deepEqual(job.diagnostic, {kind:'comparison', action:'stop', changeNumber:2, sourceLine:3, entryIndex:1});
+  assert.equal(job.canRetry, false);
+  assert.ok(job.log.includes(message));
+  assert.equal(calls.compile[0].failedComparisons, calls.compile[1].failedComparisons);
+  await assert.rejects(call('generate_pdf', {...args, retryOf:job.buildId}), {code:'PDF_RETRY_UNAVAILABLE'});
+  assert.equal(calls.compile.length, 2);
+  assert.equal(await read(item.target), item.before);
+  assert.deepEqual(await statuses(item), ['pending','pending']);
+});
+
 test('MCP PDF resumes a verified correction with fresh request identity, revision and unchanged decisions', async t => {
   const {item, call, args} = await automaticPdfFixture(t, {compile: async (input, report) => {
     report({stage:'compiling', message:'Compiling'});

@@ -54,6 +54,10 @@ export interface PdfGenerationResult {
   pdfHash?: string;
 }
 
+/** Only generated comparison diagnostics are shared between retries of one revision. */
+export type FailedComparisons = Map<string, {indices: number[]; message: string}>;
+export const comparisonExhausted = 'No distinct safe comparison remains. ';
+
 export interface LatexReviewPdfInput {
   workspaceRoot: string;
   targetPath: string; // absolute target path
@@ -64,7 +68,7 @@ export interface LatexReviewPdfInput {
   autoRecover?: boolean;
   recoveryAttempt?: number;
   recoveryEntry?: number; // original request index, not the position in pending entries
-  failedComparisons?: Map<string, number[]>; // each failed comparison and its affected request indices, scoped to one retry chain
+  failedComparisons?: FailedComparisons;
 }
 export interface CompiledReviewPdf {
   pdf: Uint8Array;

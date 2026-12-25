@@ -33,7 +33,7 @@ class Panel {
   dispose() {if (!this.disposed) {this.disposed = true; void this.closed.fire();}}
 }
 let current;
-const vscode = {Uri, commands: {executeCommand: async (...args) => current.commands.push(args)},
+const vscode = {Uri, ViewColumn: {Beside:-2}, commands: {executeCommand: async (...args) => current.commands.push(args)},
   window: {showErrorMessage(message) {current.errors.push(message);}, showWarningMessage(message) {current.warnings.push(message);}}, workspace: {
   get isTrusted() {return current.trusted;},
   getWorkspaceFolder(uri) {
@@ -137,6 +137,77 @@ test('a source PDF opens beside Preview, reuses its renderer and never accepts a
   assert.equal(opens.length, 1, 'a closed PDF stays closed after an asynchronous lookup');
 });
 
+test('source PDF reloads after a missed startup or failed delivery and keeps the newest jump', async t => {
+  const {workspace} = await setup(t);
+  const pdfPath = path.join(workspace, 'source.pdf');
+  fs.writeFileSync(pdfPath, '%PDF-source');
+  const panel = new Panel(), reveals = [], seen = [];
+  panel.visible = true;
+  panel.reveal = (...args) => reveals.push(args);
+  const previous = vscode.window.createWebviewPanel;
+  vscode.window.createWebviewPanel = () => panel;
+  const source = new SourcePdfViewer(Uri.file(root), file => fs.promises.readFile(file),
+    async input => ({pdfPath, location: {page: input.line, x: 20, y: 70}}));
+  t.after(() => {source.dispose(); vscode.window.createWebviewPanel = previous;});
+  const jump = line => source.open({line}, vscode.ViewColumn.Beside, async () => true);
+  const timer = t.mock.method(global, 'setTimeout', (callback, delay) => {
+    assert.equal(delay, 5000);
+    seen.push(callback);
+    return {};
+  });
+  await jump(1);
+  const html = panel.webview.html;
+  seen.shift()();
+  assert.notEqual(panel.webview.html, html);
+  timer.mock.restore();
+  panel.sendResult = false;
+  await panel.send({type:'ready'});
+  assert.deepEqual(panel.webview.messages.map(m => m.type), ['sourcePdf', 'sourcePdf']);
+  assert.match(current.errors[0], /PDF viewer/);
+  panel.sendResult = true;
+  await jump(2);
+  const initial = panel.webview.messages.at(-1);
+  assert.equal(initial.type, 'sourcePdf');
+  assert.equal(initial.location.page, 2);
+  assert.equal(Buffer.from(initial.base64, 'base64').toString(), '%PDF-source');
+  assert.deepEqual(reveals.at(-1), [vscode.ViewColumn.Beside, true]);
+  panel.sendResult = false;
+  await jump(3);
+  assert.equal(panel.webview.messages.at(-1).type, 'sourceLocation');
+  panel.sendResult = true;
+  await jump(4);
+  assert.equal(panel.webview.messages.at(-1).type, 'sourcePdf');
+  const sent = [];
+  panel.webview.postMessage = async m => {sent.push(m.location.page); return sent.length > 1;};
+  const earlier = jump(5);
+  await until(() => sent.length === 1);
+  await jump(6);
+  await earlier;
+  assert.deepEqual(sent, [5,6]);
+  await panel.send({type:'ready'});
+  assert.deepEqual(sent, [5,6,6]);
+});
+
+test('an already visible review PDF reuses the custom editor beside Preview across windows', async t => {
+  const {editor, panel, store, uri} = await setup(t, {ready:false});
+  panel.visible = true;
+  panel.viewColumn = 4;
+  store.state.review.manifest.proposalIdentity = A;
+  await panel.send({type:'ready'});
+  await editor.revealChange(uri, {hunkId:'change-0',entryIndex:0,requestIdentity:A}, vscode.ViewColumn.Beside);
+  assert.deepEqual(current.commands, [['vscode.openWith',uri,PDF_REVIEW_VIEW,
+    {preview:false,preserveFocus:true,viewColumn:vscode.ViewColumn.Beside}]]);
+  assert.equal(panel.webview.messages.at(-1).type, 'revealReviewChange');
+  assert.equal(store.loads.length, 1);
+  await panel.send({type:'ready'});
+  assert.deepEqual(panel.webview.messages.slice(-2).map(m=>m.type), ['pdfState','revealReviewChange']);
+  assert.equal(panel.webview.messages.at(-1).entryId, 'change-0');
+  store.state.review.manifest.exportId = 'new-document';
+  await panel.send({type:'ready'});
+  assert.equal(panel.webview.messages.at(-1).type, 'pdfState');
+  assert.deepEqual(store.saves, []);
+});
+
 test('Explorer uses the review editor for *.rr.pdf without claiming ordinary PDF files', () => {
   const {customEditors, configurationDefaults} = require('../package.json').contributes;
   const editor = customEditors.find(entry => entry.viewType === PDF_REVIEW_VIEW);
@@ -167,10 +238,99 @@ test('Preview opens the corresponding RR PDF to the right, waits for ready and r
     await editor.revealChange(uri, {...location, ...incorrect}, 4);
   }
   assert.equal(current.warnings.length, 3);
-  assert.equal(pdf.webview.messages.length, 3);
+  assert.equal(pdf.webview.messages.filter(m=>m.type==='revealReviewChange').length, 2);
+  const notices=pdf.webview.messages.filter(m=>m.type==='pdfNavigationNotice');
+  assert.equal(notices.length, 3);
+  assert.match(notices[1].notice, /earlier review/);
   assert.equal(store.loads.length, 1);
   assert.deepEqual(store.saves, []);
   assert.deepEqual(store.flushes, []);
+});
+
+test('a missing PDF viewer handshake restarts once, then reports the problem without discarding decisions', async t => {
+  const {editor, panel, uri, store, messages} = await setup(t, {ready:false});
+  panel.visible = true;
+  const timers = [];
+  t.mock.method(global, 'setTimeout', (callback, delay) => {
+    assert.equal(delay, 5000);
+    timers.push(callback);
+    return {};
+  });
+  // Simulate a newly constructed panel for which neither the HTML nor the ready event arrived.
+  panel.dispose();
+  const next = new Panel();
+  next.visible = true;
+  await editor.resolveCustomEditor({uri}, next);
+  const first = next.webview.html;
+  timers.shift()();
+  assert.notEqual(next.webview.html, first);
+  timers.shift()();
+  assert.equal(timers.length, 0);
+  assert.match(current.errors[0], /did not start/);
+  assert.equal(store.loads.length, 0);
+  await editor.revealChange(uri, {hunkId:'change-0',entryIndex:0,requestIdentity:A}, 2);
+  assert.equal(timers.length, 1);
+  store.state.review.manifest.proposalIdentity = A;
+  await next.send({type:'ready'});
+  const ready = next.webview.html;
+  timers.shift()();
+  assert.equal(next.webview.html, ready);
+  assert.deepEqual(next.webview.messages.map(m => m.type), ['pdfState','revealReviewChange']);
+  assert.deepEqual(store.saves, []);
+  assert.deepEqual(messages('pdfState'), []);
+});
+
+test('a lost initial PDF message retries the full document before revealing once', async t => {
+  const {editor, panel, uri, store} = await setup(t, {ready:false});
+  panel.visible = true;
+  store.state.review.manifest.proposalIdentity = A;
+  const location = {hunkId:'change-1',entryIndex:1,requestIdentity:A};
+  await editor.revealChange(uri, location, 2);
+  const sent = [];
+  panel.webview.postMessage = async message => {
+    sent.push(message.type);
+    if (sent.length === 1) throw new Error('View is being reattached');
+    return true;
+  };
+  await panel.send({type:'ready'});
+  assert.deepEqual(sent, ['pdfState','pdfState','revealReviewChange']);
+  assert.equal(store.loads.length, 1);
+  assert.deepEqual(current.errors, []);
+  assert.deepEqual(store.saves, []);
+});
+
+test('a failed delivery never leaves a cached empty PDF and the next jump loads again', async t => {
+  const {editor, panel, uri, store, messages} = await setup(t, {ready:false});
+  panel.visible = true;
+  store.state.review.manifest.proposalIdentity = A;
+  const location = {hunkId:'change-0',entryIndex:0,requestIdentity:A};
+  panel.sendResult = false;
+  await editor.revealChange(uri, location, 2);
+  await panel.send({type:'ready'});
+  assert.equal(messages('pdfState').length, 2);
+  assert.equal(messages('revealReviewChange').length, 0);
+  assert.match(current.errors[0], /PDF viewer/);
+  panel.sendResult = true;
+  await editor.revealChange(uri, location, 2);
+  assert.equal(store.loads.length, 2);
+  assert.deepEqual(panel.webview.messages.slice(-2).map(m=>m.type), ['pdfState','revealReviewChange']);
+  assert.deepEqual(store.saves, []);
+});
+
+test('a newer jump supersedes an undelivered reveal without moving a visible PDF', async t => {
+  const {editor, panel, uri, store} = await setup(t, {ready:false});
+  panel.visible = true;
+  store.state.review.manifest.proposalIdentity = A;
+  await panel.send({type:'ready'});
+  const sent = [];
+  panel.webview.postMessage = async message => { sent.push(message.entryId); return sent.length > 1; };
+  const first = editor.revealChange(uri, {hunkId:'change-0',entryIndex:0,requestIdentity:A}, 2);
+  await until(()=>sent.length===1);
+  await editor.revealChange(uri, {hunkId:'change-1',entryIndex:1,requestIdentity:A}, 2);
+  await first;
+  assert.deepEqual(sent, ['change-0','change-1']);
+  assert.equal(store.loads.length, 1);
+  assert.deepEqual(current.errors, []);
 });
 
 test('Go to .rr binds the clicked entry to the loaded export and adjacent request without saving', async t => {

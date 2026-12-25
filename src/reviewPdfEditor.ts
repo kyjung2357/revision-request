@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {ReviewPdfDocumentStore} from './reviewPdfDocument';
-import {createReviewPdfViewHtml} from './reviewPdfView';
+import {startPdfView, sendPdfMessage, type PdfViewSession} from './reviewPdfView';
 
 export const PDF_REVIEW_VIEW = 'revisionRequest.pdfReview';
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -13,10 +13,11 @@ type PdfWrite = {sequence: number; done: Promise<string>};
 export type PdfChangeLocation = {
   hunkId: string; entryIndex: number; requestIdentity: string; pdfColumn?: vscode.ViewColumn;
 };
-type Session = {
-  uri: vscode.Uri; panel: vscode.WebviewPanel; disposed: boolean; ready: boolean; saves: number; epoch: number;
+type Session = PdfViewSession & {
+  uri: vscode.Uri; saves: number; epoch: number;
   hash?: string; loading?: Promise<void>; timer?: ReturnType<typeof setTimeout>; loadAfterSave?: 'check' | 'reload';
   flushes: Map<string, Waiter>; lastWrite?: PdfWrite;
+  lastJump?: PdfChangeLocation;
   navigation?: {exportId: string; identity: string; indexes: Map<string, number>};
 };
 
@@ -51,15 +52,21 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
     const id = key(uri), session = this.sessions.get(id);
     this.pendingReveals.set(id, location);
     try {
-      if (!session || session.disposed) {
+      // Opening the custom editor through VS Code reuses its single tab even
+      // across windows. Moving its webview alone can leave an empty tab behind.
+      if (!session || session.disposed || viewColumn === vscode.ViewColumn.Beside) {
         await vscode.commands.executeCommand('vscode.openWith', uri, PDF_REVIEW_VIEW, {preview: false, preserveFocus: true, viewColumn});
-      } else {
+        if (!session || session.disposed || this.sessions.get(id) !== session || this.pendingReveals.get(id) !== location) return;
+      } else if (!session.panel.visible) {
         session.panel.reveal(viewColumn, true);
-        if (!session.ready) return;
-        if (!session.navigation && !session.loading) await this.load(session, true);
-        else await session.loading;
-        await this.deliverReveal(session);
       }
+      if (!session.ready) {
+        if (!session.startup) startPdfView(session, this.extensionUri);
+        return;
+      }
+      if (!session.navigation && !session.loading) await this.load(session, true);
+      else await session.loading;
+      await this.deliverReveal(session);
     } catch (error) {
       if (this.pendingReveals.get(id) === location) this.pendingReveals.delete(id);
       throw error;
@@ -69,12 +76,24 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
   private async deliverReveal(session: Session): Promise<void> {
     const id = key(session.uri), location = this.pendingReveals.get(id), target = session.navigation;
     if (!location || !target || session.disposed || this.sessions.get(id) !== session) return;
-    this.pendingReveals.delete(id);
-    if (target.identity !== location.requestIdentity || target.indexes.get(location.hunkId) !== location.entryIndex) {
-      void vscode.window.showWarningMessage('This change is missing from the saved review PDF. Generate a new PDF for the current pending changes.');
+    const current = () => this.pendingReveals.get(id) === location && session.navigation === target;
+    const mismatch = target.identity !== location.requestIdentity;
+    if (mismatch || target.indexes.get(location.hunkId) !== location.entryIndex) {
+      const notice = mismatch ? 'This PDF belongs to an earlier review. Generate a new PDF to jump to the current changes.'
+        : 'This change is missing from the saved review PDF. Generate a new PDF for the current pending changes.';
+      if (session.lastJump !== location) void vscode.window.showWarningMessage(notice);
+      await sendPdfMessage(session, {type: 'pdfNavigationNotice', exportId: target.exportId, notice}, current);
+      if (current()) {
+        session.lastJump = location;
+        this.pendingReveals.delete(id);
+      }
       return;
     }
-    await session.panel.webview.postMessage({type: 'revealReviewChange', entryId: location.hunkId, exportId: target.exportId});
+    const sent = await sendPdfMessage(session, {type: 'revealReviewChange', entryId: location.hunkId, exportId: target.exportId}, current);
+    if (sent && current()) {
+      session.lastJump = location;
+      this.pendingReveals.delete(id);
+    }
   }
 
   async openCustomDocument(uri: vscode.Uri): Promise<vscode.CustomDocument> {
@@ -97,6 +116,8 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
     const receive = panel.webview.onDidReceiveMessage(async message => {
       if (session.disposed || !message || typeof message !== 'object') return;
       if (message.type === 'ready') {
+        clearTimeout(session.startup);
+        session.startup = undefined;
         session.ready = true;
         await this.load(session, true);
       } else if (message.type === 'flushed' && typeof message.requestId === 'string') {
@@ -121,6 +142,7 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
           if (!session.disposed) void vscode.window.showErrorMessage('Could not open the .rr change. ' + errorText(error));
         }
       } else if (message.type === 'saveDecision') {
+        session.lastJump = undefined;
         const sequence = message.sequence;
         try {
           if (Object.keys(message).some(name => !['type','sequence','afterSequence','expectedPdfHash','entryId','decision','through'].includes(name)) ||
@@ -176,6 +198,7 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
     });
     const disposed = panel.onDidDispose(() => {
       session.disposed = true; receive.dispose(); disposed.dispose();
+      clearTimeout(session.startup);
       if (session.timer) clearTimeout(session.timer);
       for (const waiter of session.flushes.values()) {
         clearTimeout(waiter.timer); waiter.reject(new Error('The PDF view closed before saving finished. Reopen it before importing.'));
@@ -186,7 +209,7 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
         this.pendingReveals.delete(key(document.uri));
       }
     });
-    panel.webview.html = createReviewPdfViewHtml(panel.webview, this.extensionUri);
+    startPdfView(session, this.extensionUri);
   }
 
   private async load(session: Session, force = false): Promise<void> {
@@ -212,13 +235,24 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
         if (!force && session.hash === snapshot.review.pdfHash) return;
         session.lastWrite = undefined;
         if (force) this.writes.delete(key(session.uri));
+        const bytes = snapshot.bytes;
+        const sent = await sendPdfMessage(session, {type:'pdfState', base64:Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
+          manifest:snapshot.review.manifest, decisions:snapshot.review.decisions, pdfHash:snapshot.review.pdfHash,
+          overview:snapshot.review.overview, readOnly:!vscode.workspace.isTrusted}, () => session.epoch === epoch);
+        if (session.disposed || session.epoch !== epoch) return;
+        if (!sent) {
+          session.navigation = undefined;
+          session.hash = undefined;
+          return;
+        }
         session.hash = snapshot.review.pdfHash;
         const {exportId, proposalIdentity, entries} = snapshot.review.manifest;
+        // When a tab moves between windows the old renderer can accept a jump
+        // just before VS Code replaces it. Replay only for the same export.
+        const id = key(session.uri);
+        if (!force || session.navigation?.exportId !== exportId) session.lastJump = undefined;
+        if (session.lastJump && !this.pendingReveals.has(id)) this.pendingReveals.set(id, session.lastJump);
         session.navigation = {exportId, identity: proposalIdentity, indexes: new Map(entries.map(entry => [entry.id, entry.index]))};
-        const bytes = snapshot.bytes;
-        await session.panel.webview.postMessage({type:'pdfState', base64:Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'),
-          manifest:snapshot.review.manifest, decisions:snapshot.review.decisions, pdfHash:snapshot.review.pdfHash,
-          overview:snapshot.review.overview, readOnly:!vscode.workspace.isTrusted});
         await this.deliverReveal(session);
       } catch(error) {
         if (!session.disposed && session.epoch === epoch) {

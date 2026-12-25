@@ -350,22 +350,52 @@ function setSourceTarget({location,notice}){
  sourceTarget={location,notice};
  if(pdfReady)revealSource();
 }
-function revealSource(){
+// An older SyncTeX file can point to a different paragraph after edits.
+// Only adjust a unique match on the page already selected by SyncTeX.
+async function matchingBaseline(number,phrase){
+ const proxy=await pdfDocument.getPage(number);
+ const viewport=proxy.getViewport({scale:1});
+ if(viewport.rotation)return;
+ const {items}=await proxy.getTextContent(),rows=new Map();
+ for(const item of items){
+  if(!item.str||item.transform[1]||item.transform[2])continue;
+  const words=item.str.normalize('NFKC').match(/\p{L}{2,}/gu);
+  if(!words)continue;
+  const [,y]=viewport.convertToViewportPoint(item.transform[4],item.transform[5]);
+  const key=Math.round(y);
+  if(!rows.has(key))rows.set(key,{y,parts:[]});
+  rows.get(key).parts.push(words.join(' '));
+ }
+ const matches=[...rows.values()].filter(row=>(' '+row.parts.join(' ')+' ').includes(' '+phrase+' '));
+ if(matches.length===1&&matches[0].y>0&&matches[0].y<viewport.height)return matches[0].y;
+}
+async function revealSource(){
  if(!sourceTarget)return;
- const {location,notice}=sourceTarget;
+ const target=sourceTarget,{location,notice}=target;
  const page=Number.isInteger(location?.page)?pages[location.page-1]:null;
  const valid=page&&Number.isFinite(location.x)&&Number.isFinite(location.y);
  if(valid&&!page.ready){goPage(page.number);return;}
- sourceTarget=null;
  const inside=valid&&location.x>=0&&location.x<=page.width&&location.y>=0&&location.y<=page.height;
- sourceNotice=typeof notice==='string'&&notice?notice:inside?'':'Could not locate this line in the PDF. Check SyncTeX.';
+ let baseline=location?.y,approximate=false;
+ if(inside&&typeof location.stalePhrase==='string'){
+  let match;
+  if(location.stalePhrase){
+   try{match=await matchingBaseline(page.number,location.stalePhrase);}catch{/* Keep the original SyncTeX estimate. */}
+   if(sourceTarget!==target)return;
+  }
+  if(match===undefined)approximate=true;
+  else baseline=match;
+ }
+ sourceTarget=null;
+ sourceNotice=approximate?'The source is newer than SyncTeX. This position is approximate. Recompile the original PDF.':
+  typeof notice==='string'&&notice?notice:inside?'':'Could not locate this line in the PDF. Check SyncTeX.';
  updateStatus();
  if(sourceNotice)noticeTimer=setTimeout(()=>{sourceNotice='';updateStatus();},6000);
  if(!inside)return;
  // SyncTeX positions use PDF points measured from the top left. Percentages
  // follow the actual rounded page size and stay aligned across zoom changes.
  document.getElementById('page-number').value=String(page.number);
- const x=location.x/page.width,y=location.y/page.height;
+ const x=location.x/page.width,y=baseline/page.height;
  const box=page.node.getBoundingClientRect(),bounds=pagesNode.getBoundingClientRect();
  pagesNode.scrollBy(box.left+x*box.width-bounds.left-pagesNode.clientWidth/2,
   box.top+y*box.height-bounds.top-pagesNode.clientHeight/2);
@@ -406,13 +436,16 @@ async function load(message){
  const generation=++loadGeneration;pdfReady=false;lastError='';reloadRequired=false;closeMenu();explanation.hidden=true;
  pdfHash=message.pdfHash;readOnly=sourceMode||message.readOnly===true;
  if(sourceMode)setSourceTarget(message);
- else {reviewTarget=null;reviewMarkers=[];clearTimeout(noticeTimer);sourceNotice='';}
+ else {
+  // Bind incoming jumps to the new export before awaiting teardown of the previous PDF.
+  manifest=message.manifest;reviewTarget=null;reviewMarkers=[];clearTimeout(noticeTimer);sourceNotice='';
+ }
  clearTimeout(zoomTimer);zoomTimer=0;wheelZoom=null;widest=0;fitWarning.hidden=true;reviewFit.removeAttribute('aria-busy');
  for(const page of pages)page.task?.cancel();pages=[];rendering=0;pagesNode.replaceChildren();overview.load();updateStatus();
  try{
   await loadingTask?.destroy();if(generation!==loadGeneration)return;pdfDocument=null;
   if(!sourceMode){
-   manifest=message.manifest;if(!decisionsValid(message.decisions))throw Error('Invalid PDF review decisions.');
+   if(!decisionsValid(message.decisions))throw Error('Invalid PDF review decisions.');
    // The overview and TeX menu use the original .rr numbers. Compact PDFs
    // supply only pending fragments, in the same order as their controls.
    if(manifest.formatVersion===2){
@@ -469,9 +502,15 @@ window.addEventListener('message',event=>{
   return;
  }
  if(message.type==='pdfState'){void load(message);return;}
+ if(message.type==='pdfNavigationNotice'&&message.exportId===manifest?.exportId&&typeof message.notice==='string'){
+  reviewTarget=null;
+  pagesNode.querySelector('.source-location')?.remove();
+  clearTimeout(noticeTimer);sourceNotice=message.notice;updateStatus();
+  return;
+ }
  if(message.type==='revealReviewChange'){
   if(typeof message.entryId!=='string'||typeof message.exportId!=='string')return;
-  if(pdfReady&&message.exportId!==manifest.exportId)return;
+  if(message.exportId!==manifest?.exportId)return;
   closeMenu();explanation.hidden=true;pagesNode.querySelector('.source-location')?.remove();
   clearTimeout(noticeTimer);sourceNotice='';updateStatus();
   reviewTarget={entryId:message.entryId,exportId:message.exportId};revealReviewChange();return;

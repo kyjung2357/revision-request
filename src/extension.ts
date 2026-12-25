@@ -2824,13 +2824,33 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
                   Object.keys(message).some(key => !['type', 'filePath', 'hunkId', 'revision'].includes(key))) {
                 throw new Error(message.type === 'openPdfReview' ? 'Invalid PDF view action.' : 'Invalid original-line navigation.');
               }
-              const column = panel.viewColumn && panel.viewColumn > 0 && panel.viewColumn < vscode.ViewColumn.Nine
+              // Numeric columns span detached windows. Beside resolves in the
+              // active window, even when its last group has no right neighbor.
+              // Keep an explicit target for messages from an inactive preview.
+              const column = !panel.active && panel.viewColumn && panel.viewColumn > 0 && panel.viewColumn < vscode.ViewColumn.Nine
                 ? panel.viewColumn + 1 : vscode.ViewColumn.Beside;
               if (message.type === 'openPdfReview') {
                 const restoreFocus = panel.active;
                 await this.service.openPdfReviewChange(uri, message.filePath, message.hunkId, message.revision, column);
-                // VS Code may still activate a custom editor group despite preserveFocus.
-                if (restoreFocus && !disposed && panel.visible) panel.reveal(panel.viewColumn, false);
+                // Reattaching a detached editor can activate it twice, once
+                // when its window closes and once when its webview restarts.
+                if (restoreFocus && !disposed && panel.visible && !panel.active) {
+                  let settle: ReturnType<typeof setTimeout> | undefined;
+                  const checkFocus = () => {
+                    clearTimeout(settle);
+                    if (disposed || panel.active || !panel.visible) return;
+                    settle = setTimeout(() => {
+                      const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+                      if (!disposed && panel.visible && !panel.active && input instanceof vscode.TabInputCustom &&
+                          input.viewType === PDF_REVIEW_VIEW && input.uri.toString() === vscode.Uri.file(uri.fsPath + '.pdf').toString()) {
+                        panel.reveal(panel.viewColumn, false);
+                      }
+                    }, 40);
+                  };
+                  const watcher = panel.onDidChangeViewState(checkFocus);
+                  checkFocus();
+                  setTimeout(() => { watcher.dispose(); clearTimeout(settle); }, 650);
+                }
               } else if (message.type === 'openTargetPdf') await this.service.openTargetPdf(uri, message.filePath, message.hunkId, message.revision, column);
               else await this.service.openTargetLine(uri, message.filePath, message.hunkId, message.revision, column);
               // Navigation preserves the comparison DOM, draft selection and scroll position.

@@ -16,7 +16,7 @@ interface SourcePdfInput {
 }
 interface SourcePdfResult {
   pdfPath: string;
-  location?: {page: number; x: number; y: number};
+  location?: {page: number; x: number; y: number; stalePhrase?: string};
   notice?: string;
 }
 
@@ -72,6 +72,16 @@ async function synctexTool(workspace: string) {
   }
 }
 
+// After accepting earlier changes the saved line number can be ahead of
+// the last build. Send only a short prose prefix, never TeX commands or comments.
+function prosePrefix(input: SourcePdfInput): string {
+  const line = input.source.split(/\r\n?|\n/, input.line)[input.line - 1] ?? '';
+  const prose = line.slice(0, 512).replace(/\$[^$]+\$/g, ' ').split(/[\\%{}$]/, 1)[0];
+  const words = prose.normalize('NFKC').match(/\p{L}{2,}/gu)?.slice(0, 5) ?? [];
+  const prefix = words.join(' ');
+  return words.length >= 4 && prefix.length >= 20 && prefix.length <= 100 ? prefix : '';
+}
+
 async function locateLine(input: SourcePdfInput, pdfPath: string, auxiliary: string): Promise<SourcePdfResult> {
   const {dir, name} = path.parse(pdfPath);
   // Some SyncTeX versions delete older duplicate records. Only query an
@@ -98,6 +108,10 @@ async function locateLine(input: SourcePdfInput, pdfPath: string, auxiliary: str
   if (match) {
     const [page, x, y] = match.slice(1).map(Number);
     if (Number.isSafeInteger(page) && page > 0 && Number.isFinite(x) && Number.isFinite(y)) {
+      const [source, record] = await Promise.all([fs.stat(input.targetPath), fs.stat([...records][0])]);
+      if (source.mtimeMs > record.mtimeMs) {
+        return {pdfPath, location: {page, x, y, stalePhrase: prosePrefix(input)}};
+      }
       return {pdfPath, location: {page, x, y}};
     }
   }

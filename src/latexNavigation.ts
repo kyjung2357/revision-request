@@ -3,17 +3,17 @@ import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import type {BigIntStats} from 'node:fs';
 import {createHash} from 'node:crypto';
-import {createReviewPdfViewHtml} from './reviewPdfView';
+import {startPdfView, sendPdfMessage, type PdfViewSession} from './reviewPdfView';
 import type {locateSourcePdf} from './sourcePdfLocation';
 
 type Destination = Awaited<ReturnType<typeof locateSourcePdf>>;
-type Session = {
-  panel: vscode.WebviewPanel;
+type Session = PdfViewSession & {
   target: Destination;
   stat: BigIntStats;
   hash: string;
   pending?: Buffer;
-  ready: boolean;
+  loaded: boolean;
+  delivery: number;
 };
 
 function sameFile(a: BigIntStats, b: BigIntStats) {
@@ -56,9 +56,11 @@ export class SourcePdfViewer implements vscode.Disposable {
         session.stat = stat;
         session.hash = createHash('sha256').update(bytes).digest('hex');
         session.pending = bytes;
+        session.loaded = false;
       }
       session.panel.reveal(column, true);
       if (session.ready) await this.send(session);
+      else if (!session.startup) startPdfView(session, this.extensionUri);
       return;
     }
     if (!bytes) return;
@@ -68,41 +70,47 @@ export class SourcePdfViewer implements vscode.Disposable {
         localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'media'),
           vscode.Uri.joinPath(this.extensionUri, 'dist', 'pdfjs'), vscode.Uri.joinPath(this.extensionUri, '.codex-build', 'pdfjs')]
       });
-    const current: Session = {panel, target, stat, pending: bytes, hash: createHash('sha256').update(bytes).digest('hex'), ready: false};
+    const current: Session = {panel, target, stat, pending: bytes, hash: createHash('sha256').update(bytes).digest('hex'),
+      ready: false, disposed: false, loaded: false, delivery: 0};
     this.sessions.set(key, current);
     const listener = panel.webview.onDidReceiveMessage(async message => {
       if (message?.type !== 'ready' || this.sessions.get(key) !== current) return;
-      const version = current.stat;
-      try {
-        // A reloaded renderer needs bytes again, never a new path from the webview.
-        current.ready = false;
-        const data = current.pending ?? await this.readPdf(target.pdfPath, version);
-        if (this.sessions.get(key) !== current) return;
-        if (version === current.stat) current.pending = data;
-        current.ready = true;
-        await this.send(current);
-      } catch (error) {
-        if (this.sessions.get(key) === current) {
-          current.ready = true;
-          await panel.webview.postMessage({type: 'pdfError', error: error instanceof Error ? error.message : String(error)});
-        }
-      }
+      clearTimeout(current.startup);
+      current.startup = undefined;
+      current.ready = true;
+      current.loaded = false;
+      await this.send(current);
     });
-    panel.onDidDispose(() => { listener.dispose(); this.sessions.delete(key); });
-    panel.webview.html = createReviewPdfViewHtml(panel.webview, this.extensionUri);
+    panel.onDidDispose(() => {
+      current.disposed = true;
+      clearTimeout(current.startup);
+      listener.dispose();
+      this.sessions.delete(key);
+    });
+    startPdfView(current, this.extensionUri);
   }
 
   private async send(session: Session) {
     const {location, notice, pdfPath} = session.target;
     const detail = {location, notice, pdfHash: session.hash};
-    const data = session.pending;
-    session.pending = undefined;
-    const delivered = await session.panel.webview.postMessage(data
-      ? {type: 'sourcePdf', ...detail, filename: path.basename(pdfPath), base64: data.toString('base64')}
-      : {type: 'sourceLocation', ...detail});
-    if (!delivered && session.hash === detail.pdfHash) {
-      session.ready = false;
-      session.pending = data;
+    const delivery = ++session.delivery;
+    const current = () => !session.disposed && session.delivery === delivery;
+    try {
+      // A new or unreachable webview needs the document before it can jump.
+      // Keep pending bytes until the latest delivery succeeds.
+      const data = session.loaded ? undefined : session.pending ?? await this.readPdf(pdfPath, session.stat);
+      if (!current()) return;
+      const sent = await sendPdfMessage(session, data
+        ? {type: 'sourcePdf', ...detail, filename: path.basename(pdfPath), base64: data.toString('base64')}
+        : {type: 'sourceLocation', ...detail}, current);
+      if (!current()) return;
+      session.loaded = sent;
+      session.pending = sent ? undefined : data;
+    } catch (error) {
+      if (current()) {
+        session.loaded = false;
+        await sendPdfMessage(session, {type: 'pdfError', error: error instanceof Error ? error.message : String(error)}, current);
+      }
     }
   }
 }

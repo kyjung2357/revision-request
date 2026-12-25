@@ -424,7 +424,7 @@ export async function run(): Promise<void> {
     const hasSource = (tab: vscode.Tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === item.target.toString();
     let showedSource = false;
     const watcher = groups.onDidChangeTabs(event => { if (event.opened.some(hasSource)) showedSource = true; });
-    const go = (pdf: boolean) => api.testNavigateOriginal(item.request, item.relative, state.files[0]!.hunks[0]!.id, state.revision, right, pdf);
+    const go = (pdf: boolean) => api.testNavigateOriginal(item.request, item.relative, state.files[0]!.hunks[0]!.id, state.revision, vscode.ViewColumn.Beside, pdf);
     try {
       await go(true);
       await wait(() => preview() && side()?.activeTab?.label === pdfName);

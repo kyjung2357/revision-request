@@ -4,10 +4,11 @@ import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {readPortableReviewAnchors} from './portableReviewPdf';
-import {adaptLatexReviewMarkup, completeDisplayBody, lostMathGrouping, balancedDelimiters, deletedReviewDisplay, reviewDisplayKind, deletedReviewPassage, displayTailReplacement, isReviewInlineCommand, isReviewItemRun, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
-import {completeReviewMath, displayMathDelta, fractionArgumentDelta, inlineMathDelta, maxBlockLength} from './latexMathDelta';
+import {adaptLatexReviewMarkup, completeDisplayBody, lostMathGrouping, balancedDelimiters, deletedReviewDisplay, reviewDisplayKind, deletedReviewPassage, displayTailReplacement, intactMathAtom, isReviewInlineCommand, isReviewItemRun, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
+import {completeReviewMath, displayBodyMathDelta, displayMathDelta, fractionArgumentDelta, inlineMathDelta, maxBlockLength} from './latexMathDelta';
 import {neutralizeReviewInk, sourceOnlyChange} from './latexReviewRules';
-import type {CompiledReviewPdf, LatexReviewPdfInput, PdfReviewAnchor, PdfReviewSourceEntry, PdfCompilationProgressReporter} from './pdfReviewTypes';
+import {comparisonExhausted, type CompiledReviewPdf, type FailedComparisons, type LatexReviewPdfInput,
+  type PdfReviewAnchor, type PdfReviewSourceEntry, type PdfCompilationProgressReporter} from './pdfReviewTypes';
 
 const MAX_TEXT = 5 * 1024 * 1024;
 const MAX_FILES = 1000;
@@ -563,7 +564,7 @@ function guardMathArguments(before: string, after: string, left: ComparisonToken
   }
 }
 
-interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; displayStart?: string; displayEnd?: string; inline?: 'open' | 'close'}
+interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; displayStart?: string; displayEnd?: string; displayLabel?: string; inline?: 'open' | 'close'}
 
 // latexdiff may align a repeated phrase across a neighboring equation, treating
 // destinations as changed text. Give each boundary two extra, unique matching
@@ -580,8 +581,12 @@ function comparisonTokens(source: string, entryCount: number): ComparisonToken[]
       if (count >= entryCount * 2) throw new Error('The source contains conflicting PDF review boundaries.');
       const key = match[1];
       const marked = original + '\\RRpdfguard{' + key + '0' + match[2] + '}\\RRpdfguard{' + key + '1' + match[2] + '}';
-      const displayStart = display && key === 'anchor' && !source.slice(display.start, at).trim() ? display.name : undefined;
-      tokens.push({at, original, marked, entry: Math.floor(count++ / 2), displayStart});
+      // A literal label on the opening line is metadata, not part of the
+      // expression. Keep it live outside the guarded body on both sides.
+      const prefix = display && key === 'anchor' ? source.slice(display.start, at).trim() : undefined;
+      const displayLabel = display?.name === 'equation' && prefix && /^\\label\{[\w.:-]+\}$/.test(prefix) ? prefix : undefined;
+      const displayStart = prefix === '' || displayLabel ? display?.name : undefined;
+      tokens.push({at, original, marked, entry: Math.floor(count++ / 2), displayStart, displayLabel});
     } else if (match[3] === 'begin' || original === '\\[') {
       display = {name: match[4] ?? '[]', start: at + original.length};
     } else if (match[3] === 'end' || original === '\\]') {
@@ -731,6 +736,20 @@ function recoveryContext(source: string, groups: ContextGroup[], attempt: number
   return eligible;
 }
 
+function proseWithMath(text: string, validMath: (body: string) => boolean) {
+  return !text.includes('$$') && plainProse.test(text.replace(/\$([^$\r\n]+)\$|\\(?:[cC]ref|ref|eqref)\*?\{[\w.,: -]+\}/g,
+    (token, math) => !math || validMath(math) ? 'X' : token));
+}
+
+// A deleted paragraph can reappear inside a later list item. Matching those
+// words across changes would swallow the intervening review destinations.
+function deletedMultilineProse(text: string) {
+  if (text.length > maxBlockLength) return false;
+  const body = text.trim();
+  return body.includes('\n') && /^\p{L}/u.test(body) && !/\n[ \t]*\r?\n/.test(body) &&
+    proseWithMath(body, intactMathAtom);
+}
+
 // Never mask a partial formula, a literal, or a macro with unknown arity.
 // Complete inline math and literal references are supported on later retries.
 function recoveryLine(text: string, attempt: number) {
@@ -739,9 +758,7 @@ function recoveryLine(text: string, attempt: number) {
   if (!line) return true;
   if (!/^\p{L}/u.test(line)) return false;
   if (plainProse.test(line)) return true;
-  if (attempt < 2 || line.includes('$$')) return false;
-  return plainProse.test(line.replace(/\$([^$\r\n]+)\$|\\(?:[cC]ref|ref|eqref)\*?\{[\w.,: -]+\}/g,
-    (token, math) => !math || completeReviewMath(math) ? 'X' : token));
+  return attempt >= 2 && proseWithMath(line, completeReviewMath);
 }
 
 function recoveryDisplay(text: string) {
@@ -841,6 +858,7 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
   let oldLists: Map<string, number> | undefined, newLists: Map<string, number> | undefined;
   const numbered = new Map<string, string>();
   let retired: Set<string> | undefined;
+  let prosePositions = recovery?.old;
   for (let i = 0; i < left.length; i++) {
     const a = left[i]!, b = right[i]!, end = left[i + 1], otherEnd = right[i + 1];
     const block = a.original.startsWith('\\RRpdfanchor{') && end?.original.startsWith('\\RRpdfend{');
@@ -890,10 +908,33 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
       if (safe && block && old && content === undefined) {
         content = !next.trim() ? deletedReviewDisplay(old)
           : displayMathDelta(old, next) ?? inlineMathDelta(old, next);
+        if (content === undefined && !next.trim() && deletedMultilineProse(old) &&
+            (prosePositions ??= recoveryContext(before, [], 1)).has(a.entry)) {
+          content = markReviewDeletion(old);
+        }
+        // A deleted display can end just before the closing brace of an
+        // enclosing color group. Guard only the complete equation and leave
+        // the brace visible to latexdiff. Otherwise its label stays active
+        // inside a deleted display and can shadow the surviving equation.
+        if (content === undefined && !next && old.length <= maxBlockLength && /\\end\{equation\}\s*\}\s*$/.test(old)) {
+          const formula = old.slice(0, old.trimEnd().length - 1);
+          const removed = deletedReviewDisplay(formula);
+          if (removed) {
+            first.push({...a, original: a.original + formula, rendered: a.original + removed});
+            second.push(b);
+            continue;
+          }
+        }
         if (content === undefined && end.displayEnd && end.displayEnd === otherEnd.displayEnd) {
-          content = displayTailReplacement(old, next);
-          if (content === undefined && recovery && (!recovery.focus || recovery.focus.has(a.entry)) &&
+          // Coarse mode can otherwise align prose across the display and
+          // emit the same destinations in both a deleted and an added copy.
+          if (a.displayLabel && a.displayLabel === b.displayLabel &&
               a.displayStart === end.displayEnd && b.displayStart === end.displayEnd) {
+            content = displayBodyMathDelta(old, next);
+          }
+          content ??= displayTailReplacement(old, next);
+          if (content === undefined && recovery && (!recovery.focus || recovery.focus.has(a.entry)) &&
+              a.displayLabel === b.displayLabel && a.displayStart === end.displayEnd && b.displayStart === end.displayEnd) {
             content = displayTailReplacement(old, next, true);
           }
         }
@@ -1437,21 +1478,24 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   // A manual build owns one queue slot, consent, frozen dependency set and
   // cancellation signal. MCP submits its bounded retryOf chain separately.
   let attempt = input.recoveryAttempt ?? 0, focus = input.recoveryEntry;
-  const failed = input.failedComparisons ?? new Map<string, number[]>();
+  const failed: FailedComparisons = input.failedComparisons ?? new Map();
   let comparison: ReturnType<typeof prepareLatexdiffComparison>;
   let lastFailure: ComparisonFailure | undefined;
   let reviewTex: string;
   let allowed: Set<string> | undefined;
   for (;;) {
     signal?.throwIfAborted();
-    comparison = prepareLatexdiffComparison(marked, input.entries, attempt, focus, [...failed.values()].flat());
+    comparison = prepareLatexdiffComparison(marked, input.entries, attempt, focus, [...failed.values()].flatMap(f => f.indices));
     const fingerprint = createHash('sha256').update(comparison.before).update('\0').update(comparison.after).digest('hex');
-    if (failed.has(fingerprint)) {
+    const previous = failed.get(fingerprint);
+    if (previous) {
       build.onLog?.('[recovery ' + attempt + '] Skipped unchanged comparison inputs.');
       if (++attempt <= 3) continue;
       if (lastFailure) throw lastFailure;
-      build.report({stage: 'diffing', message: 'Checking remaining comparison options…'});
-      throw new Error('No distinct safe comparison remains. Review the failed change in the source preview.');
+      // A new MCP job has no local exception. Retain the diagnosis for this
+      // exact pair of inputs without replaying the command or guessing an ID.
+      build.report({stage: 'diffing', message: 'All remaining options repeat a failed comparison.'});
+      throw new Error(comparisonExhausted + previous.message);
     }
     if (attempt) {
       const strategy = ['plain prose and complete display bodies', 'inline mathematics and nearby changes', 'complete equations and surrounding changes'];
@@ -1470,7 +1514,8 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
       signal?.throwIfAborted();
       // Do not retry tool errors, compilation failures or missing anchors.
       if (!(error instanceof ComparisonFailure)) throw error;
-      failed.set(fingerprint, error.entryIndex === undefined ? error.related : [...error.related, error.entryIndex]);
+      const indices = error.entryIndex === undefined ? error.related : [...error.related, error.entryIndex];
+      failed.set(fingerprint, {indices, message: error.message});
       if (!input.autoRecover || input.recoveryAttempt || ++attempt > 3) throw error;
       lastFailure = error;
       focus = error.entryIndex;

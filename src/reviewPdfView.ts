@@ -4,6 +4,44 @@ import {existsSync} from 'node:fs';
 import * as path from 'node:path';
 const escape = (value: string) => value.replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]!));
 
+export type PdfViewSession = {
+  panel: vscode.WebviewPanel;
+  ready: boolean;
+  disposed: boolean;
+  startup?: ReturnType<typeof setTimeout>;
+};
+
+// A newly opened or moved editor may fail to start its webview. Only
+// rebuild the HTML before the first handshake, never over form choices.
+export function startPdfView(session: PdfViewSession, extensionUri: vscode.Uri, retry = true) {
+  if (session.disposed || session.ready) return;
+  session.panel.webview.html = createReviewPdfViewHtml(session.panel.webview, extensionUri);
+  session.startup = setTimeout(() => {
+    session.startup = undefined;
+    if (session.disposed || session.ready || !session.panel.visible) return;
+    if (retry) startPdfView(session, extensionUri, false);
+    else void vscode.window.showErrorMessage('The PDF viewer did not start. Close its tab and reopen the PDF.');
+  }, 5000);
+}
+
+// postMessage resolves to false if the view is temporarily unavailable.
+// Do not treat a failed delivery as an initialized PDF or a completed jump.
+export async function sendPdfMessage(session: PdfViewSession, message: unknown, current: () => boolean) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (session.disposed || !current()) return false;
+    try {
+      if (await session.panel.webview.postMessage(message)) return true;
+    } catch {
+      // A webview can also reject the send while being reattached.
+    }
+    if (!attempt) await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  if (!session.disposed && current()) {
+    void vscode.window.showErrorMessage('Could not reach the PDF viewer. Reopen the PDF or try the jump again.');
+  }
+  return false;
+}
+
 /** Static viewer assets only; PDF bytes and validated review data arrive by message. */
 export function createReviewPdfViewHtml(webview: vscode.Webview, extensionUri: vscode.Uri): string {
   const nonce = randomBytes(18).toString('base64url');

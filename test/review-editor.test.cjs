@@ -46,6 +46,7 @@ class Panel {
 }
 let current;
 const vscode = {
+  TabInputCustom: class {constructor(uri, viewType) {this.uri = uri; this.viewType = viewType;}},
   Uri, EventEmitter: Emitter, ViewColumn: {Active: -1, Beside: -2, Nine: 9},
   env: {clipboard: {}},
   workspace: {
@@ -66,6 +67,7 @@ const vscode = {
   },
   commands: {executeCommand: async (command,key,value) => {if(command==='setContext')current.context.set(key,value);}},
   window: {
+    get tabGroups() {return {activeTabGroup: {activeTab: {input: current.tabInput}}};},
     createWebviewPanel(_viewType, title, _column, options) {
       current.attempts++;
       if (current.failCreate) {current.failCreate = false; throw new Error('Injected create failure');}
@@ -1059,8 +1061,9 @@ for (const type of ['openTargetLine', 'openTargetPdf']) test(type + ' opens to t
   await editor.openPreview(uri);
   const panel = current.created[0], receive = [...panel.received.listeners][0];
   const message = {type, filePath: type === 'openTargetLine' ? 'inventory_report.py' : 'paper.tex', hunkId: 'pending-id', revision: 'current-revision'};
-  for (const [group, destination] of [[1, 2], [4, 5], [8, 9], [9, vscode.ViewColumn.Beside], [undefined, vscode.ViewColumn.Beside]]) {
-    panel.viewColumn = group; panel.active = group === 1;
+  const beside = vscode.ViewColumn.Beside;
+  for (const [group, active, destination] of [[1, true, beside], [2, true, beside], [4, false, 5], [8, false, 9], [9, false, beside], [undefined, false, beside]]) {
+    panel.viewColumn = group; panel.active = active;
     panel.webview.messages = [];
     await receive(message);
     assert.equal(panel.webview.messages.some(item => item.type === 'state'), false, 'navigation must not rebuild the comparison');
@@ -1499,13 +1502,25 @@ test('Open PDF review is bound to its preview and cannot open an arbitrary URI',
   panel.webview.messages = []; await receive({type: 'openPdfReview'});
   assert.deepEqual(calls, [[uri]]);
   panel.viewColumn = 3;
+  current.tabInput = new vscode.TabInputCustom(Uri.file(uri.fsPath + '.pdf'), 'revisionRequest.pdfReview');
   service.openPdfReviewChange = async (...args) => {panel.active = false; calls.push(args);};
   const change = {filePath: 'sample.tex', hunkId: 'change-2', revision: 'current'};
   panel.webview.messages = []; await receive({type:'openPdfReview', ...change});
-  assert.deepEqual(calls.pop(), [uri, change.filePath, change.hunkId, change.revision, 4]);
+  assert.deepEqual(calls.pop(), [uri, change.filePath, change.hunkId, change.revision, vscode.ViewColumn.Beside]);
+  await new Promise(resolve => setTimeout(resolve, 70));
   assert.deepEqual(panel.lastReveal, {column: 3, preserveFocus: false});
   assert.equal(panel.active, true);
   assert.equal(panel.webview.messages.some(message => message.type === 'state'), false);
+  panel.active = false;
+  panel.changed.fire({webviewPanel:panel});
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.equal(panel.active, true, 'A second activation while the PDF reattaches also restores Preview');
+  const previous = panel.reveals;
+  current.tabInput = new vscode.TabInputCustom(Uri.file(uri.fsPath + '.other.pdf'), 'revisionRequest.pdfReview');
+  await receive({type:'openPdfReview', ...change});
+  calls.pop();
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.equal(panel.reveals, previous, 'Do not pull focus back from another PDF');
   for(const extra of [{uri:'file:///outside.pdf'},{filePath:'outside.pdf'},{revision:'obsolete'}, {...change, viewColumn: 1}, {...change, entryIndex: 1}]) {
     panel.webview.messages = []; await receive({type:'openPdfReview',...extra});
     const state = panel.webview.messages.find(item=>item.type==='state');

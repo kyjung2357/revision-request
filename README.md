@@ -73,7 +73,7 @@ This creates `paper/section.tex.rr`. Run `npm run request -- --help` for more op
 ## Other functions
 
 - Click a scrollbar marker to jump to a change. Drag the divider to resize the columns.
-- **Source** or **.tex** opens the original line to the right of the preview. **.pdf** highlights that line in the compiled PDF using SyncTeX. **.rr.pdf** jumps to the change in an existing review PDF. Expand **▼** for navigation on a single visible line.
+- **Source** or **.tex** opens the original line to the right of the preview. **.pdf** highlights that line in the compiled PDF using SyncTeX. **.rr.pdf** jumps to the change in an existing review PDF. Expand **▼** for navigation on changes that fit on one or two visible lines.
 - Copy the original or proposed text with the button at the upper right of each red or green block.
 - You can [edit the original during review](docs/REVIEW_ACTIONS.md#edit-the-original-during-review). Save your work before accepting a change.
 

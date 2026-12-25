@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import {createHash, randomUUID} from 'node:crypto';
 import type {ReviewService} from './extension';
-import type {PdfGenerationResult} from './pdfReviewTypes';
+import {comparisonExhausted, type FailedComparisons, type PdfGenerationResult} from './pdfReviewTypes';
 import type {RevisionRequest} from './request';
 import {McpBridgeError, type McpStatus} from './mcpTypes';
 
@@ -11,7 +11,7 @@ export interface AutomaticPdfBuild {
   assertAllowed(): void;
   recoveryAttempt?: number;
   recoveryEntry?: number;
-  failedComparisons: Map<string, number[]>;
+  failedComparisons: FailedComparisons;
 }
 interface Job {
   buildId: string;
@@ -32,7 +32,9 @@ const permissionKey = (folder: string) => 'mcp.automaticPdf.' + createHash('sha2
 
 function diagnose(result: PdfGenerationResult) {
   const {stage, error = ''} = result;
-  const failedChange = /^(?:Compiler error in|latexdiff (?:could not preserve the review boundaries for|split a LaTeX environment or math delimiter in)) change (\d+) at source line (\d+)\./.exec(error);
+  const exhausted = stage === 'diffing' && error.startsWith(comparisonExhausted);
+  const cause = exhausted ? error.slice(comparisonExhausted.length) : error;
+  const failedChange = /^(?:Compiler error in|latexdiff (?:could not preserve the review boundaries for|split a LaTeX environment or math delimiter in)) change (\d+) at source line (\d+)\./.exec(cause);
   const generated = /\breview\.tex:(\d+)(?::|\b)/i.exec(error);
   const position = {
     ...(failedChange ? {changeNumber: Number(failedChange[1]), entryIndex: Number(failedChange[1]) - 1,
@@ -43,7 +45,7 @@ function diagnose(result: PdfGenerationResult) {
   if (/on PATH|not installed|file .+ not found|requires .+ distribution/i.test(error)) {
     return {...position, kind: 'dependency', action: 'stop'};
   }
-  if (stage === 'diffing' && error.startsWith('No distinct safe comparison remains')) {
+  if (exhausted) {
     return {...position, kind: 'comparison', action: 'stop'};
   }
   if (stage === 'diffing') {

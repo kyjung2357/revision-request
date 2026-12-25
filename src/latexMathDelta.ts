@@ -226,6 +226,13 @@ export function inlineMathDelta(before: string, after: string): string | undefin
   return pieces.join('');
 }
 
+/** Both display delimiters and the shared label stay in the source. */
+export function displayBodyMathDelta(before: string, after: string): string | undefined {
+  if (!completeReviewMath(before) || !completeReviewMath(after)) return;
+  const marked = mathDelta(before, after);
+  return marked === after ? undefined : marked;
+}
+
 export function displayMathDelta(before: string, after: string): string | undefined {
   if (before.length > maxBlockLength || after.length > maxBlockLength) return;
   const display = /^(\s*\\begin\{((?:equation|align|multline|gather)\*?|displaymath)\})([\s\S]*?)(\\end\{\2\}\s*)$/;

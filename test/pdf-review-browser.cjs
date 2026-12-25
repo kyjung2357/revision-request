@@ -261,9 +261,15 @@ async function checkPreviewJump(){
  const reveal=(id,exportId='viewer-test')=>({type:'revealReviewChange',entryId:id,exportId});
  const send=(...messages)=>cdp.eval('for(const data of '+JSON.stringify(messages)+')window.dispatchEvent(new MessageEvent("message",{data}))');
  const centered=id=>'(()=>{const b=document.querySelector('+JSON.stringify(control(id,'accepted'))+'),p=document.getElementById("pages");return b&&b.closest(".pdf-page").querySelector(".source-location")&&Math.abs(b.getBoundingClientRect().top+b.offsetHeight/2-p.getBoundingClientRect().top-p.clientHeight/2)<3})()';
- await send(await snapshot(),reveal('entry3'));
+ const other=await snapshot();
+ other.manifest.exportId='other-review';
+ await send(other,{type:'pdfNavigationNotice',exportId:'other-review',notice:'This PDF belongs to an earlier review.'});
+ await poll('document.getElementById("save-status").textContent.includes("earlier review") && !!document.querySelector(".pdf-page canvas")');
+ await send(await snapshot(),reveal('entry3'),reveal('entry2','other-review'));
  await poll(centered('entry3'));
  await capture('preview-jump');
+ await send({type:'pdfNavigationNotice',exportId:'obsolete',notice:'Stale warning'});
+ assert.ok(await cdp.eval('!document.getElementById("save-status").textContent.includes("Stale warning")'));
  await send(reveal('entry0','stale'));
  assert.ok(await cdp.eval(centered('entry3')));
  await send(reveal('entry2'));
@@ -398,6 +404,9 @@ async function checkSourcePdf(){
   line('Corollary 3.2',458,84,bold);line('If the derivative vanishes throughout an interval, then the function',458,167,italic);
   line('is constant on that interval.',477,84,italic);
   line('Proof.',518,84,italic);line('Apply Theorem 3.1 to any two distinct points of the interval.',518,125);
+  line('Since',564);line('x',564,123,italic);line('remains bounded and',564,136);line('y',564,257,italic);line('converges',564,272);
+  line('This statement is repeated twice.',595);
+  line('This statement is repeated twice.',614);
  }
  pdf.addJavaScript('inert','window.__xss=8');
  const bytes=await pdf.save(),pdfHash=createHash('sha256').update(bytes).digest('hex');
@@ -420,6 +429,18 @@ async function checkSourcePdf(){
  const first=await position();
  assert.ok(first.centered&&first.lineOnly&&Math.abs(first.y-266/792)<.001);
  await capture('source-pdf');
+ const stale=stalePhrase=>send({type:'sourceLocation',pdfHash,location:{page:4,x:84,y:387,stalePhrase}});
+ await stale('Since remains bounded and converges');await poll(atPage(4));
+ const corrected=await position();
+ assert.ok(corrected.centered&&corrected.lineOnly&&Math.abs(corrected.y-564/792)<.001);
+ for(const phrase of ['This statement is repeated twice','There is no unique match','']){
+  await stale(phrase);await poll(atPage(4));
+  assert.ok(Math.abs((await position()).y-387/792)<.001);
+  assert.ok(await cdp.eval('document.getElementById("save-status").textContent.includes("approximate")'));
+ }
+ await send({type:'sourceLocation',pdfHash,location:sourceState.location});
+ assert.ok(await cdp.eval('document.getElementById("save-status").hidden'));
+ results.push('A stale SyncTeX jump uses a unique prose row on its page and warns on duplicate, missing or empty text.');
  await click('#zoom-in');
  await cdp.eval('window.__firstSheet=document.querySelector(".pdf-page");window.__zoom=document.getElementById("zoom-value").textContent');
  await send({type:'sourceLocation',pdfHash:'0'.repeat(64),location:{page:2,x:16,y:238}});

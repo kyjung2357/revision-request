@@ -650,13 +650,12 @@
   function updateNavigationRows(scroll) {
     const doc = scroll.querySelector('.paired-document');
     if (!doc) return;
-    const oneLine = parseFloat(getComputedStyle(doc).lineHeight) + 1;
+    const twoLines = 2 * parseFloat(getComputedStyle(doc).lineHeight) + 1;
     // Measure the text independently from the controls. Read every height
     // before moving any buttons so wrapping and editing cannot cause a loop.
     const updates = [];
     for (const block of doc.querySelectorAll('.hunk-pending')) {
-      const compact = block.querySelector('.hunk-body').getBoundingClientRect().height <= oneLine &&
-        !block.querySelector('.hunk-tag + .hunk-tag');
+      const compact = block.querySelector('.hunk-body').getBoundingClientRect().height <= twoLines;
       if (compact !== !!block.querySelector('.compact-actions')) updates.push([block, compact]);
     }
     for (const [block, compact] of updates) arrangeNavigation(block, compact);
@@ -1974,6 +1973,35 @@
       next.disabled = selected.size < 2;
       next.textContent = selected.size ? 'Preview group (' + selected.size + ')' : 'Preview group';
     }
+    const tagFilters = element('div', 'group-tag-filters');
+    tagFilters.setAttribute('role', 'group');
+    tagFilters.setAttribute('aria-label', 'Filter by tag');
+    const activeTags = new Set();
+    const tags = [...new Set(pending.flatMap(hunk => hunk.tags || []))];
+    tags.sort(new Intl.Collator(undefined, {numeric:true}).compare);
+    if (tags.length && pending.some(hunk => !hunk.tags?.length)) tags.push('');
+    for (const name of tags) {
+      const label = element('label', 'group-tag group-tag-filter');
+      label.dataset.tagKind = name.replace(/-\d+$/, '');
+      const checkbox = element('input');
+      checkbox.type = 'checkbox'; checkbox.value = name;
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) activeTags.add(name); else activeTags.delete(name);
+        applyFilter();
+      });
+      label.append(checkbox, element('span', '', name || 'Untagged'));
+      tagFilters.append(label);
+    }
+    function groupHeading(hunk, label) {
+      const heading = element('span', 'group-heading');
+      heading.append(element('strong', '', label));
+      for (const name of hunk.tags || []) {
+        const badge = element('span', 'group-tag', name);
+        badge.dataset.tagKind = name.replace(/-\d+$/, '');
+        heading.append(badge);
+      }
+      return heading;
+    }
     const rows = pending.map(hunk => {
       const row = element('label', 'group-option');
       const checkbox = element('input');
@@ -1989,26 +2017,31 @@
       });
       const label = 'Line ' + hunk.oldStart + ' · ' + (hunk.operation || (!hunk.before ? 'insert' : !hunk.after ? 'delete' : 'replace'));
       const text = element('span', 'group-description');
-      text.append(element('strong', '', label + (hunk.tags?.length ? ' · ' + hunk.tags.join(', ') : '')));
+      text.append(groupHeading(hunk, label));
       if (hunk.conflict || hunk.explanation) text.append(element('span', '', hunk.conflict || hunk.explanation));
       for (const [kind,value] of [['removed',hunk.before],['added',hunk.after]]) {
         if (value) text.append(element('code', 'group-' + kind, value.trim() || '(blank line)'));
       }
       row.append(checkbox, text);
       list.append(row);
-      return row;
+      return {row, names:hunk.tags?.length ? hunk.tags : ['']};
     });
     const empty = element('p', '', 'No matching changes.');
     empty.hidden = true; list.append(empty);
-    filter.addEventListener('input', () => {
+    function applyFilter() {
       const query = filter.value.trim().toLowerCase();
-      for (const row of rows) row.hidden = !row.textContent.toLowerCase().includes(query);
-      empty.hidden = rows.some(row => !row.hidden);
-    });
+      for (const {row, names} of rows) {
+        row.hidden = (activeTags.size > 0 && !names.some(name => activeTags.has(name))) ||
+          (query !== '' && !row.textContent.toLowerCase().includes(query));
+      }
+      empty.hidden = rows.some(({row}) => !row.hidden);
+    }
+    filter.addEventListener('input', applyFilter);
     function choose() {
       title.textContent = tag ? 'Review a group · ' + tag : 'Review a group';
       description.textContent = 'Select at least two pending changes to review together.';
       filter.hidden = list.hidden = false;
+      tagFilters.hidden = !tags.length;
       preview.hidden = true; preview.replaceChildren();
       actions.replaceChildren(button('Cancel', 'button button-ghost', closeReviewDialog), next);
     }
@@ -2017,7 +2050,7 @@
       const chosen = pending.filter(hunk => selected.has(hunk.id));
       title.textContent = 'Review ' + chosen.length + ' changes together';
       description.textContent = 'Accept applies only these changes. Ignore keeps the current text.';
-      filter.hidden = list.hidden = true;
+      filter.hidden = tagFilters.hidden = list.hidden = true;
       preview.hidden = false;
       // The verified projection already includes prior decisions and saved edits.
       // An EOF insertion may own a line break omitted from the displayed proposal.
@@ -2027,7 +2060,7 @@
         result.push(file.before.slice(cursor,hunk.start), hunk.applyAfter ?? hunk.after);
         cursor = hunk.end;
         const section = element('section', 'group-change');
-        section.append(element('strong', '', 'Line ' + hunk.oldStart));
+        section.append(groupHeading(hunk, 'Line ' + hunk.oldStart));
         if (hunk.before) section.append(element('pre', 'group-removed', hunk.before));
         if (hunk.after) section.append(element('pre', 'group-added', hunk.after));
         preview.append(section);
@@ -2047,7 +2080,7 @@
         button('Accept group', 'button button-accept', () => submit('accepted'), {key:'group:accept'}));
       back.focus();
     }
-    dialog.append(title, description, filter, list, preview, actions);
+    dialog.append(title, description, filter, tagFilters, list, preview, actions);
     updateSelection(); choose(); openReviewDialog(dialog);
     if (tag) list.querySelector(':checked')?.scrollIntoView({block:'nearest'});
   }

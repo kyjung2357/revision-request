@@ -376,6 +376,12 @@ function displayGroups(text: string) {
   return groups;
 }
 
+// Preserve source macros verbatim inside one intact formula. Their arity
+// need not be known because we never split the formula into smaller edits.
+export function intactMathAtom(text: string): boolean {
+  return displayGroups(text) !== undefined;
+}
+
 // The recovery path can compare an entire display body when both delimiters
 // are outside the edit. Normalize only for validation, never for typesetting.
 export function completeDisplayBody(text: string) {
@@ -386,6 +392,13 @@ export function completeDisplayBody(text: string) {
 }
 
 export function displayTailReplacement(old: string, next: string, wholeDisplay = false): string | undefined {
+  // A cases block and its replacement can exceed the entire line when
+  // placed side by side. Keep the shared left side and equation number once.
+  if (old.length <= maxBlockLength && reviewDisplayKind(old) === 'cases' && intactMathAtom(next)) {
+    const cases = deletedCases(old);
+    if (cases) return '\\begin{array}[t]{@{}l@{}}\\displaystyle ' + cases +
+      '\\\\[4pt]\\displaystyle\\RRadd{' + next + '}\\end{array}';
+  }
   if (wholeDisplay) {
     if (!completeDisplayBody(old) || !completeDisplayBody(next)) return;
   } else {

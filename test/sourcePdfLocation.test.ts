@@ -90,5 +90,13 @@ test('real SyncTeX locates page two from an included file and a separate auxilia
     assert.equal(result.pdfPath, pdfPath);
     assert.equal(result.location?.page, 2, result.notice);
     assert.ok(result.location!.x > 0 && result.location!.y > 0);
+    assert.equal(result.location!.stalePhrase, undefined);
     assert.equal(await fs.readFile(targetPath,'utf8'), source);
+    const changed = source.replace('Text on line four.', 'Since $x_i$ remains bounded and $y_i$ converges, we conclude. % private');
+    await fs.writeFile(targetPath, changed);
+    const newer = new Date(Date.now() + 5000);
+    await fs.utimes(targetPath, newer, newer);
+    const stale = await locateSourcePdf({...item, targetPath, source:changed, line:4, outDir, auxDir, jobname});
+    assert.deepEqual(stale.location, {...result.location, stalePhrase:'Since remains bounded and converges'});
+    assert.equal(await fs.readFile(targetPath,'utf8'), changed);
   });

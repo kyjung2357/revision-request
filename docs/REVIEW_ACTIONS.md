@@ -25,7 +25,7 @@ Press **Ctrl+H** or expand the arrow beside the search box to replace text. **Ta
 
 The 15px scrollbar marks pending removals in red and additions in green. Accepted blocks fill the scrollbar width in green and ignored blocks fill it in red. Nearby decisions stack vertically so each marker still takes you to its own change. Undo restores the pending markers. Click a marker to jump to its block, or drag the thumb to scroll. In side-by-side view, drag the divider immediately left of the scrollbar to resize the columns; double-click it to restore equal widths. Both code areas keep the same wrapping width.
 
-Pending changes that fit on one visible line show **Accept**, **Ignore**, and **▼** in the left margin. Select **▼** to reveal the source, PDF, and **⋯** buttons. Longer changes show **⋯** beside **Ignore** and keep navigation visible on the second row.
+Pending changes that fit on one or two visible lines show **Accept**, **Ignore**, and **▼** in the left margin. Select **▼** to reveal the source, PDF, and **⋯** buttons. Longer changes show **⋯** beside **Ignore** and keep navigation visible on the second row.
 
 For LaTeX changes, **.rr.pdf** opens the corresponding change in the review PDF to the right. If **⋯** occupies that slot, choose **⋯ → Go to .rr.pdf**. The shortcut is disabled until a review PDF exists. A PDF generated after a decision may no longer contain that change.
 
@@ -33,7 +33,7 @@ The copy button at the upper right of a red block copies all its original lines.
 
 Use **.tex** or **.pdf** to open the original beside the preview. Both buttons stay in the same row after **Accept** or **Ignore**, including in a retained, completed review. They jump to the first line of the accepted text or the original text you kept. For a pending or ignored insertion or an accepted deletion, they use the next surviving line, or the last source line at the end of the file. The preview keeps its focus and both buttons reuse the group on its right. **.tex** centers the original line. **.pdf** opens the compiled document in a read-only viewer and briefly highlights that line using SyncTeX. It leaves the TeX editor closed and never starts a build. Other file types show **Source** and disable **.pdf**.
 
-PDF navigation needs a trusted workspace and a compiled PDF inside it. It uses the document root and the LaTeX Workshop output directory, job name, and auxiliary directory settings. For line jumps, compile the original with `-synctex=1` and make `synctex` available on PATH. If the position is unavailable, the PDF opens with a notice.
+PDF navigation needs a trusted workspace and a compiled PDF inside it. It uses the document root and the LaTeX Workshop output directory, job name, and auxiliary directory settings. For line jumps, compile the original with `-synctex=1` and make `synctex` available on PATH. If the source is newer than SyncTeX, the viewer checks for a unique text match on the indicated page. If that check fails, it marks the position as approximate until you recompile. If the position is unavailable, the PDF opens with a notice.
 
 Earlier accepted changes and tracked manual insertions and deletions are included when locating the current line. Both buttons work in either layout and while editing a proposal; they do not apply or discard the draft. Unsaved source edits must be saved or undone first; navigation is unavailable for a conflicting or unverifiable entry.
 
@@ -47,7 +47,7 @@ Plain tags such as **move**, **add** and **delete** remain visible after a decis
 
 ## Review related changes together
 
-In a text review, choose **Group…** beside the status counts. Select two or more pending changes, such as a moved list item and all its references. Filter by line, text or explanation to find related edits. Selections survive filtering. Choose **Preview group** to compare every selected change in source order. Expand **Full text after acceptance** to see the resulting document with earlier decisions and saved edits preserved.
+In a text review, choose **Group…** beside the status counts. Select two or more pending changes, such as a moved list item and all its references. Search by line, text, tag or explanation. Check one or more tags below the search box to show results matching any checked tag. **Untagged** finds changes without tags. Clear all checkboxes in the filter to show all search results. Selections survive filtering. Choose **Preview group** to compare every selected change in source order. Expand **Full text after acceptance** to see the resulting document with earlier decisions and saved edits preserved.
 
 **Accept group** applies the selection together. **Ignore group** keeps the source unchanged. Both leave unrelated decisions alone. If the review changes, reopen the chooser and check the new selection. Resolve any conflicts before including those entries.
 
@@ -119,7 +119,7 @@ An agent can [add or revise a pending explanation](MCP.md#change-only-the-explan
 
 ## Change menu
 
-Open **⋯** on a pending change to use **Accept all up to here**, **Show change explanation**, or **Keep original as comments**. For a single visible line, first expand **▼**.
+Open **⋯** on a pending change to use **Accept all up to here**, **Show change explanation**, or **Keep original as comments**. For one or two visible lines, first expand **▼**.
 
 **Accept all up to here** accepts every pending change above and including this block, following the displayed source order. Earlier accepted or ignored decisions and later pending changes stay as they are. While editing this block, the action includes its current draft. All selected changes are applied together; a conflicting pending change in this range blocks the whole action. A conflict below this block does not block it. Completing the review uses the same request-deletion question as Accept all.
 

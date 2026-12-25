@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {createPortableReviewPdf, readPortableReviewPdf, updatePortableReviewPdfDecision} from '../src/portableReviewPdf';
 import {displayRightPadding,findFastLatexdiff,generateLatexReviewPdf,prepareLatexdiffComparison,prepareReviewSources,readReviewAnchors} from '../src/latexReviewPdf';
 import {isStructureOnlyChange} from '../src/latexReviewRules';
-import type {PdfReviewSourceEntry} from '../src/pdfReviewTypes';
+import type {FailedComparisons, PdfReviewSourceEntry} from '../src/pdfReviewTypes';
 import {parseRequestDocument,resolveRequest} from '../src/request';
 import {createTrackedReview} from '../src/reviewRebase';
 
@@ -677,6 +677,117 @@ test('label, reference and prose changes retain independent PDF decisions after 
     assert.equal(await fs.readFile(targetPath,'utf8'),source);
 });
 
+function listAroundNumberedDisplay() {
+  const lead = 'Let $a$ and $b$ be the two constants chosen in the preceding construction.\nThen\n';
+  const old = '  X = \\{a+b, a-b\\}.\n';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath,enumitem}', '\\begin{document}',
+    lead.trimEnd(), '\\begin{equation} \\label{eq:pair}', old.trimEnd(), '\\end{equation}',
+    'Continue here.', '\\end{document}', ''].join('\n');
+  const begin = '\\begin{enumerate}[label=(\\alph*)]\n\\item \\label{item:pair}\n{\\color{red}For two solutions we obtain\n';
+  const tail = 'where $a$ and $b$ are the two constants chosen in the preceding construction.}\n\\end{enumerate}\n';
+  const at = source.indexOf('Continue here.');
+  const entries = [entry(source, lead, begin, 'list'),
+    {...entry(source, old, '  X = \\{a-b, a+b\\},\n', 'formula'), index: 2},
+    {id: 'tail', index: 3, start: at, end: at, before: '', after: tail}];
+  return {source, entries};
+}
+
+test('a shared equation label keeps repeated prose on opposite sides of a changed display', () => {
+  const {source, entries} = listAroundNumberedDisplay();
+  const marked = prepareReviewSources(source, entries);
+  const diff = prepareLatexdiffComparison(marked, entries);
+  const formula = (s: string) => s.split('\\RRpdfanchor{formula}')[1]!.split('\\RRpdfend{formula}')[0]!;
+  assert.equal(formula(diff.before), formula(diff.after));
+  const {text, misplaced} = diff.restore(diff.after);
+  assert.equal(misplaced, undefined);
+  assert.equal(text.match(/\\label\{eq:pair\}/g)?.length, 1);
+  assert.ok(formula(text).includes('a\\RRdelmath{+}\\,\\RRadd{-}b'));
+  assert.ok(formula(text).includes('a\\RRdelmath{-}\\,\\RRadd{+}b'));
+  assert.equal(diff.restore(diff.after.replace('\\RRpdfguard{end0formula}', '')).misplaced?.id, 'formula');
+  for (const changed of [
+    marked.after.replace('eq:pair', 'eq:other'),
+    marked.after.replace('eq:pair}', 'eq:pair} x+'),
+    marked.after.replace(entries[1].after, '\\frac{a}\n'),
+    marked.after.replace(entries[1].after, '\\unknown{a}\n'),
+  ]) {
+    const unsafe = prepareLatexdiffComparison({...marked, after: changed}, entries);
+    assert.notEqual(formula(unsafe.before), formula(unsafe.after));
+  }
+});
+
+test('deleted multiline prose stays separate from a later item with repeated words', async () => {
+  const paragraph = 'Take $x^{\\kind}$ as in \\eqref{eq:start} and choose two distinct points.\n' +
+    'The construction gives the same value at both points.\n';
+  const display = '\\begin{equation}y=2\\end{equation}\n';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\newcommand{\\kind}{k}', '\\begin{document}',
+    '\\begin{equation}\\label{eq:start}x=1\\end{equation}', paragraph.trimEnd(), display.trimEnd(),
+    'Next step.', '\\end{document}', ''].join('\n');
+  const changes = [entry(source, paragraph, '', 'prose'), {...entry(source, display, '', 'display'), index: 1},
+    {...entry(source, 'Next step.', '\\begin{enumerate}\n\\item ' + paragraph + '\\end{enumerate}', 'list'), index: 2}];
+  const diff = prepareLatexdiffComparison(prepareReviewSources(source, changes), changes);
+  assert.ok(!diff.before.includes(paragraph));
+  assert.ok(diff.after.includes(paragraph));
+  const restored = diff.restore(diff.after);
+  assert.equal(restored.misplaced, undefined);
+  assert.ok(restored.text.includes('\\RRpdfanchor{prose}\\DIFdel{' + paragraph + '}\\RRpdfend{prose}'));
+  assert.equal(restored.text.split(paragraph).length, 3);
+  assert.equal(diff.restore(diff.after.replace('\\RRpdfguard{end0prose}', '')).misplaced?.id, 'prose');
+  if (process.env.RR_TEST_LATEX === '1') {
+    const output = await checkCompiledFixture(source, changes);
+    const body = (await fs.readFile(path.join(output, 'review.tex'), 'utf8')).split('\\begin{document}')[1]!;
+    assert.match(body, /\\RRpdfanchor\{prose\}[\s\S]*x\^\{\\kind\}[\s\S]*\\RRpdfend\{prose\}/);
+    assert.match(body, /\\RRpdfanchor\{list\}[\s\S]*\\item[\s\S]*x\^\{\\kind\}[\s\S]*\\RRpdfend\{list\}/);
+  }
+});
+
+test('multiline deletion guards reject unsafe prose and incomplete formulas', () => {
+  for (const part of ['a $x', 'a $\\frac{x}$', 'a $\\left(x$', 'a $$x$$', 'a $x\\label{a}$', 'a % note',
+    'a \\verb|x|', 'a\n', 'a \\unknown{x}']) {
+    const old = 'Let ' + part + '\ncontinue here.\n';
+    const source = article.replace('Old paragraph has an old phrase.\n', () => old);
+    const changes = [entry(source, old, '')];
+    const diff = prepareLatexdiffComparison(prepareReviewSources(source, changes), changes);
+    assert.ok(diff.before.includes(old), part);
+  }
+});
+
+test('a trailing group close stays outside a deleted equation and its live label', async () => {
+  const removed = '\\begin{equation}\\label{eq:kept}\n\\begin{aligned}x&=1\\\\y&=2\\end{aligned}\n\\end{equation}}\n';
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+    '{\\color{red}Old introduction.', removed.trimEnd(), '\\begin{equation}\\label{eq:kept}z=3\\end{equation}',
+    'See \\eqref{eq:kept}.', '\\end{document}', ''].join('\n');
+  const changes = [entry(source, '{\\color{red}Old introduction.\n', 'New introduction.\n', 'intro'),
+    {...entry(source, removed, '', 'obsolete'), index: 1}];
+  const diff = prepareLatexdiffComparison(prepareReviewSources(source, changes), changes);
+  assert.match(diff.before, /\\RRpdfguard\{anchor1obsolete\}\}\s*\\RRpdfend\{obsolete\}/);
+  for (const input of [diff.before, diff.after]) {
+    const restored = diff.restore(input);
+    assert.equal(restored.misplaced, undefined);
+    assert.equal(restored.text.match(/\\label\{eq:kept\}/g)?.length, 1);
+    assert.match(restored.text, /\\begin\{displaymath\}[\s\S]*\\begin\{aligned\}x&=1/);
+  }
+  if (process.env.RR_TEST_LATEX === '1') {
+    const output = await checkCompiledFixture(source, changes);
+    const aux = await fs.readFile(path.join(output, 'review.aux'), 'utf8');
+    assert.equal(aux.match(/\\newlabel\{eq:kept\}/g)?.length, 1);
+    assert.match(aux, /\\newlabel\{eq:kept\}\{\{1\}/);
+  }
+});
+
+test('real PDF keeps the list, labeled display and following insertion independently reviewable',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const {source, entries} = listAroundNumberedDisplay();
+    const output = await checkCompiledFixture(source, entries);
+    const tex = await fs.readFile(path.join(output, 'review.tex'), 'utf8');
+    const body = tex.slice(tex.indexOf('\\begin{document}'));
+    assert.doesNotMatch(body, /\\RRpdfguard/);
+    assert.deepEqual([...body.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m=>m[1]+':'+m[2]),
+      entries.flatMap(e=>['anchor:'+e.id,'end:'+e.id]));
+    assert.match(body, /\\begin\{enumerate\}[\s\S]*\\item[\s\S]*\\label\{eq:pair\}[\s\S]*\\end\{enumerate\}/);
+    assert.equal(body.match(/\\label\{eq:pair\}/g)?.length, 1);
+    assert.match(body, /\\RRdelmath\{\+\}\\,\\RRadd\{-\}/);
+  });
+
 test('real PDF preserves deleted cases rows and unbraced accents in a replacement alignment',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
   const entries = [entry(displayPaper, oldCases, newAtom, 'cases'),
@@ -684,6 +795,7 @@ test('real PDF preserves deleted cases rows and unbraced accents in a replacemen
   const output = await checkCompiledFixture(displayPaper, entries);
   const tex = (await fs.readFile(path.join(output, 'review.tex'), 'utf8')).replace(/\r\n/g, '\n');
   const region = tex.split('\\RRpdfanchor{cases}')[1]!.split('\\RRpdfend{cases}')[0]!;
+  assert.match(region, /\\begin\{array\}[\s\S]*\\end\{cases\}[\s\S]*\\\\\[4pt\]\\displaystyle\\RRadd[\s\S]*\\end\{array\}/);
   assert.equal(region.match(/\\DIFdel\{/g)?.length, 6);
   assert.ok(region.replace(/\\DIFdel\{([^{}]*)\}/g, '$1').includes(oldCases));
   assert.ok(region.includes('\\RRadd{' + newAtom + '}'));
@@ -1992,7 +2104,7 @@ test('manual comparison recovery distinguishes missing diff, a split formula and
     if (!args.includes('--version')) require('fs').writeFileSync(path.join(String(options.cwd), 'review.pdf'), pdf);
     return spawn(process.execPath, ['--version'], options);
   }) as typeof proc.spawn);
-  const failedComparisons = new Map<string, number[]>();
+  const failedComparisons: FailedComparisons = new Map();
   const build = (name: string) => generateLatexReviewPdf({...input, autoRecover: true, failedComparisons,
     outputDirectory: input.outputDirectory + name}, undefined, undefined, text => log.push(text));
   assert.deepEqual((await build('ok')).anchors.map(a => a.entryId), [id]);
@@ -2007,7 +2119,8 @@ test('manual comparison recovery distinguishes missing diff, a split formula and
   await assert.rejects(fs.access(path.join(input.outputDirectory + 'broken','review.pdf')), {code:'ENOENT'});
   assert.equal(failedComparisons.size, 3);
   await assert.rejects(generateLatexReviewPdf({...input, failedComparisons, recoveryEntry:0, recoveryAttempt:1,
-    outputDirectory: input.outputDirectory + 'retry'}), /No distinct safe comparison/);
+    outputDirectory: input.outputDirectory + 'retry'}),
+    /No distinct safe comparison remains\. latexdiff could not preserve the review boundaries for change 1 at source line 4\./);
   assert.equal(modes.length, 5, 'MCP must not rerun a comparison known to have failed validation');
   assert.equal(await fs.readFile(input.targetPath, 'utf8'), input.source);
 });
