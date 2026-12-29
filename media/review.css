@@ -372,13 +372,16 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 }
 
 .completion-overlay { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(0, 0, 0, .3); }
-.completion-dialog { width: min(510px, 100%); padding: 14px 16px 16px; border: 1px solid var(--vscode-editorWidget-border, var(--rr-border)); border-radius: 5px; background: var(--vscode-editorWidget-background, var(--rr-panel)); box-shadow: 0 6px 24px var(--vscode-widget-shadow, rgba(0,0,0,.4)); }
+.completion-dialog { width: min(510px, 100%); max-height: 100%; overflow: auto; padding: 14px 16px 16px; border: 1px solid var(--vscode-editorWidget-border, var(--rr-border)); border-radius: 5px; background: var(--vscode-editorWidget-background, var(--rr-panel)); box-shadow: 0 6px 24px var(--vscode-widget-shadow, rgba(0,0,0,.4)); }
 .completion-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .completion-heading h2 { font-size: 14px; font-weight: 600; }
 .completion-request-name { margin-top: 5px; color: var(--rr-muted); overflow-wrap: anywhere; }
 .completion-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 20px; }
-.completion-remember { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; cursor: pointer; }
-.completion-remember input { margin: 0; accent-color: var(--rr-focus); }
+.completion-delete-pdf, .completion-remember { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; cursor: pointer; }
+.completion-delete-pdf input, .completion-remember input { flex: none; margin: 0; accent-color: var(--rr-focus); }
+.completion-delete-pdf { width: fit-content; max-width: 100%; margin-top: 14px; font-size: 12px; overflow-wrap: anywhere; }
+.completion-delete-pdf bdi { font-weight: 600; }
+.completion-delete-pdf + .completion-footer { margin-top: 8px; }
 .completion-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 .completion-actions .button { min-width: 52px; }
 .completion-error { color: var(--vscode-errorForeground, #f48771); font-size: 11px; overflow-wrap: anywhere; margin-top: 10px; }

@@ -532,6 +532,103 @@ for (const decision of ['accepted', 'ignored']) for (const deleteRequest of [fal
   });
 }
 
+async function completedWithPdf(kind = 'file') {
+  const item = await fixture('old\n', [{line:1, before:'old', after:'new', status:'pending'}], true, 'tex');
+  const {api} = service();
+  const pdf = Uri.file(item.request.fsPath + '.pdf');
+  if (kind === 'file' || kind === 'large') await fs.writeFile(pdf.fsPath, '%PDF-companion');
+  if (kind === 'large') await fs.truncate(pdf.fsPath, 50 * 1024 * 1024 + 1);
+  if (kind === 'linked') {
+    const other = path.join(path.dirname(pdf.fsPath), 'other.pdf');
+    await fs.writeFile(other, '%PDF-linked');
+    await fs.link(other, pdf.fsPath);
+  }
+  const state = await ready(api,item);
+  const {completionPrompt: prompt} = await api.decide(item.request, item.relative, undefined, 'ignored', state.revision);
+  const finish = (yes, deletePdf) => api.resolveCompletion(item.request, prompt.completionId, prompt.revision, yes, false, deletePdf);
+  return {item, api, pdf, prompt, finish};
+}
+
+test('completion offers only an existing independent companion and cannot trash a later file or a hard link', async () => {
+  for (const kind of ['absent', 'linked']) {
+    const {item,pdf,prompt,finish} = await completedWithPdf(kind);
+    assert.equal(prompt.pdfName, undefined);
+    if (kind === 'absent') await fs.writeFile(pdf.fsPath, '%PDF-later');
+    await assert.rejects(finish(true,true), /No review PDF was offered/);
+    assert.deepEqual(await statuses(item), ['ignored']);
+    await finish(true);
+    assert.equal(await read(pdf), kind === 'absent' ? '%PDF-later' : '%PDF-linked');
+  }
+});
+
+test('completion can offer a large companion without importing it', async () => {
+  const {prompt, pdf, finish} = await completedWithPdf('large');
+  assert.equal(prompt.pdfName, path.basename(pdf.fsPath));
+  await finish(true,true);
+  await assert.rejects(fs.stat(pdf.fsPath), {code:'ENOENT'});
+});
+
+test('only explicit Yes with deletePdf trashes the companion, never the original or its compiled PDF', async t => {
+  const trash = [], original = vscode.workspace.fs.delete;
+  t.mock.method(vscode.workspace.fs, 'delete', async (uri, options) => {
+    assert.deepEqual(options, {recursive:false, useTrash:true});
+    trash.push(uri.fsPath);
+    await original(uri, options);
+  });
+  for (const [yes, deletePdf] of [[false,true], [true,undefined], [true,true]]) {
+    const {item,api,pdf,prompt,finish} = await completedWithPdf();
+    assert.equal(prompt.pdfName,'source.tex.rr.pdf');
+    assert.deepEqual(Object.keys(prompt).sort(),['completionId','pdfName','requestName','revision']);
+    const compiled = Uri.file(item.target.fsPath.replace(/\.tex$/, '.pdf'));
+    await fs.writeFile(compiled.fsPath, '%PDF-original');
+    const flushed = [];
+    api.setPdfReviewFlush(async uri => {flushed.push(uri.fsPath);});
+    await assert.rejects(finish(true, 'true'), /Invalid completed-request choice/);
+    assert.deepEqual(await finish(yes,deletePdf),{deleted:yes});
+    assert.deepEqual(flushed,yes && deletePdf ? [pdf.fsPath] : []);
+    assert.deepEqual(trash.splice(0),yes ? [item.request.fsPath,...(deletePdf ? [pdf.fsPath] : [])] : []);
+    if (!yes || !deletePdf) assert.equal(await read(pdf),'%PDF-companion');
+    assert.equal(await read(compiled),'%PDF-original');
+    assert.equal(await read(item.target),item.before);
+  }
+});
+
+test('checked PDF cleanup rechecks pending saves, dirty editors, file replacement and request deletion failures', async t => {
+  const {item,api,pdf,finish} = await completedWithPdf();
+  api.setPdfReviewFlush(async () => {throw new Error('PDF save failed');});
+  await assert.rejects(finish(true,true), /PDF save failed/);
+  api.setPdfReviewFlush(async () => {});
+  const dirty = await vscode.workspace.openTextDocument(pdf);
+  dirty.isDirty = true;
+  try {await assert.rejects(finish(true,true), /unsaved edits/);}
+  finally {dirty.isDirty = false;}
+  const refuse = t.mock.method(vscode.workspace.fs, 'delete', async () => {throw new Error('Cannot trash request');});
+  await assert.rejects(finish(true,true), /Cannot trash request/);
+  refuse.mock.restore();
+  assert.equal(await read(pdf), '%PDF-companion');
+  api.setPdfReviewFlush(async () => fs.writeFile(pdf.fsPath,'%PDF-replacement'));
+  await assert.rejects(finish(true,true), /PDF changed/);
+  assert.deepEqual(await statuses(item),['ignored']);
+  await finish(true,false);
+  assert.equal(await read(pdf),'%PDF-replacement');
+});
+
+test('a PDF replaced while trashing the request survives and triggers a partial cleanup warning', async t => {
+  const {item,api,pdf,finish} = await completedWithPdf();
+  const original = vscode.workspace.fs.delete, warnings = [], receipts = [];
+  api.setCompletionRecorder(async (_uri, cleanup) => {receipts.push(cleanup);});
+  t.mock.method(vscode.window, 'showWarningMessage', message => warnings.push(message));
+  t.mock.method(vscode.workspace.fs, 'delete', async (uri, options) => {
+    assert.equal(uri.fsPath,item.request.fsPath);
+    await original(uri,options);
+    await fs.writeFile(pdf.fsPath, '%PDF-new-version');
+  });
+  assert.deepEqual(await finish(true,true), {deleted:true});
+  assert.deepEqual(receipts,['deleted']);
+  assert.match(warnings[0], /review PDF could not be deleted/);
+  assert.equal(await read(pdf),'%PDF-new-version');
+});
+
 test('individual completion waits for the last pending entry and Undo invalidates its prompt without prompting', async () => {
   const item = await fixture(), {api} = service(), receipts = [];
   api.setCompletionRecorder(async (_uri, cleanup) => {receipts.push(cleanup);});
@@ -2438,7 +2535,7 @@ test('resolved TeX and PDF links follow the saved ranges through closure, reload
   await assertReviewNavigation(api, item, state, [3,5,7,8,8]);
 });
 
-test('resolved navigation handles appended lines and empty anchors at EOF without exposing Undo tags', async () => {
+test('resolved navigation retains numbered tags for appended lines and empty anchors at EOF', async () => {
   for (const [before, line, remove, decision, expected] of [
     ['first\nlast\n', 3, null, 'accepted', 3], ['first\nlast', 3, null, 'accepted', 3],
     ['\uFEFFfirst\r\nlast', 3, null, 'accepted', 3], ['first\nlast', 3, null, 'ignored', 2],
@@ -2449,11 +2546,12 @@ test('resolved navigation handles appended lines and empty anchors at EOF withou
       status:'pending', tags:['move-1']}], true, 'tex');
     const {api} = service();
     const initial = await ready(api, item);
-    assert.equal(initial.files[0].reserveTagColumn, undefined);
+    assert.deepEqual(initial.files[0].hunks[0].tags, ['move-1']);
+    assert.equal(initial.files[0].hunks[0].displayTags, undefined);
     await api.decide(item.request, item.relative, initial.files[0].hunks[0].id, decision, initial.revision);
     const state = await ready(api, item);
     assert.equal(state.closed, true);
-    assert.equal(state.files[0].reserveTagColumn, true);
+    assert.deepEqual(state.files[0].hunks[0].displayTags, ['move-1']);
     assert.equal(state.files[0].hunks[0].tags, undefined);
     assert.ok(!JSON.stringify(state).includes('undoTags'));
     await assertReviewNavigation(api, item, state, [expected]);
@@ -3603,6 +3701,7 @@ test('MCP returns fresh numbers across pages and links the exact pending entries
   assert.equal(live.entries[1].reason,'Relocate');
   assert.deepEqual(live.hunks.map(h=>h.tags),[undefined,['move-2'],['move-2']]);
   assert.equal(JSON.stringify(live).includes('undoTags'),false);
+  assert.equal(JSON.stringify(live).includes('displayTags'),false);
   await api.undo(request,relative,first.files[0].hunks[0].id,live.revision);
   const restored = await ready(api,{request});
   assert.deepEqual(restored.files[0].hunks.map(h=>h.tags),[['move-1'],['move-2'],['move-2']]);
@@ -3643,12 +3742,14 @@ test('Tags follow a move pair through partial decisions, reload, Group, Undo and
   let state = await ready(first.api, item);
   const ids = state.files[0].hunks.map(h => h.id);
   const tags = () => state.files[0].hunks.map(h => h.tags);
+  const visibleTags = () => state.files[0].hunks.map(h => h.displayTags ?? h.tags);
   const original = [['delete','move-1'], ['add-1'], ['move-1','add']];
   assert.deepEqual(tags(), original);
   await first.api.decide(item.request, item.relative, ids[0], 'ignored', state.revision);
   const {api} = service(first.state);
   state = await ready(api, item);
   assert.deepEqual(tags(), [['delete'], ['add-1'], ['move-1','add']]);
+  assert.deepEqual(visibleTags(), original);
   assert.ok(!JSON.stringify(state).includes('undoTags'));
   await api.undo(item.request, item.relative, ids[0], state.revision);
   state = await ready(api, item);
@@ -3658,6 +3759,7 @@ test('Tags follow a move pair through partial decisions, reload, Group, Undo and
   state = await ready(api, item);
   assert.equal(await read(item.target), 'B\nC\nA\n');
   assert.deepEqual(tags(), [['delete'], ['add-1'], ['add']]);
+  assert.deepEqual(visibleTags(), original);
   const group = state.lastGroup.id;
   const body = {line:2, before:'B', after:'BB', entryIndex:2, tags:['add-2']};
   await api.amendPending(item.request, item.relative, state.revision, [body]);
@@ -3735,6 +3837,7 @@ test('Review PDF keeps tags and undo history local and applies decisions to the 
   await item.api.applyPdfReview(item.request, state.revision, state.pdfReview.pdfHash);
   state = await ready(item.api,item);
   assert.deepEqual(state.files[0].hunks.map(h=>h.tags),[['delete'],undefined]);
+  assert.deepEqual(state.files[0].hunks.map(h=>h.displayTags),[['delete','move-4'],['move-4']]);
   await item.api.undoFile(item.request,item.relative,state.revision);
   state = await ready(item.api,item);
   assert.deepEqual(state.files[0].hunks.map(h=>h.tags),[['delete','move-4'],['move-4']]);

@@ -43,7 +43,7 @@ A tag on the left of a change links entries with the same name in this preview. 
 
 In a text review, right-click the tag and choose **Select all with this tag**. The [Group dialog](#review-related-changes-together) opens with matching pending changes selected. Check the selection before deciding. **move-1** and **move-2** stay separate. You can still review entries individually.
 
-Plain tags such as **move**, **add** and **delete** remain visible after a decision. **Accept** and **Ignore** remove numbered tags from the selected changes only. **Undo** restores them, even after reopening a retained request. **Clean** removes the resolved entries and their undo history. Tags stay in the `.rr` file, outside the original and the exported review PDF.
+All tags, including **move-1**, stay visible on the left after **Accept** or **Ignore** and when you reopen a retained request. Click a tag to navigate between pending and reviewed changes. Group selection includes only pending changes. **Undo** restores the change and its numbered tags to the active list. **Clean** removes the resolved entries and their undo history. Tags stay in the `.rr` file, outside the original and the exported review PDF.
 
 ## Review related changes together
 
@@ -110,6 +110,8 @@ On a completed or empty text request, select **Start new review** and confirm. R
 Accepted or ignored entries must first be returned to pending with **Undo** before editing. Accepting text restored to the original removes that proposal entry without changing the original.
 
 By default, **Accept** or **Ignore** that finishes the last pending change asks **Delete this .rr file?**. This also applies to edited proposals, Quick Review, and **Accept all / Ignore all**. Opening a completed or empty request, Undo, and failed decisions do not trigger this question. See [completion settings](SETTINGS.md) to remember a choice or skip the question.
+
+If the request has a companion `.rr.pdf`, check **Also delete** and choose **Yes** to send both files to the Recycle Bin or Trash. The box starts unchecked each time. **Remember my choice** applies only to the `.rr` file. Automatic cleanup keeps the PDF. The original source and its compiled PDF stay in place.
 
 ## Read a change explanation
 

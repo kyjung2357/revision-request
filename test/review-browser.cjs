@@ -3369,10 +3369,12 @@ async function runOriginalLineTests(width) {
       await freshOpeningFixture(width,unified,data);
       await expandNavigation('insert');
       const pending=await Promise.all(file.hunks.map(h=>originalLineSnapshot(h.id)));
-      data.closed=true; data.revision='retained'; file.reserveTagColumn=true;
+      data.closed=true; data.revision='retained';
+      file.hunks[0].displayTags=file.hunks[0].tags;
       delete file.hunks[0].tags;
       for (const hunk of file.hunks) hunk.decision=['shrink','insert'].includes(hunk.id)?'ignored':'accepted';
       await cdp.evaluate('window.__setReview('+JSON.stringify(data)+');window.__messages=[]');await settle();
+      assert.ok(await cdp.evaluate('!!document.querySelector(".has-tags .hunk-accepted .action-gutter [data-review-tag=move-1]")'));
       for (const [index,hunk] of file.hunks.entries()) {
         const view=await originalLineSnapshot(hunk.id);
         assertNavigationStays(pending[index],view);
@@ -3471,11 +3473,11 @@ async function completionSnapshot() {
       rect:{x:box.x,y:box.y,right:box.right,bottom:box.bottom},label:{x:label.x,right:label.right},actions:{x:actions.x,right:actions.right}};
   })()`);
 }
-async function showCompletion(id, width) {
+async function showCompletion(id, width, pdfName) {
   await resetFixture(width);
   await cdp.evaluate("(() => { const next=structuredClone(window.__review); for(const hunk of next.files[0].hunks)hunk.decision='ignored'; window.__setReview(next); })()");
   await settle();
-  const message={type:'completionPrompt',completionId:id,revision:fixture.revision,requestName:fixture.requestName};
+  const message={type:'completionPrompt',completionId:id,revision:fixture.revision,requestName:fixture.requestName,pdfName};
   await cdp.evaluate('window.dispatchEvent(new MessageEvent("message",{data:'+JSON.stringify(message)+'}))'); await settle();
   return message;
 }
@@ -3493,6 +3495,7 @@ async function runCompletionTests(width) {
     assert.equal(snapshot.role,'dialog'); assert.equal(snapshot.modal,'true'); assert.equal(snapshot.checked,false);
     assert.equal(snapshot.focusWithin,true); assert.equal(snapshot.focusedKey,'completion:no','The initial keyboard action keeps the request');
     assert.ok(snapshot.text.includes('Remember my choice'));
+    assert.equal(await cdp.evaluate('document.querySelector(".completion-delete-pdf") === null'),true);
     assert.ok(snapshot.rect.x>=0&&snapshot.rect.right<=width&&snapshot.rect.y>=0&&snapshot.rect.bottom<=850,'Completion prompt fits the viewport');
     assert.ok(snapshot.label.right<=snapshot.actions.x+1,'Remember checkbox stays to the left of Yes/No');
     await screenshot('comparison-'+width+'-completion-prompt');
@@ -3513,6 +3516,33 @@ async function runCompletionTests(width) {
     assert.equal(await completionSnapshot(),null);
     await cdp.evaluate("window.__setReview(structuredClone(window.__review))"); await settle();
     assert.equal(await completionSnapshot(),null,'A state refresh after No cannot reopen the prompt');
+    await resetFixture(width);
+  });
+  await runTest(width + 'px: companion PDF deletion requires a fresh opt-in and Yes', async () => {
+    const pdfName=fixture.requestName+'.pdf';
+    const click=key=>clickReviewSurface('[data-focus-key="completion:'+key+'"]');
+    for (const action of ['both','request','both-once','no','close','escape']) {
+      const prompt=await showCompletion('pdf-'+action+'-'+width,width,pdfName);
+      const snapshot=await completionSnapshot();
+      assert.equal(snapshot.focusedKey,'completion:no');
+      assert.ok(snapshot.text.includes('Also delete '+pdfName));
+      assert.ok(snapshot.text.includes('Remember only my .rr choice'));
+      assert.ok(await cdp.evaluate('!document.querySelector(".completion-delete-pdf input").checked'));
+      assert.ok(await cdp.evaluate('document.querySelector(".completion-dialog").scrollWidth<=document.querySelector(".completion-dialog").clientWidth'));
+      if (action==='both') await screenshot('comparison-'+width+'-completion-pdf');
+      if (action!=='request') await click('pdf');
+      if (action!=='both-once') await click('remember');
+      await cdp.evaluate('window.__setReview(structuredClone(window.__review))'); await settle();
+      assert.equal(await cdp.evaluate('document.querySelector(".completion-delete-pdf input").checked'),action!=='request');
+      const both=action==='both'||action==='both-once', yes=both||action==='request';
+      if (action==='escape') await quickKey('Escape');
+      else await click(yes?'yes':action);
+      const sent=await cdp.evaluate('window.__messages.filter(m=>m.type==="resolveCompletion")');
+      assert.deepEqual(sent,[{type:'resolveCompletion',completionId:prompt.completionId,revision:prompt.revision,
+        deleteRequest:yes,rememberChoice:['both','request','no'].includes(action),...(both?{deletePdf:true}:{})}]);
+      assert.ok(await cdp.evaluate('document.querySelector(".completion-delete-pdf input").disabled'));
+      await completionAck(prompt,{success:true});
+    }
     await resetFixture(width);
   });
   await runTest(width + 'px: completion Yes is revision-bound and dismissing the dialog does not remember a delete choice', async () => {
@@ -5150,7 +5180,7 @@ async function runTagTests(width) {
   for (const unified of [false,true]) {
     const mode = unified ? 'unified' : 'split';
     const label = width + 'px ' + mode + ' tags';
-    await runTest(label+': exact next/previous navigation wraps and re-counts after decisions and Undo',async()=>{
+    await runTest(label+': exact next/previous navigation retains numbered tags after Accept, Ignore and Undo',async()=>{
       const data = quickFixture(), hunks = data.files[0].hunks;
       hunks[0].tags = ['move-1','add'];
       hunks[1].tags = ['move-10'];
@@ -5199,14 +5229,19 @@ async function runTagTests(width) {
       assert.deepEqual(await sent(),[]);
       const changed=structuredClone(data);
       changed.revision='accepted';
-      Object.assign(changed.files[0].hunks[2],{decision:'accepted',tags:[]});
-      await show(changed);assert.deepEqual(await positions(),['1/2','2/2']);
+      Object.assign(changed.files[0].hunks[2],{decision:'accepted',tags:[],displayTags:hunks[2].tags});
+      Object.assign(changed.files[0].hunks[3],{decision:'ignored',tags:[],displayTags:hunks[3].tags});
+      await show(changed);assert.deepEqual(await positions(),['1/3','2/3','3/3']);
+      await pointer(first);await focused(2);
+      await quickKey('Enter');await focused(3);
+      await quickKey('Enter');await focused(0);
+      assert.deepEqual(await sent(),[]);
       await show(data);assert.deepEqual(await positions(),['1/3','2/3','3/3']);
     });
     await runTest(label+': tag menu preselects eligible pending entries only and always requires group preview',async()=>{
       const data=structuredClone(fixture), file=data.files[0];
       const [grow,remove,insert,shrink]=file.hunks;
-      grow.tags=['add','move-10'];grow.decision='ignored';
+      grow.tags=['add'];grow.displayTags=['add','move-10'];grow.decision='ignored';
       remove.tags=['move-1','delete','add'];
       insert.tags=['move-1','add'];
       shrink.tags=['add','move-10'];
@@ -5256,7 +5291,7 @@ async function runTagTests(width) {
     });
     await runTest(label+': notebook links deduplicate tags and navigate to the first card without manual groups',async()=>{
       const data=notebookFixture(), file=data.files[0];
-      file.hunks=[{id:'a',tags:['move-1']},{id:'b',tags:['move-1','add']},{id:'c',tags:['move-1']}];
+      file.hunks=[{id:'a',decision:'accepted',displayTags:['move-1']},{id:'b',tags:['move-1','add']},{id:'c',tags:['move-1']}];
       file.notebook.groups[0].hunkIds=['a'];
       file.notebook.groups[1].hunkIds=['b','c'];
       await show(data);
@@ -5301,6 +5336,7 @@ async function runManualGroupTests(width) {
     await runTest(label+': filter by exact tags and text without losing hidden group selections', async()=>{
       const data = structuredClone(mixed), hunks = data.files[0].hunks;
       hunks[0].tags = ['resolved'];
+      hunks[0].displayTags = ['resolved','move-7'];
       hunks[1].tags = ['move-1','delete','cross-reference-123','shared'];
       hunks[2].tags = ['move-10','add','shared'];
       const toggle = name => clickReviewSurface('.group-tag-filter input[value="'+name+'"]');
@@ -5861,6 +5897,8 @@ async function main() {
     for (const width of [1200,620]) {await runNotebookTests(width);await runNotebookLineTests(width);}
   } else if (process.env.RR_UI_TEST_GROUP === 'find') {
     for (const width of [1200,620]) await runFindTests(width);
+  } else if (process.env.RR_UI_TEST_GROUP === 'completion') {
+    for (const width of [1200,620,390]) await runCompletionTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'clean') {
     for (const width of [1200,620,450]) await runCleanTests(width);
   } else if (process.env.RR_UI_TEST_GROUP === 'tags') {

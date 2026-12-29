@@ -1495,6 +1495,19 @@ test('completion during a ready state read never replays an obsolete busy snapsh
 });
 
 
+test('completion forwards only the one-time PDF choice and rejects supplied file paths', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];
+  service.resolveCompletion = async (...args) => calls.push(args);
+  const choice = {type:'resolveCompletion',completionId:'complete',revision:'current',deleteRequest:true,rememberChoice:false,deletePdf:true};
+  await receive({...choice,pdfName:'other.pdf'});
+  assert.deepEqual(calls,[]);
+  assert.equal(panel.webview.messages.find(m => m.type === 'completionResult').success,false);
+  await receive(choice);
+  assert.deepEqual(calls,[[uri,'complete','current',true,false,true]]);
+});
+
 test('Open PDF review is bound to its preview and cannot open an arbitrary URI', async t => {
   const {editor, uri, service} = setup(t); await editor.openPreview(uri); await tick();
   const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];

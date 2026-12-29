@@ -75,8 +75,9 @@ function assertDecisionOrigin(origin: DecisionOrigin) {
   if (origin === 'agent' && !allowAgentDecisions()) throw new Error('Agent decisions are disabled. Enable revisionRequest.mcp.allowAgentDecisions in User settings to allow this action.');
 }
 export interface CompletionPrompt {
-  completionId: string; revision: string; requestName: string;
+  completionId: string; revision: string; requestName: string; pdfName?: string;
 }
+type CompletionPdf = {parent: string; stamp: string};
 function validGroupChoice(decision: unknown, selection: unknown) {
   if (decision === 'pending') return typeof selection === 'string' && selection.length > 0;
   return (decision === 'accepted' || decision === 'ignored') && Array.isArray(selection) &&
@@ -106,9 +107,9 @@ class ResolutionError extends Error {
 interface ReviewFile {
   path: string; before: string; currentText?: string; reason?: string; issue?: string;
   notebook?: ReturnType<typeof buildNotebookReview>;
-  reserveTagColumn?: true;
   hunks: (ReturnType<typeof computeHunks>[number] & {
-    decision: Decision; explanation?: string; tags?: string[]; inlineChanges?: InlineChangeLine[]; conflict?: string; undoBlocked?: string;
+    decision: Decision; explanation?: string; tags?: string[]; displayTags?: string[];
+    inlineChanges?: InlineChangeLine[]; conflict?: string; undoBlocked?: string;
     proposalRange?: {start: number; end: number};
     entryIndex: number; originalLine: number; operation: 'insert' | 'delete' | 'replace';
     originalLineCount: number; proposedLineCount: number; editedInReview?: true; applyAfter?: string;
@@ -149,9 +150,10 @@ function decode(bytes: Uint8Array): string {
 
 const MAX_REVIEW_PDF_BYTES = 50 * 1024 * 1024;
 const pdfStamp = (stat: BigIntStats) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(':');
-function checkPdfFile(stat: BigIntStats) {
+function checkPdfFile(stat: BigIntStats, purpose: 'review' | 'delete' = 'review') {
   if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) throw new Error('The companion PDF must be a regular, unlinked file.');
-  if (stat.size > BigInt(MAX_REVIEW_PDF_BYTES)) throw new Error('The review PDF exceeds the 50 MiB size limit.');
+  // Deletion only compares metadata and never loads the PDF into memory.
+  if (purpose === 'review' && stat.size > BigInt(MAX_REVIEW_PDF_BYTES)) throw new Error('The review PDF exceeds the 50 MiB size limit.');
 }
 async function readBoundedPdf(filename: string, expected?: BigIntStats): Promise<Buffer> {
   const before = expected ?? await fs.lstat(filename, {bigint: true});
@@ -194,7 +196,7 @@ export class ReviewService implements vscode.Disposable {
   }
   private queue: Promise<unknown> = Promise.resolve();
   private readonly trackingQueues = new Map<string, Promise<unknown>>();
-  private readonly completionPrompts = new Map<string, CompletionPrompt>();
+  private readonly completionPrompts = new Map<string, CompletionPrompt & {pdf?: CompletionPdf}>();
   private readonly lastGroups = new Map<string, CompletionBinding & {id: string; decision: 'accepted' | 'ignored'; hunkIds: string[]}>();
   private readonly attemptedPreparation = new Map<string, string>();
   // Cache pure parsing/resolution only. Every action still rereads and checks both files.
@@ -636,7 +638,7 @@ export class ReviewService implements vscode.Disposable {
   // A delayed watcher event must not discard a newer explicit import.
   // getState and Apply compare metadata before using the cached snapshot.
   pdfChanged(_uri: vscode.Uri) { this.changed(); }
-  private async companionPdfInfo(uri: vscode.Uri): Promise<{filename: string; parent: string; stat?: BigIntStats; stamp?: string}> {
+  private async companionPdfInfo(uri: vscode.Uri, purpose: 'review' | 'delete' = 'review'): Promise<{filename: string; parent: string; stat?: BigIntStats; stamp?: string}> {
     const filename = uri.fsPath + '.pdf';
     const folder = vscode.workspace.getWorkspaceFolder(uri);
     if (uri.scheme !== 'file' || !folder || folder.uri.scheme !== 'file') throw new Error('PDF review requires a local workspace.');
@@ -647,7 +649,7 @@ export class ReviewService implements vscode.Disposable {
     let stat;
     try { stat = await fs.lstat(filename, {bigint: true}); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') {this.pdfImports.delete(this.pdfFileKey(filename)); return {filename, parent};} throw error; }
-    checkPdfFile(stat);
+    checkPdfFile(stat, purpose);
     return {filename, parent, stat, stamp: pdfStamp(stat)};
   }
   private async companionPdf(uri: vscode.Uri): Promise<{filename: string; bytes?: Buffer; hash?: string; stamp?: string}> {
@@ -1210,8 +1212,6 @@ export class ReviewService implements vscode.Disposable {
           path: file.path, before: display.before.slice(bomLength),
           currentText: currentText?.replace(/^\uFEFF/, ''), reason: file.reason, issue,
           notebook,
-          // Retain the tag column after the last numbered tag disappears, without exposing Undo history.
-          ...(loaded.resolved.request.request.some(entry => entry.undoTags?.length) ? {reserveTagColumn: true} : {}),
           hunks: hunks.map(hunk => {
             // An insertion after an unterminated final row needs a physical
             // separator, but its preview and editable draft contain only the new row.
@@ -1232,6 +1232,9 @@ export class ReviewService implements vscode.Disposable {
               undoBlocked: trackedEntries.get(hunk.id)?.undoBlocked,
               explanation: entry.reason,
               ...(entry.tags?.length ? {tags: entry.tags} : {}),
+              // The snapshot preserves the original order, including numbered
+              // tags that are no longer active for MCP or group decisions.
+              ...(entry.undoTags?.length ? {displayTags: entry.undoTags} : {}),
               inlineChanges: inlineChanges?.get(hunk.id)
             };
           })
@@ -1698,6 +1701,24 @@ export class ReviewService implements vscode.Disposable {
       return decision === 'accepted' || decision === 'ignored';
     });
   }
+  private async completionPdf(uri: vscode.Uri, file: RequestFile): Promise<CompletionPdf | undefined> {
+    const {parent, stat, stamp} = await this.companionPdfInfo(uri, 'delete');
+    if (!stat || !stamp) return;
+    // The original could resolve through a symlink to the companion.
+    const target = await this.targetUri(uri, file);
+    const source = await fs.stat(target.fsPath, {bigint: true});
+    if (source.dev === stat.dev && source.ino === stat.ino) return;
+    return {parent, stamp};
+  }
+  private async assertCompletionPdf(uri: vscode.Uri, expected: CompletionPdf) {
+    if (await findDirtyFile(uri.fsPath + '.pdf')) {
+      throw new Error('The review PDF has unsaved edits.');
+    }
+    const info = await this.companionPdfInfo(uri, 'delete');
+    if (!vscode.workspace.isTrusted || info.parent !== expected.parent || info.stamp !== expected.stamp) {
+      throw new Error('The review PDF changed since the deletion question opened.');
+    }
+  }
   private async finishCompletedReview(uri: vscode.Uri, result: Awaited<ReturnType<ReviewService['commitReview']>>, origin: DecisionOrigin): Promise<CompletionPrompt | undefined> {
     const committed = result.snapshot;
     if (!committed || !this.completedReview(committed)) return;
@@ -1709,8 +1730,12 @@ export class ReviewService implements vscode.Disposable {
     }
     if (origin === 'user' &&
         !vscode.workspace.getConfiguration('revisionRequest', uri).get<boolean>('skipCompletedDeleteConfirmation', false)) {
-      const completionPrompt: CompletionPrompt = {completionId: randomUUID(), revision: committed.revision, requestName: path.basename(uri.fsPath)};
-      this.completionPrompts.set(uri.toString(), completionPrompt);
+      // A missing or inaccessible companion must never block the .rr question.
+      const pdf = await this.completionPdf(uri, committed.request.files[0]!).catch(() => undefined);
+      const requestName = path.basename(uri.fsPath);
+      const completionPrompt: CompletionPrompt = {completionId: randomUUID(), revision: committed.revision, requestName,
+        ...(pdf ? {pdfName: requestName + '.pdf'} : {})};
+      this.completionPrompts.set(uri.toString(), {...completionPrompt, pdf});
       return completionPrompt;
     }
     await this.removeCompletedRequest(uri, committed);
@@ -1724,8 +1749,9 @@ export class ReviewService implements vscode.Disposable {
     await settings.update('autoDeleteCompleted', deleteRequest, target);
     await settings.update('skipCompletedDeleteConfirmation', true, target);
   }
-  async resolveCompletion(uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean) {
-    if (typeof completionId !== 'string' || typeof revision !== 'string' || typeof deleteRequest !== 'boolean' || typeof rememberChoice !== 'boolean') {
+  async resolveCompletion(uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean, deletePdf = false) {
+    if (typeof completionId !== 'string' || typeof revision !== 'string' || typeof deleteRequest !== 'boolean' ||
+        typeof rememberChoice !== 'boolean' || typeof deletePdf !== 'boolean') {
       throw new Error('Invalid completed-request choice.');
     }
     return this.runExclusive(async () => {
@@ -1754,6 +1780,12 @@ export class ReviewService implements vscode.Disposable {
         throw new Error('The request changed or has pending changes. The .rr request was kept.');
       }
       await this.assertRequestUnchanged(uri, loaded.document, loaded.fingerprint);
+      const pdf = deletePdf ? prompt.pdf : undefined;
+      if (deletePdf && !pdf) throw new Error('No review PDF was offered for deletion.');
+      if (pdf) {
+        await this.flushPdfReview(vscode.Uri.file(uri.fsPath + '.pdf'));
+        if (rememberChoice) await this.assertCompletionPdf(uri, pdf);
+      }
       if (rememberChoice) await this.rememberCompletionChoice(uri, true);
       await this.trashRequest(uri, loaded, async () => {
         const latest = await this.load(uri);
@@ -1761,7 +1793,7 @@ export class ReviewService implements vscode.Disposable {
           throw new Error('The request changed or has pending changes. The .rr request was kept.');
         }
         await this.assertRequestUnchanged(uri, latest.document, latest.fingerprint);
-      });
+      }, pdf);
       return {deleted: true};
     });
   }
@@ -2052,15 +2084,30 @@ export class ReviewService implements vscode.Disposable {
     if (await findDirtyFile(uri.fsPath)) throw new Error('Save or undo unsaved .rr edits before deleting this request.');
     return {realRequest, stat};
   }
-  private async trashRequest(uri: vscode.Uri, completion?: CompletionBinding, guard?: () => Promise<void>) {
+  private async trashRequest(uri: vscode.Uri, completion?: CompletionBinding, guard?: () => Promise<void>, pdf?: CompletionPdf) {
     const initial = await this.inspectRequestDeletion(uri);
     await guard?.();
+    if (pdf) await this.assertCompletionPdf(uri, pdf);
     const latest = await this.inspectRequestDeletion(uri);
     if (initial.realRequest !== latest.realRequest || initial.stat.ino !== latest.stat.ino ||
         initial.stat.size !== latest.stat.size || initial.stat.mtimeMs !== latest.stat.mtimeMs) {
       throw new Error('The .rr request changed while preparing deletion, so it was kept.');
     }
     await vscode.workspace.fs.delete(uri, {recursive: false, useTrash: true});
+    // Trash is not atomic. A failed request deletion must keep the PDF. Once
+    // the request is gone, always finish its cleanup even if the PDF changed.
+    let deletedPdf: vscode.Uri | undefined;
+    if (pdf) {
+      try {
+        await this.assertCompletionPdf(uri, pdf);
+        const companion = vscode.Uri.file(uri.fsPath + '.pdf');
+        await vscode.workspace.fs.delete(companion, {recursive: false, useTrash: true});
+        deletedPdf = companion;
+        this.pdfImports.delete(this.pdfFileKey(companion.fsPath));
+      } catch (error) {
+        void vscode.window.showWarningMessage('The .rr file was deleted, but the review PDF could not be deleted. ' + failure(error));
+      }
+    }
     this.lastGroups.delete(uri.toString());
     this.completionPrompts.delete(uri.toString());
     this.attemptedPreparation.delete(uri.toString());
@@ -2076,9 +2123,13 @@ export class ReviewService implements vscode.Disposable {
         if (failed) throw failed.reason;
         await clearReviewHistory(this.context, this.reviewPrefix(uri));
       } finally {
-        const sourceTabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(tab =>
-          !tab.isDirty && tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === uri.toString());
-        try { if (sourceTabs.length) await vscode.window.tabGroups.close(sourceTabs, true); }
+        const tabs = vscode.window.tabGroups.all.flatMap(group => group.tabs).filter(({isDirty, input}) => {
+          if (isDirty) return false;
+          if (input instanceof vscode.TabInputText && input.uri.toString() === uri.toString()) return true;
+          return deletedPdf && (input instanceof vscode.TabInputText || input instanceof vscode.TabInputCustom) &&
+            input.uri.toString() === deletedPdf.toString();
+        });
+        try { if (tabs.length) await vscode.window.tabGroups.close(tabs, true); }
         finally { this.completed.fire(uri); }
       }
     }
@@ -2801,7 +2852,10 @@ export class ReviewEditor implements vscode.Disposable, vscode.WebviewPanelSeria
               }
               break;
             case 'resolveCompletion':
-              await this.service.resolveCompletion(uri, message.completionId, message.revision, message.deleteRequest, message.rememberChoice);
+              if (Object.keys(message).some(key => !['type', 'completionId', 'revision', 'deleteRequest', 'rememberChoice', 'deletePdf'].includes(key))) {
+                throw new Error('Invalid completed-request choice.');
+              }
+              await this.service.resolveCompletion(uri, message.completionId, message.revision, message.deleteRequest, message.rememberChoice, message.deletePdf);
               completionSucceeded = true;
               break;
             case 'deleteRequest': await this.service.deleteRequest(uri); break;
@@ -3204,8 +3258,8 @@ export async function activate(context: vscode.ExtensionContext) {
       testRestorePreview: (panel: vscode.WebviewPanel, state: unknown) => editor.deserializeWebviewPanel(panel, state),
       testNavigateOriginal: (uri: vscode.Uri, file: string, id: string, revision: string, column: vscode.ViewColumn, pdf: boolean) =>
         pdf ? service.openTargetPdf(uri, file, id, revision, column) : service.openTargetLine(uri, file, id, revision, column),
-      resolveCompletion: (uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean) =>
-        service.resolveCompletion(uri, completionId, revision, deleteRequest, rememberChoice),
+      resolveCompletion: (uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean, deletePdf?: boolean) =>
+        service.resolveCompletion(uri, completionId, revision, deleteRequest, rememberChoice, deletePdf),
       deleteRequest: (uri: vscode.Uri) => service.deleteRequest(uri),
       generateReviewPdf: (uri: vscode.Uri, revision: string) => service.generateReviewPdf(uri, revision),
       importPdfReview: (uri: vscode.Uri, revision: string) => service.importPdfReview(uri, revision),

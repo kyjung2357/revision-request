@@ -31,7 +31,7 @@ interface ExtensionApi {
     decision: 'pending' | 'accepted' | 'ignored', revision: string): Promise<unknown>;
   decideNotebookLine(uri: vscode.Uri, file: string, group: string, action: string,
     decision: 'pending' | 'accepted' | 'ignored', revision: string): Promise<unknown>;
-  resolveCompletion(uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean): Promise<{deleted: boolean}>;
+  resolveCompletion(uri: vscode.Uri, completionId: string, revision: string, deleteRequest: boolean, rememberChoice: boolean, deletePdf?: boolean): Promise<{deleted: boolean}>;
   deleteRequest(uri: vscode.Uri): Promise<void>;
   generateReviewPdf(uri: vscode.Uri, revision: string): Promise<void>;
   testConfirmNextPdfBuild(): void;
@@ -1246,18 +1246,31 @@ export async function run(): Promise<void> {
       assert.equal((await fs.stat(silentKeep.request.fsPath)).isFile(), true);
       await config.update('skipCompletedDeleteConfirmation', false, vscode.ConfigurationTarget.Workspace);
       const removed = await fixture('ask-delete-completed', 'old\n', 'new\n');
-      const removeState = await ready(removed);
+      const pdf = await PDFDocument.create();
+      pdf.addPage();
+      const pdfBytes = await pdf.save();
+      const companion = vscode.Uri.file(removed.request.fsPath + '.pdf');
+      const originalPdf = vscode.Uri.joinPath(workspace!, 'ask-delete-completed.pdf');
+      await vscode.workspace.fs.writeFile(companion, pdfBytes);
+      await vscode.workspace.fs.writeFile(originalPdf, pdfBytes);
+      await ready(removed);
       const removePrompt = (await api.decide(removed.request, removed.relative, undefined, 'ignored', await latestRevision(removed.request)))?.completionPrompt;
       assert.ok(removePrompt);
-      await api.resolveCompletion(removed.request, removePrompt.completionId, removePrompt.revision, true, true);
+      assert.equal(removePrompt.pdfName, path.basename(companion.fsPath));
+      await api.resolveCompletion(removed.request, removePrompt.completionId, removePrompt.revision, true, true, true);
+      await assert.rejects(fs.stat(companion.fsPath), {code: 'ENOENT'});
+      assert.deepEqual(await bytes(originalPdf), Buffer.from(pdfBytes));
       await assert.rejects(fs.stat(removed.request.fsPath), {code: 'ENOENT'});
       assert.deepEqual(await bytes(removed.target), Buffer.from(removed.before));
       assert.equal(config.inspect<boolean>('autoDeleteCompleted')?.workspaceValue, true);
       assert.equal(config.inspect<boolean>('skipCompletedDeleteConfirmation')?.workspaceValue, true);
       const silentDelete = await fixture('remember-delete-completed', 'old\n', 'new\n');
-      const deleteState = await ready(silentDelete);
+      const automaticPdf = vscode.Uri.file(silentDelete.request.fsPath + '.pdf');
+      await vscode.workspace.fs.writeFile(automaticPdf, pdfBytes);
+      await ready(silentDelete);
       assert.equal(await api.decide(silentDelete.request, silentDelete.relative, undefined, 'ignored', await latestRevision(silentDelete.request)), undefined);
       await assert.rejects(fs.stat(silentDelete.request.fsPath), {code: 'ENOENT'});
+      assert.deepEqual(await bytes(automaticPdf), Buffer.from(pdfBytes));
     } finally {
       await config.update('autoDeleteCompleted', previousAuto, vscode.ConfigurationTarget.Workspace);
       await config.update('skipCompletedDeleteConfirmation', previousSkip, vscode.ConfigurationTarget.Workspace);

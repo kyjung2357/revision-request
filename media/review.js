@@ -1489,8 +1489,7 @@
       const ids = new Set(hunks.map(hunk => hunk.id));
       for (const id of expandedNavigation) if (!ids.has(id)) expandedNavigation.delete(id);
     }
-    // Deciding the last numbered tag must not move the navigation buttons.
-    documentView.classList.toggle('has-tags', file.reserveTagColumn || hunks.some(hunk => hunk.tags?.length));
+    documentView.classList.toggle('has-tags', hunks.some(hunk => visibleTags(hunk)?.length));
     // Cached handlers need only routing/permission fields, not an old full-source generation.
     const controlFile = {path: file.path, issue: file.issue};
     // Context rows have no editable controls or closures. Anchor their cache to
@@ -1836,13 +1835,17 @@
     dialog.showModal();
   }
 
+  function visibleTags(item) {
+    return item.displayTags ?? item.tags;
+  }
+
   // Include every occurrence in display order, even when a block is cached.
   function tagPositions(items) {
     const counts = new Map(), seen = new Map();
     for (const item of items) {
-      for (const tag of item.tags || []) counts.set(tag, (counts.get(tag) || 0) + 1);
+      for (const tag of visibleTags(item) || []) counts.set(tag, (counts.get(tag) || 0) + 1);
     }
-    return item => item.tags?.map(tag => {
+    return item => visibleTags(item)?.map(tag => {
       const index = (seen.get(tag) || 0) + 1;
       seen.set(tag, index);
       return {tag, index, total: counts.get(tag)};
@@ -2125,6 +2128,7 @@
     if (deleteRequest && (!state || state.busy || state.revision !== completion.revision)) return;
     const message = {type: 'resolveCompletion', completionId: completion.completionId, revision: completion.revision,
       deleteRequest, rememberChoice};
+    if (deleteRequest && completion.pdfName && completion.deletePdf) message.deletePdf = true;
     completion.resolving = true; completion.error = null;
     render(); post(message);
   }
@@ -2143,12 +2147,25 @@
     const stale = !state || state.revision !== completion.revision;
     const error = stale ? 'The request changed. Keep it and review its current contents before deleting.' : completion.error;
     if (error) { const notice = element('p', 'completion-error', error); notice.setAttribute('role', 'alert'); dialog.append(notice); }
+    if (completion.pdfName) {
+      const choice = completion;
+      const pdfLabel = element('label', 'completion-delete-pdf');
+      const pdf = element('input');
+      pdf.type = 'checkbox'; pdf.checked = choice.deletePdf;
+      pdf.disabled = choice.resolving || stale || state.busy; pdf.dataset.focusKey = 'completion:pdf';
+      pdf.addEventListener('change', () => { choice.deletePdf = pdf.checked; });
+      const text = element('span', '', 'Also delete ');
+      text.append(element('bdi', '', choice.pdfName));
+      pdfLabel.append(pdf, text);
+      dialog.append(pdfLabel);
+    }
     const footer = element('div', 'completion-footer');
     const label = element('label', 'completion-remember');
     const checkbox = element('input'); checkbox.type = 'checkbox'; checkbox.checked = completion.rememberChoice === true;
     checkbox.disabled = completion.resolving; checkbox.dataset.focusKey = 'completion:remember';
     checkbox.addEventListener('change', () => { completion.rememberChoice = checkbox.checked; });
-    label.append(checkbox, element('span', '', 'Remember my choice and don’t ask again'));
+    label.append(checkbox, element('span', '', completion.pdfName
+      ? 'Remember only my .rr choice' : 'Remember my choice and don’t ask again'));
     const actions = element('div', 'completion-actions');
     actions.append(button('Yes', 'button button-accept', () => resolveCompletion(true),
       {key: 'completion:yes', disabled: completion.resolving || stale || state.busy}),
@@ -2844,7 +2861,7 @@
         if (!(content instanceof Element)) throw new Error('Notebook renderer did not return a view');
         // A notebook group can span several cards and several .rr entries.
         // Display each distinct tag once at its first card, in visual order.
-        const tags = new Map((file.hunks || []).map(hunk => [hunk.id, hunk.tags]));
+        const tags = new Map((file.hunks || []).map(hunk => [hunk.id, visibleTags(hunk)]));
         const groups = new Map((notebook.groups || []).map(group => [group.id, group]));
         const taggedCards = [];
         const occurrences = new Map();
@@ -3205,6 +3222,7 @@
       closeReviewDialog();
       completion = {completionId: message.completionId, revision: message.revision,
         requestName: typeof message.requestName === 'string' ? message.requestName : 'Revision request',
+        pdfName: typeof message.pdfName === 'string' ? message.pdfName : '', deletePdf: false,
         resolving: false, rememberChoice: false, error: null};
       openWhy = null; closeActionMenu(); saveViewState(); render();
       root.querySelector('[data-focus-key="completion:no"]')?.focus({preventScroll: true});

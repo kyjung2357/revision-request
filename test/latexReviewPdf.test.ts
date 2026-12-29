@@ -10,6 +10,7 @@ import {isStructureOnlyChange} from '../src/latexReviewRules';
 import type {FailedComparisons, PdfReviewSourceEntry} from '../src/pdfReviewTypes';
 import {parseRequestDocument,resolveRequest} from '../src/request';
 import {createTrackedReview} from '../src/reviewRebase';
+import {pendingPdfManifest} from '../src/pdfReviewManifest';
 
 test('wide displays reserve room only on pages with matching review markers', () => {
   const tex = ['\\RRpdfanchor{a}', '\\RRpdfend{a}\\end{equation}', '%\\RRpdfend{b}',
@@ -672,7 +673,9 @@ test('label, reference and prose changes retain independent PDF decisions after 
     const bytes = await createPortableReviewPdf(result.pdf,manifest,result.anchors);
     const saved = await updatePortableReviewPdfDecision(bytes,entries[0].id,'accepted');
     const reopened = await readPortableReviewPdf(saved.bytes);
-    assert.deepEqual(reopened.manifest,manifest);
+    assert.deepEqual(reopened.manifest, pendingPdfManifest(manifest));
+    assert.equal(reopened.manifest.formatVersion, 2);
+    assert.deepEqual(reopened.manifest.request.request, request.request.filter(change => change.status === 'pending'));
     assert.deepEqual(reopened.decisions, Object.fromEntries(entries.map(({id},i)=>[id,i?'pending':'accepted'])));
     assert.equal(await fs.readFile(targetPath,'utf8'),source);
 });
