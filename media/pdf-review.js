@@ -407,11 +407,30 @@ function highlightRow(page,y){
  marker.className='source-location';marker.setAttribute('aria-hidden','true');
  marker.style.top=100*y+'%';
  page.node.append(marker);setTimeout(()=>marker.remove(),3000);
+ return marker;
+}
+// Margin controls can be displaced by other rows. Resolve the original TeX
+// baseline only on a jump, and only on the page of the validated widget.
+async function reviewBaseline(pdf,page,id){
+ try{
+  const [dest,proxy]=await Promise.all([pdf.getDestination('rrreview.'+id),pdf.getPage(page.number)]);
+  if(!Array.isArray(dest)||dest.length!==5||dest[1]?.name!=='XYZ'||!proxy.ref||dest[0]?.num!==proxy.ref.num||
+     dest[0]?.gen!==proxy.ref.gen||!Number.isFinite(dest[2])||!Number.isFinite(dest[3]))return;
+  const viewport=proxy.getViewport({scale:1});
+  const [x,y]=viewport.convertToViewportPoint(dest[2],dest[3]);
+  if(x>=0&&x<=viewport.width&&y>=0&&y<=viewport.height)return y/viewport.height;
+ }catch{/* Older or externally saved PDFs may lack readable named destinations. */}
+}
+let reviewHighlights=[];
+function clearReviewHighlight(){
+ pagesNode.querySelector('.source-location')?.remove();
+ for(const animation of reviewHighlights)animation.cancel();
+ reviewHighlights=[];
 }
 // A jump can arrive while PDF.js is still parsing the export or before its page is painted.
-function revealReviewChange(){
+async function revealReviewChange(){
  if(!pdfReady||!reviewTarget)return;
- const {entryId,exportId}=reviewTarget;
+ const target=reviewTarget,{entryId,exportId}=target;
  if(exportId!==manifest.exportId||!entriesById.has(entryId)){reviewTarget=null;return;}
  const row=reviewMarkers.find(marker=>marker.entryId===entryId),page=row&&pages[row.page];
  if(page&&!page.ready){
@@ -419,6 +438,8 @@ function revealReviewChange(){
   pagesNode.scrollTop=page.node.offsetTop+row.top*page.node.offsetHeight-pagesNode.clientHeight/2;
   schedule();return;
  }
+ const baseline=page&&await reviewBaseline(pdfDocument,page,entryId);
+ if(reviewTarget!==target)return;
  reviewTarget=null;
  const control=page?.node.querySelector('.pdf-control.accepted[data-entry-id="'+CSS.escape(entryId)+'"]');
  if(!control){
@@ -426,7 +447,17 @@ function revealReviewChange(){
   noticeTimer=setTimeout(()=>{sourceNotice='';updateStatus();},6000);return;
  }
  control.scrollIntoView({block:'center',inline:'nearest'});
- highlightRow(page,row.top+row.height*.75);
+ const marker=highlightRow(page,baseline??row.top+row.height*.75);
+ // Leave space for numbers and TeX cues ahead of the first button column.
+ let left=100;
+ for(const button of page.node.querySelectorAll('.pdf-control')){
+  left=Math.min(left,parseFloat(button.style.left)-2*parseFloat(button.style.width));
+  if(button.dataset.entryId===entryId)reviewHighlights.push(button.animate(
+   [{boxShadow:'0 0 0 2px #e5a506'},{boxShadow:'0 0 0 2px #e5a506'}],3000));
+ }
+ marker.style.right=(100-Math.max(0,left))+'%';
+ if(baseline!==undefined)pagesNode.scrollTop+=marker.getBoundingClientRect().top-
+  pagesNode.getBoundingClientRect().top-pagesNode.clientHeight/2;
  schedule();
 }
 async function load(message){
@@ -438,7 +469,7 @@ async function load(message){
  if(sourceMode)setSourceTarget(message);
  else {
   // Bind incoming jumps to the new export before awaiting teardown of the previous PDF.
-  manifest=message.manifest;reviewTarget=null;reviewMarkers=[];clearTimeout(noticeTimer);sourceNotice='';
+  clearReviewHighlight();manifest=message.manifest;reviewTarget=null;reviewMarkers=[];clearTimeout(noticeTimer);sourceNotice='';
  }
  clearTimeout(zoomTimer);zoomTimer=0;wheelZoom=null;widest=0;fitWarning.hidden=true;reviewFit.removeAttribute('aria-busy');
  for(const page of pages)page.task?.cancel();pages=[];rendering=0;pagesNode.replaceChildren();overview.load();updateStatus();
@@ -504,14 +535,14 @@ window.addEventListener('message',event=>{
  if(message.type==='pdfState'){void load(message);return;}
  if(message.type==='pdfNavigationNotice'&&message.exportId===manifest?.exportId&&typeof message.notice==='string'){
   reviewTarget=null;
-  pagesNode.querySelector('.source-location')?.remove();
+  clearReviewHighlight();
   clearTimeout(noticeTimer);sourceNotice=message.notice;updateStatus();
   return;
  }
  if(message.type==='revealReviewChange'){
   if(typeof message.entryId!=='string'||typeof message.exportId!=='string')return;
   if(message.exportId!==manifest?.exportId)return;
-  closeMenu();explanation.hidden=true;pagesNode.querySelector('.source-location')?.remove();
+  closeMenu();explanation.hidden=true;clearReviewHighlight();
   clearTimeout(noticeTimer);sourceNotice='';updateStatus();
   reviewTarget={entryId:message.entryId,exportId:message.exportId};revealReviewChange();return;
  }

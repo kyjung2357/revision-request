@@ -4,9 +4,10 @@ import {createHash} from 'node:crypto';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {readPortableReviewAnchors} from './portableReviewPdf';
-import {adaptLatexReviewMarkup, completeDisplayBody, lostMathGrouping, balancedDelimiters, deletedReviewDisplay, reviewDisplayKind, deletedReviewPassage, displayTailReplacement, intactMathAtom, isReviewInlineCommand, isReviewItemRun, isReviewMathAtom, isReviewStatement, markReviewDeletion, separateReviewDisplays} from './latexReviewMarkup';
+import {adaptLatexReviewMarkup, completeDisplayBody, lostMathGrouping, balancedDelimiters, deletedReviewDisplay, reviewDisplayKind, deletedReviewPassage, displayTailReplacement, intactMathAtom, isReviewInlineCommand, isReviewItemRun, isReviewMathAtom, isReviewStatement, markReviewDeletion, safeDisplayFragment, separateReviewDisplays} from './latexReviewMarkup';
 import {completeReviewMath, displayBodyMathDelta, displayMathDelta, fractionArgumentDelta, inlineMathDelta, maxBlockLength} from './latexMathDelta';
 import {neutralizeReviewInk, sourceOnlyChange} from './latexReviewRules';
+import {columnChange} from './latexReviewTable';
 import {comparisonExhausted, type CompiledReviewPdf, type FailedComparisons, type LatexReviewPdfInput,
   type PdfReviewAnchor, type PdfReviewSourceEntry, type PdfCompilationProgressReporter} from './pdfReviewTypes';
 
@@ -564,7 +565,12 @@ function guardMathArguments(before: string, after: string, left: ComparisonToken
   }
 }
 
-interface ComparisonToken {at: number; original: string; marked: string; entry: number; rendered?: string; displayStart?: string; displayEnd?: string; displayLabel?: string; inline?: 'open' | 'close'}
+interface ComparisonToken {
+  at: number; original: string; marked: string; entry: number; rendered?: string;
+  displayStart?: string; displayEnd?: string; displayLabel?: string;
+  inline?: 'open' | 'close';
+  blockPart?: 'display' | 'table' | 'next';
+}
 
 // latexdiff may align a repeated phrase across a neighboring equation, treating
 // destinations as changed text. Give each boundary two extra, unique matching
@@ -681,11 +687,12 @@ const plainProse = /^[\p{L}\p{M}\p{N} \r\n\t.,;:!?'“”‘’"()–—-]+$/u;
 // inside a macro argument, an alignment, or a larger formula is not prose.
 // Only take matching boundaries in both copies. Unknown environments stay
 // on the normal comparison path.
-function recoveryContext(source: string, groups: ContextGroup[], attempt: number, blockPositions?: Set<number>) {
+function recoveryContext(source: string, groups: ContextGroup[], attempt: number, blockPositions?: Set<number>,
+  displayStarts?: Set<number>, tableStarts?: Set<number>) {
   const code = maskNonCode(source);
   const document = /\\begin\s*\{document\}/.exec(code);
   const eligible = new Set<number>();
-  const syntax = /\\RRpdf(anchor|end|guard)\{[\w-]+\}|\\(begin|end)\s*\{([^{}]+)\}|\\DIF(?:add|del)(begin|end)\b|\\[\s\S]|\$\$?|[{}]|\r?\n[ \t]*\r?\n/g;
+  const syntax = /\\RRpdf(anchor|end|guard)\{[\w-]+\}|\\(begin|end)\s*\{([^{}]+)\}|\\DIF(?:add|del)(begin|end)(?:FL)?\b|\\[\s\S]|\$\$?|[{}]|\r?\n[ \t]*\r?\n/g;
   const environments: string[] = [];
   let boundary = 0, depth = 0, closing = '', paragraph = -1, ink = false, diffDepth = 0;
   syntax.lastIndex = document ? document.index + document[0].length : 0;
@@ -694,10 +701,16 @@ function recoveryContext(source: string, groups: ContextGroup[], attempt: number
     if (match[4]) {
       diffDepth += match[4] === 'begin' ? 1 : -1;
     } else if (match[1]) {
-      if (!diffDepth && depth === (ink ? 1 : 0) && !closing && environments.every(name =>
-        /^(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)$/.test(name))) {
-        if (match[1] === 'anchor') eligible.add(boundary / 2);
-        if (match[1] === 'guard') blockPositions?.add(match.index);
+      if (!diffDepth && depth === (ink ? 1 : 0) && !closing) {
+        const prose = /^(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)$/;
+        if (environments.every(name => prose.test(name))) {
+          if (match[1] === 'anchor') eligible.add(boundary / 2);
+          if (match[1] === 'guard') blockPositions?.add(match.index);
+        }
+        if (displayStarts && match[1] === 'anchor' && environments.every(name =>
+            prose.test(name) || /^(?:enumerate|itemize|description)$/.test(name))) displayStarts.add(match.index);
+        if (tableStarts && match[1] === 'anchor' && environments.every(name =>
+            /^(?:table\*?|center)$/.test(name))) tableStarts.add(match.index);
       }
       if (match[1] === 'guard') continue;
       boundary++;
@@ -847,6 +860,65 @@ function wholeAlignment(source: string, open: ComparisonToken, close: Comparison
   return {at, original: source.slice(at, end + suffix.length), display: prefix + body + suffix};
 }
 
+const displayOpening = /^\s*\\begin\s*\{((?:align|equation)\*?)\}/;
+
+// Changing both delimiters in separate entries makes coarse latexdiff copy
+// every interior marker into both versions. Recognize only a single complete
+// display whose opening and closing commands belong to different entries.
+function splitDisplay(source: string, tokens: ComparisonToken[], start: number) {
+  const parts: {body: string; gap: string; head: ComparisonToken; tail: ComparisonToken}[] = [];
+  for (let i = start; i + 1 < tokens.length; i += 2) {
+    const head = tokens[i], tail = tokens[i + 1];
+    if (tail.at + tail.original.length - tokens[start].at > maxBlockLength ||
+        head.rendered !== undefined || tail.rendered !== undefined ||
+        !/^\\RRpdfanchor\{[\w-]+\}$/.test(head.original) || !/^\\RRpdfend\{[\w-]+\}$/.test(tail.original)) return;
+    const previous = tokens[i - 1];
+    const gap = i === start ? '' : source.slice(previous.at + previous.original.length, head.at);
+    const body = source.slice(head.at + head.original.length, tail.at);
+    if (!safeDisplayFragment(gap) || !safeDisplayFragment(body) ||
+        /\\(?:begin|end)\s*\{(?:align|equation)\*?\}/.test(gap)) return;
+    parts.push({body, gap, head, tail});
+    if (!/\\end\s*\{(?:align|equation)\*?\}/.test(body)) continue;
+    if (i === start) return;
+    const display = parts.map(p => p.gap + p.body).join('');
+    if (restrictedProposalCommand.test(display) || /[%$]|\^\^|\n[ \t]*\r?\n|\\(?:DIF|RRpdf|(?:short)?intertext\b)/.test(display) ||
+        !reviewDisplayKind(display)) return;
+    return {parts, display};
+  }
+}
+
+function displayPositions(source: string) {
+  const positions = new Set<number>();
+  recoveryContext(source, [], 1, undefined, positions);
+  return positions;
+}
+
+function tablePositions(source: string) {
+  const positions = new Set<number>();
+  recoveryContext(source, [], 1, undefined, undefined, positions);
+  return positions;
+}
+
+function tableTokens(source: string, tokens: ComparisonToken[], start: number, length: number, parts: string[]) {
+  const end = tokens[start].at + length;
+  const table = source.slice(tokens[start].at, end);
+  if (restrictedProposalCommand.test(table) ||
+      /%|\^\^|\\(?:DIF|RR(?!pdf(?:anchor|end)\{)|(?:label|verb|lstinline|multicolumn|multirow|omit|noalign|span|cr|intertext|footnote(?:mark|text)?|(?:refstep|step|addto|set)counter)\b)/.test(table)) return;
+  const result: ComparisonToken[] = [];
+  for (const [j, rendered] of parts.entries()) {
+    const i = start + 2*j, head = tokens[i], tail = tokens[i+1];
+    const stop = j + 1 === parts.length ? end : tokens[i+2]?.at;
+    if (!head || !tail || !stop || stop > end || tail.at + tail.original.length > stop ||
+        head.rendered !== undefined || tail.rendered !== undefined ||
+        !/^\\RRpdfanchor\{[\w-]+\}$/.test(head.original) || !/^\\RRpdfend\{[\w-]+\}$/.test(tail.original) ||
+        !rendered.includes(head.original) || !rendered.includes(tail.original)) return;
+    result.push({...head, original: source.slice(head.at, stop), marked: head.marked + tail.marked,
+      rendered, blockPart: j ? 'next' : 'table'});
+  }
+  const following = tokens[start + 2*parts.length];
+  if (!following || following.at >= end) return result;
+}
+
 // Matching shared phrases across a new theorem and a separately deleted one
 // can swallow the boundary between them. Likewise an equation and an alignment
 // have incompatible cells. Compare guarded destinations as one token in both cases.
@@ -859,6 +931,8 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
   const numbered = new Map<string, string>();
   let retired: Set<string> | undefined;
   let prosePositions = recovery?.old;
+  let oldDisplays: Set<number> | undefined, newDisplays: Set<number> | undefined;
+  let oldTables: Set<number> | undefined, newTables: Set<number> | undefined;
   for (let i = 0; i < left.length; i++) {
     const a = left[i]!, b = right[i]!, end = left[i + 1], otherEnd = right[i + 1];
     const block = a.original.startsWith('\\RRpdfanchor{') && end?.original.startsWith('\\RRpdfend{');
@@ -871,6 +945,46 @@ function isolateBlocks(before: string, after: string, left: ComparisonToken[], r
       const old = before.slice(a.at + a.original.length, end.at);
       const next = after.slice(b.at + b.original.length, otherEnd.at);
       const safe = ![old, next].some(part => restrictedProposalCommand.test(part) || part.includes('^^'));
+      if (safe && block && /^\s*\\begin\s*\{tabular\*?\}/.test(old) &&
+          (oldTables ??= tablePositions(before)).has(a.at) && (newTables ??= tablePositions(after)).has(b.at)) {
+        const change = columnChange(before.slice(a.at, a.at + maxBlockLength), after.slice(b.at, b.at + maxBlockLength));
+        if (change) {
+          const from = tableTokens(before, left, i, change.beforeLength, change.parts);
+          const to = tableTokens(after, right, i, change.afterLength, change.parts);
+          if (from && to) {
+            first.push(...from);
+            second.push(...to);
+            i += 2 * from.length - 1;
+            continue;
+          }
+        }
+      }
+      const fromKind = block && displayOpening.exec(old)?.[1], toKind = block && displayOpening.exec(next)?.[1];
+      if (safe && fromKind && toKind && fromKind !== toKind) {
+        const from = splitDisplay(before, left, i), to = splitDisplay(after, right, i);
+        const removed = from && deletedReviewDisplay(from.display);
+        if (from && to && removed && from.parts.length === to.parts.length &&
+            from.parts.every((part, j) => part.gap === to.parts[j].gap) &&
+            (oldDisplays ??= displayPositions(before)).has(a.at) && (newDisplays ??= displayPositions(after)).has(b.at)) {
+          // The old display has no live labels or counters. Emit the first
+          // destination there and keep every other pair in the proposed math.
+          for (const [j, {head: other, tail: last, body, gap}] of to.parts.entries()) {
+            const {head, tail} = from.parts[j];
+            const rename = labelRename(from.parts[j].body, body);
+            if (rename) labelEntries.set(head.entry, {oldKey: rename.old.key, newKey: rename.next.key});
+            const prefix = j === 0 ? head.original + removed + '\\RRadd{'
+              : gap + '\\RRpdfwithdisplay{' + head.original + '}\\RRpdfplacedestination ';
+            const rendered = prefix + body + (j === to.parts.length - 1 ? '}' : '') + tail.original;
+            const marked = head.marked + tail.marked;
+            const at = head.at - gap.length, otherAt = other.at - gap.length;
+            first.push({...head, at, original: before.slice(at, tail.at + tail.original.length), marked, rendered,
+              blockPart: j === 0 ? 'display' : 'next'});
+            second.push({...other, at: otherAt, original: after.slice(otherAt, last.at + last.original.length), marked});
+          }
+          i += 2 * to.parts.length - 1;
+          continue;
+        }
+      }
       if (safe && block && recovery && (!recovery.focus || recovery.focus.has(a.entry))) {
         const from = wholeAlignment(before, a, end, old), to = wholeAlignment(after, b, otherEnd, next);
         if (from && to) {
@@ -1070,11 +1184,17 @@ function restoreComparison(body: string, tokens: ComparisonToken[]): {text: stri
   // macro argument or partial formula. Recheck its output context.
   const blockPositions = new Set<number>();
   if (tokens.some(t => t.marked.startsWith('\\RRpdfguard{block'))) recoveryContext(body, [], 1, blockPositions);
+  const displays = tokens.some(t => t.blockPart === 'display') ? displayPositions(body) : undefined;
+  const tables = tokens.some(t => t.blockPart === 'table') ? tablePositions(body) : undefined;
   const parts: string[] = [];
   let start = 0;
   for (const token of tokens) {
     const at = body.indexOf('\\RRpdfguard', start) - token.marked.indexOf('\\RRpdfguard');
     if (at < start || !active.startsWith(token.marked, at)) return {text: body, invalid: token.entry};
+    // Never reassemble a display or alignment across inserted text or inside a diff command.
+    if ((token.blockPart === 'display' && !displays?.has(at)) || (token.blockPart === 'table' && !tables?.has(at)) ||
+        (token.blockPart === 'next' && at !== start))
+      return {text: body, invalid: token.entry};
     if (token.marked.startsWith('\\RRpdfguard{block') &&
         (!blockPositions.has(at) || body.startsWith(token.marked, at + token.marked.length))) {
       return {text: body, invalid: token.entry};
@@ -1127,7 +1247,7 @@ export function prepareLatexdiffComparison(marked: {before: string; after: strin
   }
   const recovery = recoveryAttempt ? {attempt: recoveryAttempt, focus,
     old: recoveryContext(before, groups, recoveryAttempt), next: recoveryContext(after, other, recoveryAttempt)} : undefined;
-  const protect = recovery || /\\RRpdfanchor\{[\w-]+\}\s*\\item\b/.test(before) ||
+  const protect = recovery || /\\RRpdfanchor\{[\w-]+\}\s*\\(?:item\b|begin\s*\{tabular\*?\})/.test(before) ||
     /\\RRpdfanchor\{[\w-]+\}\s*\\item\b/.test(after) || groups.length || oldArgs.size || newArgs.size || hasMath.test(before) || hasMath.test(after) || /\\RRpdfanchor\{[\w-]+\}\\label\b/.test(before) ||
     entries.some(entry => [entry.before, entry.after].some(side => /^\s*(?:\\begin\s*\{|[\[{])/.test(side)));
   const left = protect ? comparisonTokens(before, entries.length) : [];
@@ -1156,6 +1276,7 @@ export function prepareLatexdiffComparison(marked: {before: string; after: strin
   }
   return {
     labelEntries,
+    tableEntries: from.filter(t => t.blockPart === 'table').map(t => t.entry),
     aliases: reviewLabelAliases(before, after, labelEntries),
     before: markComparison(before, from),
     after: markComparison(after, to),
@@ -1565,6 +1686,7 @@ export async function generateLatexReviewPdf(input:LatexReviewPdfInput,onProgres
   const anchors=await readReviewAnchors(pdf,input.entries.map(entry=>entry.id),signal);
   signal?.throwIfAborted();
   for (const index of comparison.labelEntries.keys()) anchors[index].structureOnly = true;
+  for (const index of comparison.tableEntries) anchors[index].structureOnly = true;
   const duplicates = duplicateLabelWarnings(log);
   const warnings=[...new Set(log.split(/\r?\n/).filter(line=>/(?:LaTeX|Package).*Warning:|Overfull \\hbox/.test(line)
     && !(duplicates.length && /LaTeX Warning: (?:Label \x60|There were multiply-defined labels)/.test(line))))].slice(0,30);

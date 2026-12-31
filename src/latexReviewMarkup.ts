@@ -253,24 +253,47 @@ export function separateReviewDisplays(old: string, next: string): boolean {
   return !!from && !!to && from !== to;
 }
 
+type CasesSide = 'deletion' | 'before' | 'after';
+
 // Leave the row separator and its optional gap outside the strike box.
 // Never cut a cell through a macro argument or a nested array.
-function deletedCases(text: string): string | undefined {
+function casesBlock(text: string, side: CasesSide): string | undefined {
   const match = /^(\s*\\begin\s*\{cases\})([\s\S]*)(\\end\s*\{cases\}\s*)$/.exec(text);
   if (!match || /%|\\(?:begin|end|label|tag|noalign|intertext)\b/.test(match[2]!)) return;
   const cells = match[2]!.split(/(&|\\\\\*?(?:[ \t]*\[[ \t]*[+-]?[\d.]+[a-z]+[ \t]*\])?)/);
+  const validCell = side === 'deletion' ? isReviewMathAtom : intactMathAtom;
   for (let i = 0; i < cells.length; i += 2) {
     const cell = cells[i]!;
     if (!cell.trim()) continue;
-    if (!isReviewMathAtom(cell) || cell.endsWith('\\') ||
+    if (!validCell(cell) || cell.endsWith('\\') ||
         (cells[i - 1]?.startsWith('\\\\') && /^\s*\[/.test(cell))) return;
-    cells[i] = '\\DIFdel{' + cell + '}';
+    if (side !== 'after') cells[i] = '\\DIFdel{' + cell + '}';
   }
+  if (side === 'after') return text;
   return '{\\color{red}' + match[1] + cells.join('') + match[3] + '}';
 }
 
+// The change can start at the cases block or include the entire left side.
+// Never split a delimiter or macro argument that encloses the array.
+function casesExpression(body: string, side: CasesSide): string | undefined {
+  const start = body.search(/\\begin\s*\{cases\}/);
+  if (start < 0) return;
+  const lhs = body.slice(0, start), block = body.slice(start);
+  if (lhs.trim()) {
+    if (!/[=<>]\s*$/.test(lhs)) return;
+    if (side === 'deletion') {
+      if (!isReviewMathAtom(lhs) || /\\(?:left|right)\b/.test(lhs)) return;
+    } else if (!intactMathAtom(lhs)) return;
+  }
+  if (side !== 'deletion' && reviewDisplayKind(block) !== 'cases') return;
+  // An isolated old cases block already has its own deletion renderer.
+  if (side === 'before' && !lhs.trim()) return casesBlock(body, 'deletion');
+  const cases = casesBlock(block, side);
+  if (cases) return (side === 'after' || !lhs.trim() ? lhs : '\\DIFdel{' + lhs + '}') + cases;
+}
+
 export function markReviewDeletion(text: string): string {
-  return deletedCases(text) ?? '\\DIFdel{' + text + '}';
+  return casesBlock(text, 'deletion') ?? '\\DIFdel{' + text + '}';
 }
 
 // Keep the math verbatim, removing only active numbering commands in the
@@ -294,8 +317,17 @@ function withoutDisplayNumbering(body: string): string | undefined {
     }
     const arg = groupAt(body, i);
     if (!arg) return;
-    parts.push(body.slice(copied, start), ' ');
-    copied = i = arg.end;
+    // Stripping a standalone label or tag must not leave a blank line:
+    // amsmath treats it as a paragraph break inside the deleted display.
+    const line = body.lastIndexOf('\n', start - 1) + 1;
+    const newline = /^[ \t]*\r?\n/.exec(body.slice(arg.end));
+    if (newline && line >= copied && /^[ \t]*$/.test(body.slice(line, start))) {
+      parts.push(body.slice(copied, line));
+      copied = i = arg.end + newline[0].length;
+    } else {
+      parts.push(body.slice(copied, start), ' ');
+      copied = i = arg.end;
+    }
   }
   return parts.join('') + body.slice(copied);
 }
@@ -313,15 +345,8 @@ export function deletedReviewDisplay(text: string): string | undefined {
   const env = kind === 'equation' ? 'displaymath' : kind === 'align' || kind === 'multline' ? kind + '*' : kind;
   const open = outer[1] + '\\begin{' + env + '}', close = '\\end{' + env + '}' + outer[3];
   if (env === 'displaymath' || env === 'equation*') {
-    const start = body.search(/\\begin\s*\{cases\}/);
-    if (start >= 0) {
-      const lhs = body.slice(0, start), cases = deletedCases(body.slice(start));
-      // A delimiter or macro that encloses the array must not be split.
-      if (cases && (!lhs.trim() || (isReviewMathAtom(lhs) && /[=<>]\s*$/.test(lhs) &&
-          !/\\(?:left|right)\b/.test(lhs)))) {
-        return open + (lhs.trim() ? '\\DIFdel{' + lhs + '}' : lhs) + cases + close;
-      }
-    }
+    const cases = casesExpression(body, 'deletion');
+    if (cases) return open + cases + close;
   }
   return markReviewDeletion(open + body + close);
 }
@@ -330,6 +355,13 @@ export function deletedReviewDisplay(text: string): string | undefined {
 // the accent would consume the change command, not the letter u.
 const mathAccents = /^(?:dot|ddot|dddot|ddddot|hat|widehat|check|breve|acute|grave|tilde|widetilde|bar|vec|mathring|overline|underline|overrightarrow|overleftarrow)$/;
 const diffCommand = /\\DIF(?:add|del)(?:begin|end)?(?![A-Za-z@])/y;
+
+// A boundary in a display must not become the next argument of a command.
+export function safeDisplayFragment(fragment: string): boolean {
+  if (!balancedDelimiters(fragment) || /[_^]\s*$/.test(fragment)) return false;
+  const last = /\\([A-Za-z@]+)\s*$/.exec(fragment)?.[1];
+  return !last || (!mathAccents.test(last) && !/^(?:[dt]?frac|sqrt|tag|label|text|operatorname)$/.test(last));
+}
 
 // Apply the same label mapping to deleted statements and separate deleted
 // prose referring to them. Unchanged and added references keep the live key.
@@ -392,14 +424,13 @@ export function completeDisplayBody(text: string) {
 }
 
 export function displayTailReplacement(old: string, next: string, wholeDisplay = false): string | undefined {
-  // A cases block and its replacement can exceed the entire line when
-  // placed side by side. Keep the shared left side and equation number once.
-  if (old.length <= maxBlockLength && reviewDisplayKind(old) === 'cases' && intactMathAtom(next)) {
-    const cases = deletedCases(old);
-    if (cases) return '\\begin{array}[t]{@{}l@{}}\\displaystyle ' + cases +
-      '\\\\[4pt]\\displaystyle\\RRadd{' + next + '}\\end{array}';
-  }
-  if (wholeDisplay) {
+  if (old.length > maxBlockLength || next.length > maxBlockLength) return;
+  // latexdiff can comment out delimiters when matching across a cases boundary.
+  // Keep the added array intact and strike deleted cells individually.
+  const removed = casesExpression(old, 'before'), added = casesExpression(next, 'after');
+  if (removed || added) {
+    if (!intactMathAtom(removed ? next : old)) return;
+  } else if (wholeDisplay) {
     if (!completeDisplayBody(old) || !completeDisplayBody(next)) return;
   } else {
     if (!/\\(?:left|[bB]igg?l)\b/.test(old)) return;
@@ -408,8 +439,10 @@ export function displayTailReplacement(old: string, next: string, wholeDisplay =
   }
   // Keep shared terms, numbering and the review destination outside the
   // two rows. Wide expressions would run into the margin side by side.
-  return '\\begin{array}[t]{@{}l@{}}\\displaystyle\\RRdelmath{' + old.trim() +
-    '}\\\\[4pt]\\displaystyle\\RRadd{' + next.trim() + '}\\end{array}';
+  const first = removed ? ' ' + removed : '\\RRdelmath{' + old.trim() + '}';
+  const second = removed || added ? next : next.trim();
+  return '\\begin{array}[t]{@{}l@{}}\\displaystyle' + first +
+    '\\\\[4pt]\\displaystyle\\RRadd{' + second + '}\\end{array}';
 }
 
 function fraction(source: string, group: Group) {

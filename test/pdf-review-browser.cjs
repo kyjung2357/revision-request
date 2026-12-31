@@ -3,6 +3,7 @@
 require('tsx/cjs');
 const assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path'),http=require('node:http'),Module=require('node:module');
 const {spawn}=require('node:child_process'),{createHash}=require('node:crypto'),{PDFDocument,StandardFonts}=require('pdf-lib');
+const {PDFName,PDFString}=require('pdf-lib');
 const {proposalIdentity}=require('../src/request.ts'),{createPortableReviewPdf,updatePortableReviewPdfDecision}=require('../src/portableReviewPdf.ts');
 const {ReviewPdfDocumentStore}=require('../src/reviewPdfDocument.ts');
 const originalLoad=Module._load;
@@ -44,6 +45,13 @@ async function fixture(){
   }
  }
  pdf.addPage([300,750]).drawText('Last page uses a different paper size.',{x:10,y:710,size:12,font});
+ // Force one text baseline onto another change's button row. Other destinations
+ // have a mismatched page, an invalid ordinate, or no named destination at all.
+ pdf.catalog.set(PDFName.of('Names'),pdf.context.obj({Dests:{Names:[
+  PDFString.of('rrreview.entry0'),[page.ref,'XYZ',30,365,null],
+  PDFString.of('rrreview.entry1'),[pdf.getPage(1).ref,'XYZ',30,50,null],
+  PDFString.of('rrreview.entry2'),[page.ref,'XYZ',30,650,null],
+ ]}}));
  return createPortableReviewPdf(await pdf.save(),manifest,manifest.entries.map((e,i)=>({entryId:e.id,page:i===3?8:0,x:30,y:400-i*35})));
 }
 async function snapshot(){const s=await store.load(filename);return{type:'pdfState',base64:Buffer.from(s.bytes).toString('base64'),...s.review,readOnly};}
@@ -275,6 +283,19 @@ async function checkPreviewJump(){
  await send(reveal('entry2'));
  await poll('!!document.querySelector(\'[data-page-number="1"] .source-location\')');
  await poll('document.getElementById("pages").scrollTop<350');
+ const state=await snapshot();
+ const checkRow=async(id,y)=>{
+  await poll('(()=>{const m=document.querySelector(".source-location");return !!m&&Math.abs(parseFloat(m.style.top)/100-'+y+')<.00001})()');
+  assert.deepEqual(await cdp.eval('[...document.querySelectorAll(".pdf-control")].filter(b=>b.getAnimations().length).map(b=>b.dataset.entryId)'),[id,id,id]);
+ };
+ const fallback=id=>{const m=state.overview.markers.find(r=>r.entryId===id);return m.top+m.height*.75;};
+ await checkRow('entry2',fallback('entry2'));
+ await send(reveal('entry0'),reveal('entry1'));
+ await checkRow('entry1',fallback('entry1'));
+ await send(reveal('entry0'));
+ await checkRow('entry0',1-365/500);
+ assert.ok(await cdp.eval('document.querySelector(".source-location").getBoundingClientRect().right<=document.querySelector(".pdf-control.accepted").getBoundingClientRect().left+1'));
+ await capture('displaced-review-anchor');
  assert.equal(saveMessages.length,0);
  await cdp.eval('document.getElementById("pages").scrollTop=0');
  results.push('Preview jumps before PDF.js is ready, reuses the view, skips stale exports and leaves decisions untouched.');

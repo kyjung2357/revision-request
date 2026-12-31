@@ -557,6 +557,75 @@ const displayPaper = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\be
   'Before.', '\\begin{equation*}', 'F(x)=', oldCases.trimEnd(), '\\end{equation*}',
   'Next.', oldDisplay.trimEnd(), 'After.', '\\end{document}', ''].join('\n');
 
+const singleFormula = '  F_{s}(x)\n  =\n  s\\tan\\left(\\frac{1}{2}\\arctan\\left(\\frac{x}{s}\\right)\\right).';
+const casesFormula = [
+  '  F_{s,z}(x)', '  =', '  \\begin{cases}',
+  '    s\\tan\\!\\left(\\dfrac{\\arctan(s^{-1}x)}{2}\\right) & \\text{if } z=1, \\\\[6pt]',
+  '    \\dfrac{x}{2} & \\text{if } z=0, \\\\[6pt]',
+  '    s\\tanh\\!\\left(\\dfrac{\\operatorname{arctanh}(s^{-1}x)}{2}\\right) & \\text{if } z=-1.',
+  '  \\end{cases}',
+].join('\n');
+const removedFormula = '\\begin{equation*}\n  a=b+c.\n\\end{equation*}';
+const casesPaper = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+  'Suppose $z=1$.', '\\begin{equation*}', singleFormula, '\\end{equation*}',
+  'Separately,', removedFormula, 'Conversely,',
+  '\\begin{equation}\\label{eq:keep}', casesFormula, '\\end{equation}', '\\end{document}', ''].join('\n');
+const casesEdits = [entry(casesPaper, 'Suppose $z=1$.', 'Suppose $z\\in\\{-1,0,1\\}$.', 'condition'),
+  entry(casesPaper, singleFormula, casesFormula, 'expand'), entry(casesPaper, removedFormula, '', 'remove'),
+  entry(casesPaper, casesFormula, singleFormula, 'collapse')].map((e, index) => ({...e, index}));
+
+function checkCasesComparison(body: string) {
+  assert.deepEqual([...body.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m => m[1] + m[2]),
+    casesEdits.flatMap(e => ['anchor' + e.id, 'end' + e.id]));
+  assert.equal(body.match(/\\label\{eq:keep\}/g)?.length, 1);
+  for (const change of [casesEdits[1]!, casesEdits[3]!]) {
+    const region = body.split('\\RRpdfanchor{' + change.id + '}')[1]!.split('\\RRpdfend{' + change.id + '}')[0]!;
+    assert.doesNotMatch(region, /%DIFDELCMD|\\RRpdfguard/);
+    assert.equal(region.match(/\\begin\{cases\}/g)?.length, 1);
+    assert.equal(region.match(/&/g)?.length, 3);
+    assert.equal(region.match(/\\\\\[6pt\]/g)?.length, 2);
+    const added = region.split('\\\\[4pt]\\displaystyle\\RRadd{')[1]!.split('}\\end{array}')[0]!;
+    assert.equal(added.trim(), change.after.trim());
+    if (change.id === 'expand') assert.ok(region.includes('\\RRdelmath{' + singleFormula.trim() + '}'));
+    else {
+      assert.ok(region.includes('\\DIFdel{  F_{s,z}(x)\n  ='));
+      assert.equal(region.match(/\\DIFdel\{/g)?.length, 7);
+    }
+  }
+}
+
+test('ordinary formulas and cases retain changed left sides, cell boundaries and adjacent changes', () => {
+  const marked = prepareReviewSources(casesPaper, casesEdits);
+  const comparison = prepareLatexdiffComparison(marked, casesEdits);
+  for (const side of [comparison.before, comparison.after]) {
+    assert.doesNotMatch(side, /\\begin\{cases\}/);
+    const restored = comparison.restore(side);
+    assert.equal(restored.misplaced, undefined);
+    checkCasesComparison(restored.text);
+    assert.ok(comparison.restore(side.replace('\\RRpdfend{expand}', '')).misplaced);
+  }
+});
+
+test('a shared left side stays outside a replacement by cases', () => {
+  const source = displayPaper.replace(oldCases, newAtom);
+  const edits = [entry(source, newAtom, oldCases, 'rhs')];
+  const comparison = prepareLatexdiffComparison(prepareReviewSources(source, edits), edits);
+  assert.equal(comparison.before, comparison.after);
+  const {text, misplaced} = comparison.restore(comparison.after);
+  assert.equal(misplaced, undefined);
+  assert.ok(text.includes('F(x)=\n\\RRpdfanchor{rhs}\\begin{array}'));
+  assert.ok(text.includes('\\RRadd{' + oldCases + '}\\end{array}\\RRpdfend{rhs}'));
+});
+
+test('real PDF stacks ordinary formulas and cases in both directions with ordered destinations',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const out = await checkCompiledFixture(casesPaper, casesEdits);
+    const tex = await fs.readFile(path.join(out, 'review.tex'), 'utf8');
+    checkCasesComparison(tex.split('\\begin{document}').at(-1)!.replaceAll('\r\n', '\n'));
+    const anchors = await readReviewAnchors(await fs.readFile(path.join(out, 'review.pdf')), casesEdits.map(e => e.id));
+    assert.ok(anchors.every((a, i) => a.page === 0 && (!i || a.y < anchors[i - 1]!.y)));
+  });
+
 test('deleting a whole display keeps its cases, alignment tabs and row breaks inside one verified change', () => {
   const display = '\\begin{equation*}\nF(x)=\n' + oldCases + '\\end{equation*}\n';
   const entries = [entry(displayPaper, display, '', 'removed')];
@@ -611,6 +680,181 @@ test('an equation replaced by an alignment is restored as two complete displays 
     assert.notEqual(normal.before, normal.after, 'retain normal comparison for same-kind or incomplete environments');
   }
 });
+
+function booktabsFixture(reverse = false, nested = false) {
+  const spec = '\\begin{tabular*}{\\linewidth}{@{\\extracolsep{\\fill}}lc@{}}';
+  const method = nested ? '\\begin{tabular}{@{}c@{}}\n    First \\\\\n    Second\n  \\end{tabular}' : 'M';
+  const old = [spec, '  Group & Value \\\\', '  A & 1 \\\\'];
+  const next = [spec.replace('lc@', 'lcc@'), '  Group & Method & Value \\\\', '  A & ' + method + ' & 1 \\\\'];
+  const [from, to] = reverse ? [next, old] : [old, next];
+  const source = ['\\documentclass{article}', '\\usepackage{booktabs}', '\\usepackage{hyperref}', '\\begin{document}',
+    '\\begin{table}', '\\centering', from[0], '  \\toprule', from[1], '  \\midrule', from[2],
+    '  \\bottomrule', '\\end{tabular*}', '\\end{table}', '\\end{document}', ''].join('\n');
+  const entries = from.map((before, i) => ({...entry(source, before, to[i], 'row' + i), index: 6 + i}));
+  return {source, entries};
+}
+
+test('booktabs column edits keep independent, ordered guards and rules outside marked cells', () => {
+  for (const reverse of [false, true]) {
+    const {source, entries} = booktabsFixture(reverse, true);
+    const marked = prepareReviewSources(source, entries);
+    for (const attempt of [0, 1, 2, 3]) {
+      const cmp = prepareLatexdiffComparison(marked, entries, attempt, attempt ? 6 : undefined);
+      assert.deepEqual(cmp.tableEntries, [0]);
+      assert.equal(cmp.before, cmp.after);
+      const {text, misplaced} = cmp.restore(cmp.after);
+      assert.equal(misplaced, undefined);
+      assert.match(text, /lcc@\{\}\}\s*\\noalign\{\\RRpdfanchor\{row0\}\\RRpdfend\{row0\}\}\s*\\toprule/);
+      assert.match(text, /Value\\RRpdfend\{row1\}\\\\\s*\\midrule/);
+      assert.match(text, /1\\RRpdfend\{row2\}\\\\\s*\\bottomrule/);
+      assert.ok(text.includes(reverse ? '\\RRdeltext{\\mbox{Method}}' : '\\RRadd{Method}'));
+      assert.ok(text.includes(reverse ? '\\RRdeltext{\\mbox{\\begin{tabular}' : '\\RRadd{\\begin{tabular}'));
+      assert.doesNotMatch(text, /\\RRpdfguard|\\RR(?:add|deltext)\{(?:Group|Value)/);
+      for (const e of entries) {
+        const guard = '\\RRpdfanchor{' + e.id + '}';
+        for (const value of ['', guard + guard, '%' + guard, '\\DIFaddbeginFL ' + guard, '\\emph{' + guard]) {
+          assert.equal(cmp.restore(cmp.after.replace(guard, value)).misplaced?.id, e.id);
+        }
+      }
+    }
+  }
+});
+
+test('booktabs aligns repeated cells with the changed column even for partial row entries', () => {
+  const source = ['\\begin{document}', '\\begin{tabular}{lcc}', '\\toprule',
+    'Group & Method & Value \\\\', '\\midrule', '\\addlinespace[.5\\baselineskip]',
+    'A', ' & X', ' & X \\\\', '\\bottomrule', '\\end{tabular}', '\\end{document}'].join('\n');
+  const entries = [entry(source, 'lcc', 'lc', 'spec'),
+    entry(source, ' & Method', '', 'header'), entry(source, ' & X\n', '', 'remove')];
+  const marked = prepareReviewSources(source, entries);
+  const cmp = prepareLatexdiffComparison(marked, entries);
+  const {text, misplaced} = cmp.restore(cmp.after);
+  assert.equal(misplaced, undefined);
+  assert.ok(text.includes('A & \\RRdeltext{\\mbox{X}} & X\\RRpdfend{remove}'));
+  assert.ok(text.includes('\\addlinespace[.5\\baselineskip]'));
+});
+
+test('booktabs protection skips broken alignments, unsafe cells and unlike row boundaries', () => {
+  const {source, entries} = booktabsFixture(false, true);
+  const marked = prepareReviewSources(source, entries);
+  for (const after of [marked.after.replace('\\end{tabular}', ''), marked.after.replace('First', '\\stepcounter{page}'),
+    marked.after.replace('First', '\\input{other}'), marked.after.replace('Method', '\\multicolumn{2}{c}{Header}'),
+    marked.after.replace('Method', 'one & two'), marked.after.replace('Method', 'bad %'),
+    marked.after.replace('\\midrule', '\\bottomrule'), marked.after.replace('First', 'x'.repeat(33000))]) {
+    assert.deepEqual(prepareLatexdiffComparison({before: marked.before, after}, entries).tableEntries, []);
+  }
+});
+
+test('real booktabs PDFs preserve column, header and row destinations for addition and nested deletion',
+  {skip:process.env.RR_TEST_LATEX !== '1'}, async () => {
+    for (const reverse of [false, true]) {
+      const {source, entries} = booktabsFixture(reverse, reverse);
+      const dir = await checkCompiledFixture(source, entries, undefined, reverse ? 3 : undefined, reverse ? 6 : undefined);
+      const anchors = await readReviewAnchors(await fs.readFile(path.join(dir, 'review.pdf')), entries.map(e => e.id));
+      assert.ok(anchors.every(a => a.page === 0) && anchors[0].y > anchors[1].y && anchors[1].y > anchors[2].y);
+      const tex = (await fs.readFile(path.join(dir, 'review.tex'), 'utf8')).split('\\begin{document}').at(-1)!;
+      assert.doesNotMatch(tex, /\\RRpdfguard|\\DIF/);
+      assert.match(tex, /\\noalign\{\\RRpdfanchor\{row0\}\\RRpdfend\{row0\}\}\s*\\toprule/);
+      assert.doesNotMatch(await fs.readFile(path.join(dir, 'review.log'), 'utf8'),
+        /Misplaced \\noalign|Extra alignment tab|duplicate ignored|Overfull \\hbox/i);
+    }
+  });
+
+function splitDisplayFixture(reverse = false) {
+  let source = '\\documentclass{article}\n\\usepackage{amsmath}\n\\usepackage{hyperref}\n\\begin{document}\nIntro.\n';
+  const entries: PdfReviewSourceEntry[] = [];
+  function edit(id: string, before: string, after: string) {
+    if (reverse && after) [before, after] = [after, before];
+    const start = source.length;
+    source += before;
+    entries.push({id, index: entries.length + 15, before, after, start, end: source.length});
+  }
+  edit('open', '\\begin{equation*}\n  x\n', '\\begin{equation} \\label{eq:sample}\n  y\n  :=\n  c\n');
+  source += '  =\n';
+  edit('close', '  a\n  =\n  b.\n\\end{equation*}\n', '  d.\n\\end{equation}\n');
+  source += '\\begin{enumerate}\n\\item First.\n';
+  edit('head', '\\begin{align}\n  p &= q \\notag\\\\[6pt]\n  &\n', '\\begin{equation}\\label{eq:move}\n  p=q\n');
+  source += '  =\n';
+  edit('middle', '  a + b\n', '  c + d\n');
+  source += '  + e.\n';
+  edit('tail', '  \\label{eq:move}\n\\end{align}\n', '\\end{equation}\n');
+  edit('remove', '\\item Remove this item.\n', '');
+  source += '\\item\\label{item:keep} Keep. See \\eqref{eq:move}.\n\\end{enumerate}\n' +
+    '\\begin{equation}\\label{eq:last}v=w.\\end{equation}\n\\end{document}\n';
+  return {source, entries};
+}
+
+test('split displays require every independent guard in order and a safe output context', () => {
+  for (const reverse of [false, true]) {
+    const {source, entries} = splitDisplayFixture(reverse);
+    const marked = prepareReviewSources(source, entries);
+    for (const attempt of [0, 1, 2, 3]) {
+      const cmp = prepareLatexdiffComparison(marked, entries, attempt, attempt ? 16 : undefined);
+      assert.equal(cmp.before, cmp.after);
+      const {text, misplaced} = cmp.restore(cmp.after);
+      assert.equal(misplaced, undefined);
+      assert.deepEqual([...text.matchAll(/\\RRpdf(anchor|end)\{(\w+)\}/g)].map(m => m[1] + m[2]),
+        entries.flatMap(e => ['anchor' + e.id, 'end' + e.id]));
+      assert.equal(text.split('\\label{eq:move}').length, 2);
+      assert.match(text, /\\RRpdfdeleteditems\{0\}/);
+      for (const e of entries.slice(0, 5)) {
+        const guard = '\\RRpdfend{' + e.id + '}';
+        for (const replacement of ['', '%' + guard, guard + guard]) {
+          assert.equal(cmp.restore(cmp.after.replace(guard, replacement)).misplaced?.id, e.id);
+        }
+      }
+      const middle = '\\RRpdfanchor{middle}';
+      assert.equal(cmp.restore(cmp.after.replace(middle, 'stray' + middle)).misplaced?.id, 'middle');
+      const head = '\\RRpdfanchor{head}';
+      for (const prefix of ['\\DIFadd{', '\\DIFdelbegin ', '\\emph{', '$']) {
+        assert.equal(cmp.restore(cmp.after.replace(head, prefix + head)).misplaced?.id, 'head');
+      }
+    }
+  }
+  assert.ok(isStructureOnlyChange('\\label{eq:moved}\n\\end{align}', '\\end{equation}'));
+  assert.ok(!isStructureOnlyChange('a\\label{eq:moved}\n\\end{align}', 'b\\end{equation}'));
+});
+
+test('split displays do not absorb incomplete, unsafe or separate environments', () => {
+  const {source, entries} = splitDisplayFixture();
+  const marked = prepareReviewSources(source, entries.slice(0, 2));
+  for (const after of [marked.after.replace('\\end{equation}', '\\end{align}'),
+    marked.after.replace('  c\n', '  x^\n'), marked.after.replace('  c\n', '  \\ddot\n'),
+    marked.after.replace('  d.', '\\input{other}'), marked.after.replace('  d.', '\\left(d.'),
+    marked.after.replace('  d.', '^^61'), marked.after.replace('  d.', 'd'.repeat(33000)),
+    marked.after.replace('  d.', '\\end{equation}\n\\begin{equation}d.'),
+    marked.after.replace('  d.', '  d. % hidden'), marked.after.replace('  d.', '  \\frac{d'),
+    marked.after.replace('\\end{equation}', '\\end{equation} Extra.')]) {
+    const cmp = prepareLatexdiffComparison({before:marked.before, after}, entries.slice(0, 2));
+    assert.notEqual(cmp.before, cmp.after);
+    assert.ok(cmp.before.includes('\\begin{equation*}'));
+  }
+});
+
+test('real PDF keeps split display destinations, moved labels and adjacent enumerate deletion in both directions',
+  {skip:process.env.RR_TEST_LATEX !== '1'}, async () => {
+    for (const reverse of [false, true]) {
+      const {source, entries} = splitDisplayFixture(reverse);
+      const dir = reverse ? await checkCompiledFixture(source, entries) : await checkCompiledFixture(source, entries, undefined, 1, 15);
+      const anchors = await readReviewAnchors(await fs.readFile(path.join(dir, 'review.pdf')), entries.map(e => e.id));
+      for (let i = 1; i < anchors.length; i++) {
+        const prev = anchors[i-1], curr = anchors[i];
+        assert.ok(curr.page > prev.page || (curr.page === prev.page &&
+          (curr.y < prev.y || (curr.y === prev.y && curr.x > prev.x))), curr.entryId);
+      }
+      const tex = (await fs.readFile(path.join(dir, 'review.tex'), 'utf8')).split('\\begin{document}').at(-1)!;
+      assert.doesNotMatch(tex, /\\RRpdfguard|%DIFDELCMD/);
+      assert.ok(tex.includes(reverse ? '\\RRadd{\\begin{align}' : '\\RRdelblock{\\begin{align*}'));
+      assert.ok(tex.includes('\\\\[6pt]'));
+      const aux = await fs.readFile(path.join(dir, 'review.aux'), 'utf8');
+      assert.equal(aux.split('\\newlabel{eq:move}').length, 2);
+      assert.ok(aux.includes('\\newlabel{eq:move}{{' + (reverse ? 1 : 2) + '}'));
+      assert.ok(aux.includes('\\newlabel{eq:last}{{' + (reverse ? 2 : 3) + '}'));
+      assert.ok(aux.includes('\\newlabel{item:keep}{{2}'));
+      assert.doesNotMatch(await fs.readFile(path.join(dir, 'review.log'), 'utf8'),
+        /duplicate ignored|multiply defined|undefined references|destination with the same identifier/i);
+    }
+  });
 
 test('a document with only a label ships one page for its decision',
   {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
@@ -968,6 +1212,12 @@ test('display protection excludes prose, alignment tabs, broken groups and parti
   assert.ok(changed(old, 'g(x)', '\\begin{equation}', '\\end{displaymath}'));
   assert.ok(changed('\\left(f(x)', 'g(x)'));
   assert.ok(changed('\\frac{\\left(x}{y\\right)}' + old, 'a'));
+  for (const invalid of ['\\left(F=' + oldCases, 'F=' + oldCases.replace('a &', '\\frac{x} &'),
+    'F=' + oldCases.replace('b &', '\\left(b &'), 'F=' + oldCases.replace('c &', '\\tag{1}c &'),
+    'F=' + oldCases.replace('\\end{cases}', ''), 'F=' + oldCases + '+x']) {
+    assert.ok(changed(old, invalid.trim()));
+    assert.ok(changed(invalid.trim(), old));
+  }
   for (const invalid of ['a&b', 'a\\\\b', 'a\\right)', '\\left(a', '\\middle|', '\\frac{x}',
     '\\dfrac{a}{\\tfrac{b}}', '\\label{other}x', 'x^', '_x', '\\tag{1}x', 'x'.repeat(33000)]) {
     assert.ok(changed(old, invalid), invalid.slice(0, 30));

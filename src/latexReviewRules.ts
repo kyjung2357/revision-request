@@ -23,7 +23,8 @@ export function isStructureOnlyChange(before: string | null, after: string | nul
   if (before === after) return false;
   // Braces, alignment tabs and spaces can change the meaning of real content.
   // Only discard grouping characters in fragments made entirely of layout.
-  const layout = (text: string) => !withoutCommentText(text)
+  // Moving a label together with a display delimiter has no visible text.
+  const layout = (text: string) => !withoutCommentText(text).replace(labels, '')
     .replace(/\\(?:begin|end)\s*\{(?:proof|equation|align|multline|gather|displaymath)\*?\}|\\color\s*\{(?:blue|red)\}|\\(?:noindent|medskip|smallskip|bigskip|par)\b|\\\\(?:\[[^\]]*\])?/g, '')
     .replace(/[{}\s]/g, '');
   if (layout(before ?? '') && layout(after ?? '')) return true;
