@@ -230,6 +230,7 @@
   {
     \group_begin:
       \__rrreview_deletion_color:
+      \emergencystretch=\linewidth
       \RRstrikeheadings
       \tl_clear:N \l__rrreview_block_tl
       \__rrreview_block_scan: #1 \q_stop
@@ -253,6 +254,16 @@
     \let\RR@originalhead\deferred@thm@head
     \def\deferred@thm@head##1{\RR@originalhead{%
       \RRoriginalsout{\mbox{##1\unskip}}\hskip\thm@headsep}}}%
+  % ntheorem sets the heading as the first list label. Restore the normal
+  % label formatter before the body can open a nested list.
+  \@ifpackageloaded{ntheorem}{%
+    \let\RR@originalthm\@thm
+    \def\@thm{%
+      \let\RR@originalitem\@item
+      \def\@item[####1]{%
+        \let\@item\RR@originalitem
+        \@item[{\RRoriginalsout{\mbox{####1}}}]}%
+      \RR@originalthm}}{}%
   % ntheorem's qedsymbol is a token register, not amsthm's printable macro.
   \@ifpackageloaded{amsthm}{%
     \let\RR@originalqed\qedsymbol

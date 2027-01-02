@@ -3161,7 +3161,7 @@ async function runOriginalLineTests(width) {
       assert.equal(await cdp.evaluate('window.__messages.some(message=>["decide","decideFile","editPending","editAndAccept","ignoreEdited"].includes(message.type))'),false);
       await screenshot('original-line-'+width+'-'+(unified?'unified':'split'));
     });
-    await runTest(label+': the banner refresh targets the conflicting pending original and respects edit locks',async()=>{
+    await runTest(label+': one click refreshes the file even with one conflict and respects edit locks',async()=>{
       await reset(unified);
       const selector = '.pane-banner.left .original-refresh-button';
       assert.equal(await cdp.evaluate('document.querySelectorAll(".original-refresh-button").length'),1);
@@ -3186,7 +3186,7 @@ async function runOriginalLineTests(width) {
       assert.equal(view.disabled,true);assert.equal(view.pdfDisabled,true);assert.equal(view.refreshDisabled,false);
       await quickToggle(true);
       await clickReviewSurface(selector);
-      assert.deepEqual(await payloads(),[{type:'refreshOriginal',filePath:fixture.files[0].path,hunkId:'grow',rawRevision:'current-rr-json'}]);
+      assert.deepEqual(await payloads(),[{type:'refreshOriginal',filePath:fixture.files[0].path,rawRevision:'current-rr-json'}]);
       assert.equal((await quickSnapshot()).enabled,false);
       assert.ok(await cdp.evaluate('window.__review.files[0].hunks.every(hunk=>hunk.decision==="pending")'));
       assert.equal((await originalLineSnapshot('shrink')).refreshDisabled,true,'Awaiting refresh locks other proposals');
@@ -3203,8 +3203,7 @@ async function runOriginalLineTests(width) {
       }
       assert.equal(await cdp.evaluate('window.__messages.some(message=>["editPending","editAndAccept","ignoreEdited"].includes(message.type))'),false,'Navigation never saves or accepts the draft');
     });
-    await runTest(label+': banner refresh chooses a pending original and prioritizes conflicts',async()=>{
-      const options='.refresh-original-dialog .refresh-option[data-refresh-id]';
+    await runTest(label+': banner refresh sends one file-wide action without a dialog with or without conflicts',async()=>{
       const payloads=()=>cdp.evaluate('window.__messages.filter(m=>m.type==="refreshOriginal")');
       for(const conflicts of [false,true]) {
         await reset(unified);
@@ -3215,12 +3214,10 @@ async function runOriginalLineTests(width) {
         }
         await cdp.evaluate('window.__setReview('+JSON.stringify(next)+')');await settle();
         await clickReviewSurface('.pane-banner.left .original-refresh-button');
-        const ids=await cdp.evaluate('[...document.querySelectorAll('+JSON.stringify(options)+')].map(node=>node.dataset.refreshId).sort()');
-        assert.deepEqual(ids,conflicts?['delete','shrink']:['delete','grow','shrink']);
-        assert.deepEqual(await payloads(),[],'Opening a chooser does not refresh any proposals');
-        await clickReviewSurface('.refresh-option[data-refresh-id="shrink"]');
-        assert.deepEqual(await payloads(),[{type:'refreshOriginal',filePath:next.files[0].path,hunkId:'shrink',rawRevision:next.rawRevision}]);
-        assert.equal(await cdp.evaluate('Boolean(document.querySelector(".refresh-original-dialog"))'),false);
+        assert.equal(await cdp.evaluate('Boolean(document.querySelector("dialog[open]"))'),false);
+        await clickReviewSurface('.pane-banner.left .original-refresh-button');
+        assert.deepEqual(await payloads(),[{type:'refreshOriginal',filePath:next.files[0].path,rawRevision:next.rawRevision}]);
+        assert.equal(await cdp.evaluate('window.__messages.some(m=>m.type==="decide"||m.type==="decideFile")'),false);
         await cdp.evaluate('window.__setReview(structuredClone(window.__review))');await settle();
       }
     });
@@ -4736,6 +4733,91 @@ async function runPdfReviewTests(width) {
       await set({...pdf,available:true});
       assert.equal(await cdp.evaluate('document.querySelector(".pdf-review-generate").disabled'),false);
       assert.deepEqual(await sent(),[{type:'generateReviewPdf',revision:fixture.revision},{type:'importPdfReview',revision:fixture.revision}]);
+    });
+    await runTest(width+'px '+mode+': lost PDF requests, Stop and status replies recover without a second build',async()=>{
+      await set(pdf);await cdp.evaluate('window.__messages=[]');
+      await cdp.evaluate(`(() => {
+        const schedule=window.setTimeout, clear=window.clearTimeout, now=Date.now, timers=new Map();
+        let id=0, offset=0;
+        Date.now=()=>now()+offset;
+        window.setTimeout=(fn,ms,...args)=>{
+          if(ms!==5000 && ms!==15000) return schedule(fn,ms,...args);
+          timers.set(--id,{fn,ms});return id;
+        };
+        window.clearTimeout=k=>timers.delete(k)||clear(k);
+        window.__stepPdf=ms=>{
+          const hit=[...timers].find(([,v])=>v.ms===ms);
+          if(!hit) throw Error('Missing PDF timer '+ms);
+          timers.delete(hit[0]);offset+=ms;hit[1].fn();
+        };
+        window.__agePdf=ms=>{offset+=ms;};
+        window.__endPdfClock=()=>{window.setTimeout=schedule;window.clearTimeout=clear;Date.now=now;delete window.__stepPdf;delete window.__agePdf;};
+      })()`);
+      const step=async ms=>{await cdp.evaluate('window.__stepPdf('+ms+')');await settle();};
+      const check=()=>cdp.evaluate('window.__messages.filter(m=>m.type==="checkPdfGeneration").at(-1)');
+      const status=()=>cdp.evaluate('document.querySelector(".pdf-generation-status [role=status]").textContent');
+      const ready=()=>cdp.evaluate('!document.querySelector(".pdf-review-generate").disabled && document.querySelector(".pdf-review-cancel").hidden && !!document.querySelector(".button-accept:enabled")');
+      try {
+        await click('.pdf-review-generate');
+        const first=(await rawSent())[0].buildId;
+        await step(5000);
+        const late=await check();assert.equal(late.buildId,first);
+        await step(5000);
+        assert.match(await status(),/unconfirmed/i);assert.ok(await ready());
+        await click('.pdf-review-generate');
+        const buildId=(await rawSent()).at(-1).buildId;
+        assert.notEqual(buildId,first);
+        const progress={stage:'compiling',startedAt:Date.now(),message:'Pass 1',buildId,cancellable:true};
+        await event({...late,type:'pdfGenerationStatus',busy:false,progress:null});
+        await event({type:'pdfGenerationProgress',progress:{...progress,buildId:first}});
+        await event({type:'pdfGenerationProgress',buildId:first,progress:null});
+        await event({type:'pdfGenerationResult',buildId:first,outcome:'cancelled'});
+        assert.match(await status(),/Requesting/);
+        await click('.pdf-review-cancel');
+        await step(5000);await step(5000);
+        assert.match(await status(),/Cancellation unconfirmed/);assert.ok(await ready());
+        await click('.pdf-check-status');
+        await event({...await check(),type:'pdfGenerationStatus',busy:true,progress});
+        assert.equal(await status(),'Pass 1');
+        await event({type:'busy',busy:true});
+        await step(15000);
+        await event({...await check(),type:'pdfGenerationStatus',busy:true,progress});
+        assert.equal(await status(),'Pass 1');
+        await cdp.evaluate('window.__agePdf(160000)');
+        await step(15000);
+        await event({...await check(),type:'pdfGenerationStatus',busy:true,progress});
+        assert.match(await status(),/No new progress/);
+        await click('.pdf-check-status');
+        await event({...await check(),type:'pdfGenerationStatus',busy:true,progress});
+        await click('.pdf-review-cancel');
+        const stops=async()=> (await rawSent()).filter(m=>m.type==='cancelReviewPdf').length;
+        const before=await stops();
+        await step(5000);
+        const missingStop={...await check(),type:'pdfGenerationStatus',busy:true,progress};
+        await event(missingStop);await event(missingStop);
+        assert.equal(await stops(),before+1);
+        assert.deepEqual((await rawSent()).at(-1),{type:'cancelReviewPdf',buildId});
+        await event({type:'pdfGenerationProgress',progress:{...progress,stage:'cancelling',cancellable:false,message:'Stopping…'}});
+        await step(5000);
+        assert.match(await status(),/Cancellation unconfirmed/);
+        assert.ok(await cdp.evaluate('document.querySelector(".pdf-review-generate").disabled && !document.querySelector(".pdf-check-status").disabled'));
+        await click('.pdf-check-status');
+        await event({...await check(),type:'pdfGenerationStatus',busy:false,progress:null,result:{buildId,outcome:'cancelled'}});
+        assert.ok(await ready());assert.match(await status(),/cancelled/);
+        assert.equal((await rawSent()).filter(m=>m.type==='generateReviewPdf').length,2);
+        await click('.pdf-review-generate');
+        await step(5000);
+        await event({...await check(),type:'pdfGenerationStatus',busy:false,progress:null});
+        assert.match(await status(),/No active PDF build/);assert.ok(await ready());
+        await click('.pdf-review-generate');
+        const last=(await rawSent()).at(-1).buildId;
+        await event({type:'busy',busy:true});
+        await event({type:'pdfGenerationProgress',buildId:last,progress:null});
+        await event({type:'pdfGenerationResult',buildId:last,outcome:'cancelled'});
+        await step(5000);
+        await event({...await check(),type:'pdfGenerationStatus',busy:false,progress:null,result:{buildId:last,outcome:'cancelled'}});
+        assert.ok(await ready());
+      } finally {await cdp.evaluate('window.__endPdfClock()');}
     });
     await runTest(width+'px '+mode+': Stop works before the first reply and during confirmation',async()=>{
       const narrow=width===620;

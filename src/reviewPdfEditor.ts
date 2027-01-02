@@ -80,7 +80,7 @@ export class ReviewPdfEditor implements vscode.CustomReadonlyEditorProvider, vsc
     const mismatch = target.identity !== location.requestIdentity;
     if (mismatch || target.indexes.get(location.hunkId) !== location.entryIndex) {
       const notice = mismatch ? 'This PDF belongs to an earlier review. Generate a new PDF to jump to the current changes.'
-        : 'This change is missing from the saved review PDF. Generate a new PDF for the current pending changes.';
+        : 'This change is missing from the saved review PDF. Review it in the .rr preview.';
       if (session.lastJump !== location) void vscode.window.showWarningMessage(notice);
       await sendPdfMessage(session, {type: 'pdfNavigationNotice', exportId: target.exportId, notice}, current);
       if (current()) {

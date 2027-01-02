@@ -289,3 +289,24 @@ test('deep opaque groups are scanned without recursion or changing their content
   const source = del('{'.repeat(20000) + String.raw`\begin{equation}x=y` + '}'.repeat(20000));
   assert.deepEqual(adaptLatexReviewMarkup(source), {text: source});
 });
+
+test('expose standalone neutralized correction ink with a display in a deleted statement', () => {
+  for (const [name, prefix] of [['lemma', '  Take $x$.\n'], ['proof', '']] as const) {
+    const header = '\\begin{' + name + '}\n' + prefix;
+    const body = 'Let $u$ satisfy\n\\begin{equation}\nu=2.\n\\end{equation}\nThen $u>0$.';
+    const tail = '\n\\end{' + name + '}\n';
+    const wrap = '{\\relax{}' + body + '}';
+    const input = header + wrap + tail;
+    const expected = header + body + tail;
+    for (const sep of ['\n', '\r\n']) {
+      const marked = markReviewDeletion(input.replaceAll('\n', sep));
+      assert.equal(marked, del(expected.replaceAll('\n', sep)));
+      assert.deepEqual(adaptLatexReviewMarkup(marked), {text:block(expected.replaceAll('\n', sep))});
+    }
+    for (const part of ['\\foo\n' + wrap, '\\foo{\n' + wrap + '\n}', 'Text ' + wrap, wrap + ' continued',
+      wrap.replace('\\relax{}',''), wrap.replace('Let','\\small Let'), wrap.replace('Let','Let\\bfseries'),
+      wrap.replace('\\end{equation}', ''), '{\\relax{}Text only.}']) {
+      assert.equal(markReviewDeletion(header + part + tail), del(header + part + tail));
+    }
+  }
+});

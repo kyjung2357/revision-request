@@ -1,6 +1,7 @@
 import { diffArrays } from 'diff';
 import { computeHunks, renderAccepted, type Decision, type Hunk, type RequestFile } from './core';
-import { keepPendingEntries, parseSavedRequestDocument, patchRequestOriginalBlock, resolveRequest, type ResolvedRequest } from './request';
+import { keepPendingEntries, parseSavedRequestDocument, patchRequestOriginalBlocks, type OriginalRefresh, resolveRequest, type ResolvedRequest } from './request';
+import { checkTagLimit } from './reviewTags';
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const CONFLICT = 'The original changed inside this pending block. Refresh its original, ignore the change, or create a fresh request.';
@@ -241,60 +242,80 @@ export function reconfigureTrackedReview(value: TrackedReview, file: RequestFile
   }
   return transitionTrackedReview({...review, entries}, decisions);
 }
-/** Use the current source for one pending block after proving both of its boundaries. */
-export function refreshPendingOriginal(text: string, baseline: string, tracking: TrackedReview, hunkId: string):
-  {text: string; baseline: string; tracking: TrackedReview} {
+function crossesBoundary(edits: Edit[], boundary: number): boolean {
+  const edit = edits[upperBound(edits, boundary, item => item.oldStart) - 1];
+  return !!edit && edit.oldStart < boundary && boundary < edit.oldEnd;
+}
+
+/** Prove the saved ranges against one snapshot, then rebuild all refreshed anchors together. */
+export function refreshPendingOriginal(text: string, baseline: string, tracking: TrackedReview, hunkId?: string) {
   const current = validateTrackedReview(tracking);
-  const selected = current.entries.find(entry => entry.hunk.id === hunkId);
-  if (!selected || selected.decision !== 'pending' || !selected.hunk.oldLines) throw new Error('Only an original block of a pending change can be refreshed.');
-  if (!selected.conflict) return {text, baseline, tracking};
+  const candidates = current.entries.filter(entry => (hunkId === undefined || entry.hunk.id === hunkId) &&
+    entry.decision === 'pending' && entry.hunk.oldLines > 0);
+  if (!candidates.length) throw new Error('Only an original block of a pending change can be refreshed.');
+  if (!candidates.some(entry => entry.conflict)) return {text, baseline, tracking, skipped: 0};
 
   const request = parseSavedRequestDocument(text);
   const previous = resolveRequest(request, '', baseline);
   const expected = createTrackedReview(previous.file, previous.decisions);
-  const anchor = expected.entries.find(entry => entry.hunk.id === hunkId);
-  const selectedIndex = previous.entryIndexByHunkId[hunkId];
-  const unclear = 'The current original block cannot be located safely. Create a fresh request.';
-  if (!anchor || anchor.decision !== 'pending' || selectedIndex === undefined || current.path !== request.path || selected.start === selected.end) {
-    throw new Error(unclear);
-  }
+  const anchors = new Map(expected.entries.map(entry => [entry.hunk.id, entry]));
   const {edits, reverse} = compareSourceEdits(expected.text, current.text, 200);
-  for (const alignment of [edits, reverse]) {
-    const [start, end] = mappedRange(anchor, alignment);
-    if (start !== selected.start || end !== selected.end || alignment.some(edit =>
-      edit.oldStart < anchor.end && edit.oldEnd > anchor.start &&
-      (edit.oldStart < anchor.start || edit.oldEnd > anchor.end))) {
-      throw new Error(unclear);
+  const updates = new Map<number, OriginalRefresh>();
+  const parts: string[] = [];
+  let cursor = 0, skipped = 0;
+  const unclear = 'The current original block cannot be located safely. Create a fresh request.';
+  for (const selected of candidates) {
+    if (!selected.conflict) continue;
+    const anchor = anchors.get(selected.hunk.id);
+    const index = previous.entryIndexByHunkId[selected.hunk.id];
+    if (!anchor || anchor.decision !== 'pending' || index === undefined || current.path !== request.path) throw new Error(unclear);
+    if (selected.start === selected.end || [edits, reverse].some(alignment => {
+      const [start, end] = mappedRange(anchor, alignment);
+      return start !== selected.start || end !== selected.end ||
+        crossesBoundary(alignment, anchor.start) || crossesBoundary(alignment, anchor.end);
+    })) {
+      if (hunkId !== undefined) throw new Error(unclear);
+      skipped++;
+      continue;
     }
+    // Accepted changes affect the diff coordinates, but never the baseline offsets.
+    const {start, end, oldLines, draftAfter} = anchor.hunk;
+    if (start < cursor) throw new Error(unclear);
+    const saved = current.text.slice(selected.start, selected.end);
+    const before = saved.replace(/\r\n|\r/g, '\n').replace(/\n$/, '');
+    const original = request.request[index]!;
+    const after = original.after === null ? null : draftAfter;
+    if (after === undefined) throw new Error('The proposed text is unavailable. Reopen the request before refreshing.');
+    // A multiline original may have become a single line. Never drop tags
+    // or let this one block prevent the rest of a file refresh.
+    if (hunkId === undefined && before !== after) {
+      try { checkTagLimit({...original, before, after}, index, original); }
+      catch { skipped++; continue; }
+    }
+    parts.push(baseline.slice(cursor, start), saved);
+    cursor = end;
+    updates.set(index, {before, after, oldLines, newLines: countLines(saved)});
   }
-
-  const savedBlock = current.text.slice(selected.start, selected.end);
-  const oldBlock = anchor.hunk;
-  const nextBaseline = baseline.slice(0, oldBlock.start) + savedBlock + baseline.slice(oldBlock.end);
-  const before = savedBlock.replace(/\r\n|\r/g, '\n').replace(/\n$/, '');
-  const after = request.request[selectedIndex]!.after === null ? null : oldBlock.draftAfter;
-  if (after === undefined) throw new Error('The proposed text is unavailable. Reopen the request before refreshing.');
-  const updated = patchRequestOriginalBlock(text, selectedIndex, oldBlock.oldLines, countLines(savedBlock), before, after);
+  if (!updates.size) return {text, baseline, tracking, skipped};
+  parts.push(baseline.slice(cursor));
+  const nextBaseline = parts.join('');
+  const {text: updated, indices} = patchRequestOriginalBlocks(text, updates);
   const next = resolveRequest(parseSavedRequestDocument(updated), '', nextBaseline);
-  const removed = before === after;
   const oldByIndex = new Map(current.entries.map(entry => [previous.entryIndexByHunkId[entry.hunk.id], entry]));
   const entries = next.hunks.map(hunk => {
-    const index = next.entryIndexByHunkId[hunk.id]!;
-    const oldIndex = removed && index >= selectedIndex ? index + 1 : index;
+    const oldIndex = indices[next.entryIndexByHunkId[hunk.id]!]!;
     const entry = oldByIndex.get(oldIndex);
-    if (!entry || next.decisions[hunk.id] !== entry.decision) throw new Error('Refreshing this block would change another review decision.');
-    if (oldIndex === selectedIndex) {
-      if (hunk.start !== oldBlock.start || hunk.before !== savedBlock || hunk.draftAfter !== oldBlock.draftAfter) {
-        throw new Error(unclear);
-      }
+    if (!entry || next.decisions[hunk.id] !== entry.decision) throw new Error('Refreshing would change another review decision.');
+    if (updates.has(oldIndex)) {
+      if (hunk.before !== current.text.slice(entry.start, entry.end) || hunk.draftAfter !== entry.hunk.draftAfter) throw new Error(unclear);
       return {...entry, hunk, conflict: undefined};
     }
     if (hunk.before !== entry.hunk.before || hunk.after !== entry.hunk.after) {
-      throw new Error('Refreshing this block would change another proposal. Create a fresh request.');
+      throw new Error('Refreshing would change another proposal. Create a fresh request.');
     }
     return {...entry, hunk};
   });
-  return {text: updated, baseline: nextBaseline, tracking: validateTrackedReview({...current, entries})};
+  return {text: updated, baseline: nextBaseline, tracking: validateTrackedReview({...current, entries}), skipped};
 }
 
 /** Fold the decisions into the saved baseline without replaying any changes.

@@ -47,10 +47,10 @@ async function pdflatex(directory: string): Promise<void> {
   });
 }
 
-async function compileMarkup(prefix: string, preamble: string, body: string) {
+async function compileMarkup(prefix: string, preamble: string, body: string, theoremPackage = 'amsthm') {
   const directory = await workspace(prefix);
   const source = String.raw`\documentclass{article}
-\usepackage{amsmath,amsthm,xcolor}
+\usepackage{amsmath,${theoremPackage},xcolor}
 \usepackage[normalem]{ulem}
 ${preamble}
 \newcommand{\DIFadd}[1]{#1}
@@ -181,6 +181,18 @@ Hence the claim follows.
   assert.match(oneLabel(fixture.aux, 'eq:new'), /\{\{2\}/);
   oneLabel(fixture.aux, 'item:old');
   t.diagnostic('Markup PDF fixture: ' + path.join(fixture.directory, 'paper.pdf'));
+});
+
+test('ntheorem strikes the heading and body of a deletion without touching the next statement', {skip: !enabled}, async () => {
+  const {log, aux} = await compileMarkup('ntheorem', '\\newtheorem{lemma}{Lemma}', String.raw`\newcount\strikes
+\let\originalstrike\RRoriginalsout
+\renewcommand{\RRoriginalsout}[1]{\global\advance\strikes by 1\relax\originalstrike{#1}}
+\RRdelblock{\begin{lemma}\label{gone}Old result.\end{lemma}}
+\begin{lemma}\label{kept}Live result.\end{lemma}
+\typeout{RR-STRIKES=\the\strikes}`, 'ntheorem');
+  assert.match(log, /RR-STRIKES=2\b/);
+  assert.match(oneLabel(aux, 'gone'), /\{\{1\}/);
+  assert.match(oneLabel(aux, 'kept'), /\{\{2\}/);
 });
 
 test('deleted notes are typeset outside the strikeout box and keep their options', {skip: !enabled}, async () => {

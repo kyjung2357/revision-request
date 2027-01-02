@@ -363,6 +363,74 @@ test('refresh keeps a deletion and rejects an ambiguous or cross-block source ed
   assert.throws(() => refreshPendingOriginal(JSON.stringify(ambiguous.request), repeated, conflicting, ambiguous.ids[0]!), /cannot be located safely/);
 });
 
+test('file refresh batches unsorted edits, adjacent removals, line shifts and anchored insertions', () => {
+  const baseline = '\uFEFFintro\r\nA\r\none\r\nB\r\ntwo\r\nC\r\nthree\r\nD\r\nfour\r\nE\r\nend';
+  const {tracked, request} = fixture(baseline, [
+    entry(4, 'B', 'B done'), entry(6, 'C', 'C done'),
+    {...entry(10, 'E', 'new E', 'ignored'), reason: 'Kept as written.'},
+    entry(8, 'D', null), entry(2, null, 'insert'), entry(2, 'A', 'NEW A'),
+    entry(7, 'three', 'changed\nthree', 'accepted')
+  ]);
+  const source = '\uFEFFintro\r\nfirst\r\nsecond\r\none\r\nB done\r\ntwo\r\nC done\r\nchanged\r\nthree\r\nmanual D\r\nfour\r\nE\r\nend';
+  const raw = '\uFEFF' + JSON.stringify(request, null, 2).replace(/\n/g, '\r\n').replace('Kept', '\\u004bept');
+  const current = rebaseTrackedReview(tracked, source);
+  current.entries.find(item => item.hunk.oldStart === 8)!.editedInReview = true;
+  const result = refreshPendingOriginal(raw, baseline, current);
+  assert.equal(result.skipped, 0);
+  assert.equal(result.baseline, source.replace('changed\r\nthree', 'three'));
+  assert.equal(result.tracking.text, source);
+  assert.ok(result.text.startsWith('\uFEFF'));
+  assert.ok(result.text.includes('\\u004bept'));
+  assert.ok(!/[^\r]\n/.test(result.text));
+  assert.deepEqual(parseRequestDocument(result.text).request, [
+    {...request.request[2]!, line: 11}, entry(9, 'manual D', null), entry(2, null, 'insert'),
+    entry(2, 'first\nsecond', 'NEW A'), entry(8, 'three', 'changed\nthree', 'accepted')
+  ]);
+  const deletion = result.tracking.entries.find(item => item.hunk.oldStart === 9)!;
+  assert.ok(deletion.editedInReview);
+  assert.equal(undo(accept(result.tracking, deletion.hunk.id), deletion.hunk.id).text, source);
+  consistent(result.tracking);
+});
+
+test('file refresh keeps crossed ranges in conflict while refreshing safe blocks', () => {
+  const baseline = 'first\nsecond\nseparator\nthird\n';
+  const {tracked, request} = fixture(baseline, [
+    entry(1, 'first', 'FIRST'), entry(2, 'second', 'SECOND'), entry(4, 'third', 'THIRD')
+  ]);
+  const source = 'merged\nseparator\nmanual third\n';
+  const current = rebaseTrackedReview(tracked, source);
+  const result = refreshPendingOriginal(JSON.stringify(request), baseline, current);
+  assert.equal(result.skipped, 2);
+  assert.deepEqual(parseRequestDocument(result.text).request, [
+    ...request.request.slice(0, 2), entry(4, 'manual third', 'THIRD')
+  ]);
+  assert.deepEqual(result.tracking.entries.map(item => !!item.conflict), [true, true, false]);
+  assert.equal(result.tracking.text, source);
+  const again = refreshPendingOriginal(result.text, result.baseline, result.tracking);
+  assert.equal(again.skipped, 2);
+  assert.equal(again.tracking, result.tracking);
+});
+
+test('file refresh keeps all tags when a multiline original becomes one line', () => {
+  const baseline = 'a\nb\nkeep\nc\n';
+  const {tracked, request} = fixture(baseline, [
+    {...entry(1, 'a\nb', 'new'), tags: ['move-1', 'add']}, entry(4, 'c', 'C')
+  ]);
+  const current = rebaseTrackedReview(tracked, 'ab\nkeep\nmanual\n');
+  const result = refreshPendingOriginal(JSON.stringify(request), baseline, current);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(parseRequestDocument(result.text).request, [request.request[0], entry(4, 'manual', 'C')]);
+  assert.deepEqual(result.tracking.entries.map(e => !!e.conflict), [true, false]);
+});
+
+test('file refresh can drop every already-applied proposal and keep a valid empty request', () => {
+  const {tracked, request} = fixture('a\nkeep\nb\n', [entry(1, 'a', 'A'), entry(3, 'b', 'B')]);
+  const result = refreshPendingOriginal(JSON.stringify(request), tracked.text, rebaseTrackedReview(tracked, 'A\nkeep\nB\n'));
+  assert.deepEqual(parseRequestDocument(result.text).request, []);
+  assert.equal(result.tracking.entries.length, 0);
+  assert.equal(result.baseline, 'A\nkeep\nB\n');
+});
+
 test('refresh can clear a sticky conflict when the original bytes were restored', () => {
   const baseline = 'head\nold\ntail\n';
   const {tracked, request, ids} = fixture(baseline, [entry(2, 'old', 'proposal')]);

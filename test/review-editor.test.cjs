@@ -1085,22 +1085,33 @@ for (const type of ['openTargetLine', 'openTargetPdf']) test(type + ' opens to t
   assert.match(panel.webview.messages.find(item => item.error)?.error ?? '', /original has changed/);
 });
 
-test('refresh original binds the block to its preview and accepts only its saved .rr revision', async t => {
+test('file refresh reports skipped blocks in the preview without another dialog', async t => {
+  const {editor, uri, service} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  service.refreshOriginal = async () => 2;
+  await receive({type:'refreshOriginal', filePath:'inventory_report.py', rawRevision:'b'.repeat(64)});
+  assert.match(panel.webview.messages.at(-1).error, /Skipped 2 changes/);
+  assert.equal(current.picks, 0);
+  assert.deepEqual(current.errors, []);
+});
+
+test('refresh original binds the whole file to its preview and accepts only its saved .rr revision', async t => {
   const {editor, uri, service} = setup(t);
   await editor.openPreview(uri);
   await tick();
   const panel = current.created[0], receive = [...panel.received.listeners][0], calls = [];
   service.refreshOriginal = async (...args) => {calls.push(args);};
   service.decide = async () => assert.fail('Refreshing the original must not choose a review decision');
-  const message = {type: 'refreshOriginal', filePath: 'inventory_report.py', hunkId: 'a'.repeat(24), rawRevision: 'b'.repeat(64)};
+  const message = {type: 'refreshOriginal', filePath: 'inventory_report.py', rawRevision: 'b'.repeat(64)};
 
   panel.webview.messages = [];
   await receive(message);
-  assert.deepEqual(calls, [[uri, message.filePath, message.hunkId, message.rawRevision]]);
+  assert.deepEqual(calls, [[uri, message.filePath, undefined, message.rawRevision]]);
   assert.deepEqual(panel.webview.messages.map(item => item.type), ['state']);
 
   for (const malformed of [
-    {...message, hunkId: ''},
+    {...message, hunkId: 'a'.repeat(24)},
     {...message, filePath: ''},
     {...message, rawRevision: undefined},
     {...message, revision: 'tracked-source-revision'},
@@ -1379,6 +1390,41 @@ test('Cancel reaches the bound PDF build while the generator is busy, without wa
   } finally {gate.resolve(); await pending;}
 });
 
+test('PDF status checks bypass the queue and only replay a matching result in this preview', async t => {
+  const {editor, uri, service, pdfProgress, pdfFinished, progressByUri} = setup(t);
+  await editor.openPreview(uri); await tick();
+  const panel = current.created[0], receive = [...panel.received.listeners][0];
+  const check = {type: 'checkPdfGeneration', buildId: 'retry', checkId: 1};
+  const progress = {stage: 'compiling', buildId: 'original', startedAt: 5, message: 'Pass 1', cancellable: true};
+  service.busy = true;
+  progressByUri.set(uri.toString(), progress);
+  panel.webview.messages = [];
+  const reads = current.requests.length;
+  for (const invalid of [{uri: 'file:///other.rr'}, {buildId: ''}, {checkId: 0}, {checkId: 'bad'}]) {
+    await receive({...check, ...invalid});
+  }
+  assert.deepEqual(panel.webview.messages, []);
+  await receive(check);
+  assert.equal(current.requests.length, reads);
+  assert.deepEqual(panel.webview.messages.at(-1), {...check, type: 'pdfGenerationStatus', progress, busy: true, result: undefined});
+  progressByUri.clear();
+  pdfProgress.fire({uri, progress: null, buildId: 'original'});
+  assert.deepEqual(panel.webview.messages.at(-1), {type: 'pdfGenerationProgress', progress: null, buildId: 'original'});
+  const result = {buildId: 'original', outcome: 'cancelled'};
+  pdfFinished.fire({uri, ...result});
+  await receive(check);
+  assert.equal(panel.webview.messages.at(-1).result, undefined);
+  assert.equal(panel.webview.messages.at(-1).busy, true);
+  service.busy = false;
+  await receive({...check, buildId: 'original', checkId: 2});
+  assert.equal(panel.webview.messages.at(-1).type, 'state');
+  const reply = panel.webview.messages.at(-2);
+  assert.equal(reply.checkId, 2);
+  assert.equal(reply.busy, false);
+  assert.equal(reply.result.outcome, 'cancelled');
+  assert.equal(reply.result.buildId, 'original');
+});
+
 test('Stop resynchronizes a stale spinner and a hidden preview recovers the finished result', async t => {
   const {editor, uri, service, pdfFinished, progressByUri} = setup(t);
   await editor.openPreview(uri); await tick();
@@ -1391,7 +1437,7 @@ test('Stop resynchronizes a stale spinner and a hidden preview recovers the fini
   assert.deepEqual(panel.webview.messages.at(-1), {type: 'pdfGenerationProgress', progress: saving});
   progressByUri.clear();
   await receive(stop);
-  assert.deepEqual(panel.webview.messages.at(-2), {type: 'pdfGenerationProgress', progress: null});
+  assert.deepEqual(panel.webview.messages.at(-2), {type: 'pdfGenerationProgress', progress: null, buildId: stop.buildId});
   assert.equal(panel.webview.messages.at(-1).type, 'state');
   panel.visible = false; panel.changed.fire({webviewPanel: panel});
   pdfFinished.fire({uri, buildId: saving.buildId, outcome: 'created'});
@@ -1399,6 +1445,8 @@ test('Stop resynchronizes a stale spinner and a hidden preview recovers the fini
   panel.visible = true; panel.changed.fire({webviewPanel: panel}); await tick();
   assert.deepEqual(panel.webview.messages.map(m => m.type), ['previewVisible', 'pdfGenerationResult', 'state']);
   assert.equal(panel.webview.messages[1].outcome, 'created');
+  await receive(stop);
+  assert.deepEqual(panel.webview.messages.at(-2), {type: 'pdfGenerationProgress', progress: null, buildId: stop.buildId});
 });
 
 test('Copy log accepts only the current build log from the same preview and reports clipboard errors', async t => {

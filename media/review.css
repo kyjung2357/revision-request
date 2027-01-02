@@ -168,8 +168,6 @@ html, body, #app, .review-app { width: 100%; height: 100%; }
 .inline-actions .review-pdf-link { padding-inline: 0; }
 .inline-actions > .navigation-toggle, .original-refresh-button { position: relative; display: grid; place-items: center; padding: 0; }
 .original-refresh-button { flex: 0 0 21px; height: 21px; }
-.refresh-original-dialog .group-list { margin-top: 12px; }
-.refresh-option { width: 100%; text-align: left; }
 .navigation-toggle::before {
   content: "";
   border: 4px solid transparent;

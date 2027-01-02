@@ -82,7 +82,7 @@ export function lostMathGrouping(source: string, at: number): boolean {
       source.slice(at, commentEnd(source, at)));
 }
 
-function inspectDeleted(source: string, group: Group, mode: 'fragment' | 'environment' | 'passage' = 'fragment') {
+function inspectDeleted(source: string, group: Group, mode: 'fragment' | 'environment' | 'passage' = 'fragment', ink?: Group[]) {
   const singleEnvironment = mode === 'environment';
   let hasDisplay = false, numbered = false;
   const stack: string[] = [];
@@ -101,6 +101,10 @@ function inspectDeleted(source: string, group: Group, mode: 'fragment' | 'enviro
       if (mode === 'passage' && /\\(?:begin\b|end\b|label\b|[\[\]])/.test(source.slice(i, nested.end))) {
         return {block: false, unsafe: true};
       }
+      // Only the directly enclosed, standalone correction ink is transparent.
+      // Passing its displays to ulem as part of one prose group breaks TeX.
+      if (ink && !inline && stack.length === 1 && !displays && source.startsWith(inkOpening, i) &&
+          standaloneInkDisplay(source, nested)) ink.push(nested);
       i = nested.end; continue;
     }
     if (char === '$') {
@@ -185,18 +189,22 @@ function inspectDeleted(source: string, group: Group, mode: 'fragment' | 'enviro
   return {block: block && !unknown && (mode !== 'passage' || hasDisplay), unsafe: stack.length > 0 || inline !== '', numbered};
 }
 
-function completeBlock(body: string, mode: 'environment' | 'passage' | 'fragment') {
+function completeBlock(body: string, mode: 'environment' | 'passage' | 'fragment', ink?: Group[]) {
   if (/\\(?:verb|lstinline|RRpdf\w*)\b/.test(body)) return;
   const source = '{' + body + '}', group = groupAt(source, 0);
   if (!group || group.end !== source.length) return;
-  const result = inspectDeleted(source, group, mode);
+  const result = inspectDeleted(source, group, mode, ink);
   if (result.block && !result.unsafe) return result;
 }
+
+const statementOpening = /^\\begin\{(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)\}/;
+
+const inkOpening = '{\\relax{}';
 
 /** Only a complete, independently typeset statement can bypass word matching. */
 export function isReviewStatement(text: string): boolean {
   const body = text.trim();
-  return /^\\begin\{(?:theorem|proposition|corollary|lemma|example|remark|definition|proof)\}/.test(body) &&
+  return statementOpening.test(body) &&
     !!completeBlock(body, 'environment');
 }
 
@@ -213,18 +221,23 @@ export function reviewDisplayKind(text: string): string | undefined {
   if (name && (displayEnvironments.has(name) || name === 'cases') && completeBlock(body, 'environment')) return name;
 }
 
+// A prior addition may now be deleted in full. Expose the contents to the
+// deletion renderer only when a single known wrapper owns the whole block.
+export function deletedReviewBody(text: string): string {
+  if (text.length > maxBlockLength) return text;
+  const trimmed = text.trim();
+  const ink = trimmed.startsWith(inkOpening);
+  if (!ink && !/^\\reviewadd\s*\{/.test(trimmed)) return text;
+  const group = groupAt(trimmed, ink ? 0 : '\\reviewadd'.length);
+  if (!group || group.end !== trimmed.length) return text;
+  return trimmed.slice(ink ? inkOpening.length : group.contentStart, group.contentEnd) + text.slice(text.trimEnd().length);
+}
+
 // Shared prose can pull a deleted display across the previous change's end
 // marker. Only isolate whole passages the block renderer can typeset itself.
-export function deletedReviewPassage(text: string) {
-  if (text.length > maxBlockLength || /%|\\(?:DIF\w*|item|tag|nonumber|notag)\b/.test(text) ||
-      /\\(?:part|chapter|(?:sub){0,2}section|(?:sub)?paragraph|(?:set|addto|(?:ref)?step|new)counter|addcontentsline|appendix)\b/.test(text)) return;
-  let body = text;
-  // neutralizeReviewInk leaves this group around a colored passage. RRdelblock
-  // provides its own group, so expose the displays only for an exact wrapper.
-  const trimmed = text.trim(), wrapper = '{\\relax{}';
-  if (trimmed.startsWith(wrapper) && groupAt(trimmed, 0)?.end === trimmed.length) {
-    body = trimmed.slice(wrapper.length, -1) + text.slice(text.trimEnd().length);
-  }
+export function deletedReviewPassage(body: string) {
+  if (body.length > maxBlockLength || /%|\\(?:DIF\w*|item|tag|nonumber|notag)\b/.test(body) ||
+      /\\(?:part|chapter|(?:sub){0,2}section|(?:sub)?paragraph|(?:set|addto|(?:ref)?step|new)counter|addcontentsline|appendix)\b/.test(body)) return;
   if (!/^\s*\p{L}/u.test(body)) return;
   const block = completeBlock(body, 'passage');
   if (block) return {body, numbered: block.numbered};
@@ -292,7 +305,35 @@ function casesExpression(body: string, side: CasesSide): string | undefined {
   if (cases) return (side === 'after' || !lhs.trim() ? lhs : '\\DIFdel{' + lhs + '}') + cases;
 }
 
+function standaloneInkDisplay(source: string, group: Group) {
+  const line = source.lastIndexOf('\n', group.start - 1) + 1;
+  if (!line || !/^[ \t]*$/.test(source.slice(line, group.start)) ||
+      !/^[ \t]*(?:\r?\n|$)/.test(source.slice(group.end))) return false;
+  const previous = source.slice(source.lastIndexOf('\n', line - 2) + 1, line - 1).trimEnd();
+  // Do not mistake an argument continued onto the next line for a paragraph.
+  if (!/(?:[.!?]|\\begin\{(?:lemma|theorem|proof|proposition|corollary|definition|remark|example)\}(?:\s*\\label\{[^{}]+\})?)$/.test(previous)) return false;
+  const body = source.slice(group.start + inkOpening.length, group.contentEnd);
+  return /^\s*\p{L}/u.test(body) && /\\begin\{(?:equation|align|multline|displaymath)\*?\}/.test(body) &&
+    !/\\(?:[egx]?def|let|color|(?:re)?newcommand|setlength|bfseries|itshape|small|large)\b/.test(body) &&
+    !!completeBlock(body, 'fragment');
+}
+
 export function markReviewDeletion(text: string): string {
+  if (text.length <= maxBlockLength && text.includes(inkOpening)) {
+    const ink: Group[] = [], trimmed = text.trim();
+    if (statementOpening.test(trimmed) &&
+        completeBlock(trimmed, 'environment', ink) && ink.length) {
+      const source = '{' + trimmed + '}';
+      const parts: string[] = [];
+      let at = 1;
+      for (const group of ink) {
+        parts.push(source.slice(at, group.start), source.slice(group.start + inkOpening.length, group.contentEnd));
+        at = group.end;
+      }
+      const body = parts.join('') + source.slice(at, -1);
+      if (isReviewStatement(body)) text = text.replace(trimmed, () => body);
+    }
+  }
   return casesBlock(text, 'deletion') ?? '\\DIFdel{' + text + '}';
 }
 

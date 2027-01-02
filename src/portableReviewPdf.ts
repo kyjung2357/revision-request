@@ -1,6 +1,7 @@
 import path from 'node:path';
 import {existsSync} from 'node:fs';
 import {Worker} from 'node:worker_threads';
+import {PdfEntryFailure} from './pdfReviewTypes';
 import type {PdfReviewManifest,PdfReviewAnchor,ImportedPdfReview,ReviewPdfSnapshot} from './pdfReviewTypes';
 import type {Decision} from './core';
 export {pdfReviewMenuScript} from './pdfReviewMenu';
@@ -45,7 +46,12 @@ function run<T>(job:Job,signal?:AbortSignal):Promise<T>{
       };
       const timer=setTimeout(()=>finish(new Error('PDF processing exceeded its time limit.')),job.operation==='create'?30000:15000);
       signal?.addEventListener('abort',cancel,{once:true});
-      worker.once('message',(result:{ok:boolean;error?:string;value?:T})=>finish(result?.ok?undefined:new Error(result?.error??'PDF validation failed.'),result?.value));
+      worker.once('message',(result:{ok:boolean;error?:string;value?:T;entryIds?:string[]})=>{
+        const message=result?.error??'PDF validation failed.';
+        const failure=job.operation==='anchors' && result?.entryIds?.length
+          ? new PdfEntryFailure(message,result.entryIds) : new Error(message);
+        finish(result?.ok?undefined:failure,result?.value);
+      });
       worker.once('error',error=>finish(new Error('PDF worker rejected the document: '+error.message)));
       worker.once('exit',code=>{if(!settled)finish(new Error('PDF worker stopped before completing validation ('+code+').'));});
     };

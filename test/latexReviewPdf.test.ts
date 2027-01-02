@@ -215,6 +215,21 @@ test('review snapshot rejects stale spans, duplicate IDs, overlaps, preamble and
   const comments=article.replace('Old paragraph has an old phrase.','% old comment');assert.throws(()=>prepareReviewSources(comments,[entry(comments,'% old comment','% new comment')]));
 });
 
+test('a partial PDF keeps the original preamble and includes a comment changed to visible text', () => {
+  const source = article.replace('Old paragraph has an old phrase.', '% old comment');
+  const omitted = new Set<string>();
+  const edits = [entry(source, '\\usepackage{amsmath}', '\\usepackage{unavailable}', 'package'),
+    entry(source, '% old comment', 'Visible text.', 'visible')];
+  const marked = prepareReviewSources(source, edits, omitted);
+  assert.deepEqual([...omitted], ['package']);
+  assert.ok(marked.before.includes('\\usepackage{amsmath}'));
+  assert.ok(marked.after.includes('\\usepackage{amsmath}'));
+  assert.doesNotMatch(marked.after, /unavailable|\\RRpdfanchor\{package\}/);
+  assert.match(marked.after, /\\RRpdfanchor\{visible\}Visible text\./);
+  assert.throws(() => prepareReviewSources(source, [edits[0],
+    entry(source, '% old comment', '\\input{other}', 'unsafe')], new Set()), /cannot introduce file access/);
+});
+
 test('unchanged prose cannot hide indentation, comment or unsupported label edits', () => {
   for (const [old, next] of [['Old sentence. % note', 'Old sentence. % edit'],
     ['  Old sentence.', 'Old sentence.'], ['Old sentence.\\label{a}', 'Old sentence.'],
@@ -960,6 +975,84 @@ test('a shared equation label keeps repeated prose on opposite sides of a change
     const unsafe = prepareLatexdiffComparison({...marked, after: changed}, entries);
     assert.notEqual(formula(unsafe.before), formula(unsafe.after));
   }
+});
+
+test('whole deletions expose prior review ink without losing the original IDs or requiring math', () => {
+  const statement = '\\begin{proposition}\\label{old}Delete this result.\\end{proposition}';
+  const proof = '\\begin{proof}Observe this.\\end{proof}';
+  const parts = ['  \\reviewadd{' + statement + '}', '\\reviewadd {' + proof + '}\n',
+    '\\reviewadd{Remove this sentence.}', '{\\color{red}' + statement.replace('old', 'other') + '}', proof.replace('Observe', 'Check')];
+  const source = ['\\begin{document}', '\\reviewadd{Keep this blue.}', ...parts, '\\end{document}'].join('\n');
+  const entries = parts.map((part, index) => ({...entry(source, part, '', 'del' + index), index}));
+  const marked = prepareReviewSources(source, entries);
+  assert.ok(marked.before.includes(parts[0]));
+  for (const attempt of [0, 1, 2, 3]) {
+    const diff = prepareLatexdiffComparison(marked, entries, attempt, 1);
+    assert.equal(diff.before, diff.after);
+    const restored = diff.restore(diff.after);
+    assert.equal(restored.misplaced, undefined);
+    assert.ok(restored.text.includes('\\reviewadd{Keep this blue.}'));
+    const expected = [statement, proof, 'Remove this sentence.', statement.replace('old', 'other'), parts[4]];
+    for (const [i, body] of expected.entries()) {
+      const region = restored.text.split('\\RRpdfanchor{del' + i + '}')[1]!.split('\\RRpdfend{del' + i + '}')[0]!;
+      assert.ok(region.includes('\\DIFdel{' + body), region);
+      assert.doesNotMatch(region, /\\reviewadd|\\RRadd|\\DIFadd/);
+    }
+    assert.ok(diff.restore(diff.after.replace(/\\RRpdfguard\{(?:block1|end0del1)\}/, '')).misplaced);
+  }
+});
+
+test('a prior addition must cover the complete deletion before its wrapper can be removed', () => {
+  const block = '\\begin{lemma}An old result.\\end{lemma}';
+  for (const old of ['\\reviewadd{' + block, '\\reviewadd{' + block + '} More.',
+    '\\reviewadd{' + block + '}\\reviewadd{Other.}', '\\reviewaddition{' + block + '}',
+    '\\other{\\reviewadd{' + block + '}}', '\\reviewadd{\\input{external}}']) {
+    const source = '\\begin{document}\n' + old + '\n\\end{document}';
+    const entries = [entry(source, old, '')];
+    const diff = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries);
+    assert.ok(diff.before.includes(old), old);
+  }
+});
+
+test('intact review boundaries cannot validate a fully commented-out deletion', () => {
+  const old = '\\custom{Lost words.}';
+  const source = '\\begin{document}\n' + old + '\n\\end{document}';
+  const changes = [entry(source, old, '')];
+  const diff = prepareLatexdiffComparison(prepareReviewSources(source, changes), changes);
+  const swallowed = '\\DIFdelbegin %DIFDELCMD < ' + old + '\n\\DIFdelend ';
+  assert.equal(diff.restore(diff.before.replace(old, swallowed)).misplaced?.id, changes[0].id);
+  const visible = swallowed.replace('\\DIFdelend', '\\DIFdel{Lost words.}\\DIFdelend');
+  assert.equal(diff.restore(diff.before.replace(old, visible)).misplaced, undefined);
+});
+
+test('real PDF strikes deleted statements, proof, displays and inline text inside prior additions',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+  const parts = [
+    '\\reviewadd{\\begin{proposition}\\label{old}Obsolete result.\\begin{equation*}x=1.\\end{equation*}\\end{proposition}}',
+    '\\reviewadd{\\begin{proof}Old proof.\\begin{align*}y&=2,\\\\z&=3.\\end{align*}\\end{proof}}\n',
+    '\\reviewadd{The equivalence of \\textup{\\ref{keep}} and this condition\nfollows from $x=1$.}',
+    '\\reviewadd{\\begin{equation*}b=17.\\end{equation*}}',
+    'Remove this \\reviewadd{blue word} too.\n',
+    'Ordinary deletion.',
+    'Keep this replacement.',
+  ];
+  const source = ['\\documentclass{article}', '\\usepackage{amsmath,amsthm,xcolor}',
+    '\\newcommand{\\reviewadd}[1]{{\\color{blue}#1}}', '\\newtheorem{proposition}{Proposition}',
+    '\\begin{document}', '\\section{Intro}\\label{keep}', '\\reviewadd{Still blue.}', ...parts, '\\end{document}', ''].join('\n');
+  const entries = parts.map((part, index) =>
+    ({...entry(source, part, index === parts.length - 1 ? 'Keep this edit.' : '', 'del' + index), index}));
+  const dir = await checkCompiledFixture(source, entries);
+  const body = (await fs.readFile(path.join(dir, 'review.tex'), 'utf8')).split('\\begin{document}')[1]!;
+  assert.ok(body.includes('\\reviewadd{Still blue.}'));
+  const region = (i: number) => body.split('\\RRpdfanchor{del' + i + '}')[1]!.split('\\RRpdfend{del' + i + '}')[0]!;
+  assert.match(region(0), /\\RRdelblock\{\\begin\{proposition\}.*Obsolete result.*x=1/);
+  assert.match(region(1), /\\RRdelblock\{\\begin\{proof\}Old proof.*y&=2.*z&=3/);
+  assert.match(region(2), /\\DIFdel\{The equivalence of [\s\S]*\\ref\{keep\}[\s\S]*follows from \$x=1\$/);
+  assert.match(region(3), /\\RRdelblock\{\\begin\{equation\*\}.*b=17/);
+  assert.match(region(4), /\\DIFdel\{blue word/);
+  assert.match(region(5), /\\DIFdel\{Ordinary deletion/);
+  assert.match(region(6), /\\DIFdel\{replacement\}[\s\S]*\\DIFadd\{edit\}/);
+  assert.doesNotMatch(body, /%DIFDELCMD [^\n]*\\reviewadd/);
 });
 
 test('deleted multiline prose stays separate from a later item with repeated words', async () => {
@@ -2377,6 +2470,98 @@ test('manual comparison recovery distinguishes missing diff, a split formula and
   assert.equal(modes.length, 5, 'MCP must not rerun a comparison known to have failed validation');
   assert.equal(await fs.readFile(input.targetPath, 'utf8'), input.source);
 });
+
+test('PDF rebuild omits only identified entries after comparison exhaustion or a missing destination', async t => {
+  const input = await temporaryBuild(t);
+  const source = ['\\documentclass{article}', '\\begin{document}', 'One.', 'Two.', 'Three.', '\\end{document}', ''].join('\n');
+  await fs.writeFile(input.targetPath, source);
+  const entries = ['One.', 'Two.', 'Three.'].map((text, i) =>
+    ({...entry(source, text, 'Change ' + i + '.', 'entry' + i), index: [4, 7, 1][i]}));
+  const doc = await PDFDocument.create(), page = doc.addPage();
+  doc.catalog.set(PDFName.of('Names'), doc.context.obj({Dests: {Names: [0, 2].flatMap(i =>
+    [PDFString.of('rrreview.entry' + i), [page.ref, PDFName.of('XYZ'), 22, 530 - i*20, null]])}}));
+  const pdf = await doc.save();
+  const proc = require('node:child_process') as typeof import('node:child_process'), spawn = proc.spawn;
+  let mode = '', originals = 0, partials = 0;
+  const compilations = new Set<string>();
+  t.mock.method(proc, 'spawn', ((command: string, args: string[], options: import('node:child_process').SpawnOptions) => {
+    if (/latexdiff/.test(command)) {
+      let output: string = require('fs').readFileSync(args.at(-1), 'utf8');
+      if (!path.basename(String(options.cwd)).startsWith('.codex-subset-')) {
+        originals++;
+        if (mode === 'comparison') output = output.replace(/\\RRpdf(?:anchor\{entry1\}|guard\{block1\})/, '');
+      } else {
+        partials++;
+        assert.match(output, /Two\./);
+        assert.doesNotMatch(output, /Change 1|entry1/);
+        assert.match(output, /entry0[\s\S]*entry2/);
+      }
+      return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', output], options);
+    }
+    assert.equal(command, 'pdflatex');
+    if (!args.includes('--version')) {
+      const cwd = String(options.cwd);
+      compilations.add(cwd);
+      if (mode === 'unrelated') return spawn(process.execPath, ['-e',
+        'console.error("review.tex:1: Undefined control sequence.");process.exitCode=1'], options);
+      require('fs').writeFileSync(path.join(cwd, 'review.pdf'), pdf);
+    }
+    return spawn(process.execPath, ['--version'], options);
+  }) as typeof proc.spawn);
+  const build = (extra = {}) => generateLatexReviewPdf({...input, source, entries, autoRecover: true,
+    outputDirectory: input.outputDirectory + mode, ...extra});
+  for (mode of ['comparison', 'cached', 'missing']) {
+    originals = partials = 0;
+    compilations.clear();
+    const failedComparisons: FailedComparisons = new Map();
+    if (mode === 'cached') {
+      const cmp = prepareLatexdiffComparison(prepareReviewSources(source, entries), entries, 3, 7, [7]);
+      const id = createHash('sha256').update(cmp.before).update('\0').update(cmp.after).digest('hex');
+      failedComparisons.set(id, {indices:[7], entryIndex:7, message:'previous boundary failure'});
+    }
+    const result = await build(mode === 'cached' ? {autoRecover:false, failedComparisons, recoveryAttempt:3, recoveryEntry:7} : {});
+    assert.deepEqual(result.omittedEntryIds, ['entry1']);
+    assert.deepEqual(result.anchors.map(a => a.entryId), ['entry0', 'entry2']);
+    assert.equal(partials, 1);
+    if (mode === 'cached') assert.equal(originals, 0, 'MCP must not replay a known bad comparison');
+    if (mode === 'missing') assert.equal(compilations.size, 2, 'do not use a PDF missing a destination');
+  }
+  mode = 'unrelated';
+  partials = 0;
+  await assert.rejects(build(), /Undefined control sequence/);
+  assert.equal(partials, 0);
+  assert.equal(await fs.readFile(input.targetPath, 'utf8'), source);
+});
+
+test('real PDF omits unrenderable entries, rebuilds with original lines and keeps later controls',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const base = path.resolve('.codex-test-latex-review');
+    await fs.mkdir(base, {recursive:true});
+    const workspaceRoot = await fs.mkdtemp(path.join(base, 'partial-'));
+    const targetPath = path.join(workspaceRoot, 'paper.tex'), outputDirectory = path.join(workspaceRoot, '.codex-out');
+    const source = ['\\documentclass{article}', '\\usepackage{amsmath}', '\\begin{document}',
+      'First line.', 'Second line.', 'Last line.', '% old comment', '\\begin{align*}',
+      'x &= y.', '\\end{align*}', '\\end{document}', ''].join('\n');
+    await fs.writeFile(targetPath, source);
+    const entries = [['First line.', 'First revision.'], ['Second line.', 'Bad \\undefinedRRCommand{} text.'],
+      ['Last line.', 'Last revision.'], ['% old comment', '% private note'], ['x &= y.', 'x &= \\undefinedRRMath.']]
+      .map(([before, after], i) => ({...entry(source, before, after, 'rr' + i), index: i}));
+    const result = await generateLatexReviewPdf({workspaceRoot, targetPath, outputDirectory, source, entries, autoRecover:true});
+    assert.deepEqual(result.omittedEntryIds?.sort(), ['rr1', 'rr3', 'rr4']);
+    assert.deepEqual(result.anchors.map(anchor => anchor.entryId), ['rr0', 'rr2']);
+    const dirs = (await fs.readdir(outputDirectory)).filter(name => name.startsWith('.codex-subset-'));
+    let verified = false;
+    for (const dir of dirs) {
+      const tex = await fs.readFile(path.join(outputDirectory, dir, 'review.tex'), 'utf8');
+      if (tex.includes('undefinedRRMath')) continue;
+      assert.match(tex, /Second line\./);
+      assert.match(tex, /x\s*&=\s*y\./);
+      assert.doesNotMatch(tex, /undefinedRRCommand|private note|\\RRpdf(?:anchor|end)\{rr[134]\}/);
+      verified = true;
+    }
+    assert.ok(verified);
+    assert.equal(await fs.readFile(targetPath, 'utf8'), source);
+  });
 
 test('an aborted preparation does not launch tools or copy the second project snapshot',async t=>{
   const input=await temporaryBuild(t);

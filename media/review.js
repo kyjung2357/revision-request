@@ -36,6 +36,9 @@
   let state = null;
   let awaitingDecision = false;
   let pdfGeneration = null, pdfGenerationResult = null, pdfGenerationTimer = null;
+  let pdfWatch = null, pdfCheckId = 0, lastPdfBuildId = null;
+  const recentPdfRequests = new Set();
+  const pdfReplyMs = 5000, pdfPollMs = 15000, pdfStallMs = 180000;
   let decisionFocus = null;
   let viewport = restored.viewport && Number.isFinite(restored.viewport.top) ? restored.viewport : {top: 0};
   // Opening a request always starts at its first pending change, not a saved scroll position.
@@ -285,7 +288,7 @@
         file.notebook || file.issue || state.verified === false || file.hunks.some(hasPendingReview))) return;
     if (message.type === 'acceptThrough' && acceptThroughProblem(file, hunk)) return;
     if (message.type === 'refreshOriginal') {
-      if (!state.trusted || file?.issue || !hunk || decisionOf(hunk) !== 'pending') return;
+      if (!state.trusted || !file || file.issue || file.notebook || completion || !file.hunks.some(hasPendingOriginal)) return;
       message.rawRevision = state.rawRevision ?? state.revision;
     } else message.revision = state.revision;
     if (quickReview && (message.type==='decide' || (message.type==='undo' && message.decision==='pending'))) {
@@ -300,13 +303,14 @@
     if (message.type === 'generateReviewPdf') {
       // Stop must target this click even before the extension host acknowledges it.
       message.buildId = crypto.randomUUID();
+      watchPdf(message.buildId, 'starting');
       setPdfGeneration({stage: 'preparing', buildId: message.buildId, cancellable: true,
         startedAt: Date.now(), message: 'Requesting PDF build…'});
     } else if (pdfGenerationResult) {
       pdfGenerationResult = null; updatePdfGenerationPresentation();
     }
     dismissedErrors.clear();
-    if (message.type === 'decideFile' || message.type === 'undoFile' || message.type === 'cleanRequest' || message.hunkId === openWhy) openWhy = null;
+    if (message.type === 'decideFile' || message.type === 'undoFile' || message.type === 'cleanRequest' || message.type === 'refreshOriginal' || message.hunkId === openWhy) openWhy = null;
     closeActionMenu();
     saveViewState();
     lockReviewControls();
@@ -508,18 +512,15 @@
     }
     return actions;
   }
+  function hasPendingOriginal(hunk) {
+    return decisionOf(hunk) === 'pending' && hunk.operation !== 'insert' && (hunk.originalLineCount ?? hunk.oldLines) > 0;
+  }
   function refreshButton(file, busy) {
-    const originals = file.hunks.filter(hunk => decisionOf(hunk) === 'pending' &&
-      hunk.operation !== 'insert' && (hunk.originalLineCount ?? hunk.oldLines) > 0);
-    const conflicts = originals.filter(hunk => hunk.conflict);
-    const targets = conflicts.length ? conflicts : originals;
     const unavailable = file.issue || (!state.trusted ? 'Trust this workspace to refresh the original'
-      : !targets.length ? 'No pending original text to refresh' : '');
-    const title = unavailable || (targets.length === 1
-      ? 'Refresh original for change ' + (targets[0].index + 1) + ' from the saved file'
-      : 'Choose a change to refresh from the saved original');
+      : !file.hunks.some(hasPendingOriginal) ? 'No pending original text to refresh' : '');
+    const title = unavailable || 'Refresh original text for all pending changes from the saved file';
     const refresh = button('', 'button button-ghost original-refresh-button',
-      () => chooseOriginal(file, targets),
+      () => { if (file === state.files[0]) decide({type:'refreshOriginal', filePath:file.path}); },
       {disabled: busy || Boolean(unavailable), key: file.path + ':refresh-original', title, label: title});
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.classList.add('original-refresh-icon');
@@ -530,31 +531,6 @@
     icon.append(arrow);
     refresh.append(icon);
     return refresh;
-  }
-  function chooseOriginal(file, targets) {
-    if (file !== state.files[0] || !targets.length || reviewDialog || editing || completion) return;
-    const refresh = hunk => decide({type:'refreshOriginal', filePath:file.path, hunkId:hunk.id});
-    if (targets.length === 1) return refresh(targets[0]);
-    closeActionMenu(); closeExplanation();
-    const dialog = element('dialog', 'accept-scope-dialog refresh-original-dialog');
-    dialog.setAttribute('aria-label', 'Refresh original');
-    const list = element('div', 'group-list');
-    for (const hunk of targets) {
-      const row = button('', 'button button-ghost group-option refresh-option', () => {
-        if (reviewDialog !== dialog || file !== state.files[0]) return;
-        closeReviewDialog(); refresh(hunk);
-      });
-      row.dataset.refreshId = hunk.id;
-      const description = element('span', 'group-description');
-      description.append(element('strong', '', 'Change ' + (hunk.index + 1) + ' · Line ' + hunk.oldStart),
-        element('code', '', (hunk.before || hunk.after).trim().slice(0,160)));
-      row.append(description); list.append(row);
-    }
-    const actions = element('div', 'group-actions');
-    actions.append(button('Cancel', 'button button-secondary', closeReviewDialog));
-    dialog.append(element('h2', '', 'Refresh original'), element('p', '',
-      'Choose a change to update its original text from the saved file.'), list, actions);
-    openReviewDialog(dialog);
   }
   function hasExplanation(hunk) {
     return typeof hunk?.explanation === 'string' && Boolean(hunk.explanation.trim());
@@ -2659,6 +2635,74 @@
       else parent.insertBefore(node, next);
     }
   }
+  function clearPdfWatch() {
+    if (pdfWatch) clearTimeout(pdfWatch.timer);
+    pdfWatch = null;
+  }
+  function pdfNotConfirmed(watch, detail) {
+    if (pdfWatch !== watch) return;
+    rememberPdfRequest(watch.buildId);
+    clearPdfWatch();
+    setPdfGeneration(null);
+    awaitingDecision = false;
+    // A silent webview cannot release a real host transaction or confirm Stop.
+    pdfGenerationResult = {outcome: 'unconfirmed', buildId: watch.buildId, error: detail};
+    render();
+  }
+  function checkPdf(watch) {
+    if (pdfWatch !== watch) return;
+    watch.checkId = ++pdfCheckId;
+    watch.timer = setTimeout(() => {
+      const action = watch.mode === 'stopping' ? 'Cancellation' : 'PDF build status';
+      pdfNotConfirmed(watch, action + ' unconfirmed. Check status or close and reopen this preview.');
+    }, pdfReplyMs);
+    post({type: 'checkPdfGeneration', buildId: watch.buildId, checkId: watch.checkId});
+  }
+  function rememberPdfRequest(buildId) {
+    recentPdfRequests.add(buildId);
+    if (recentPdfRequests.size > 32) recentPdfRequests.delete(recentPdfRequests.values().next().value);
+  }
+  function supersededPdfRequest(buildId) {
+    return buildId !== lastPdfBuildId && recentPdfRequests.has(buildId);
+  }
+  function watchPdf(buildId, mode, since = Date.now()) {
+    clearPdfWatch();
+    if (!buildId) return;
+    // Only discard replies to superseded actions. The host can independently
+    // start a build or reconnect a duplicate click to a different active ID.
+    if (mode === 'starting' || mode === 'stopping') rememberPdfRequest(buildId);
+    lastPdfBuildId = buildId;
+    const watch = pdfWatch = {buildId, mode, since};
+    if (mode === 'checking') checkPdf(watch);
+    else watch.timer = setTimeout(() => checkPdf(watch), mode === 'active' ? pdfPollMs : pdfReplyMs);
+  }
+  function retryPdfStatus() {
+    const result = pdfGenerationResult;
+    if (result?.outcome !== 'unconfirmed' || awaitingDecision || pdfGeneration) return;
+    watchPdf(result.buildId, 'checking');
+    setPdfGeneration({stage: 'preparing', buildId: result.buildId, cancellable: false,
+      startedAt: Date.now(), message: 'Checking PDF build status…'});
+    lockReviewControls();
+  }
+  function finishPdf(message, checked = false) {
+    if (!['created', 'cancelled', 'failed'].includes(message.outcome)) return;
+    const watch = pdfWatch;
+    clearPdfWatch();
+    setPdfGeneration(null);
+    if (message.outcome === 'failed') {
+      const error = typeof message.error === 'string' && message.error || 'PDF generation failed.';
+      pdfGenerationResult = {outcome: 'failed', stage: message.stage, error, buildId: typeof message.buildId === 'string' ? message.buildId : '',
+        log: typeof message.log === 'string' && message.log || error};
+    } else {
+      pdfGenerationResult = {outcome: message.outcome, warnings: message.outcome === 'created' && Array.isArray(message.warnings)
+        ? message.warnings.filter(warning => typeof warning === 'string' && warning.length) : []};
+    }
+    if (watch && state?.busy && !checked) watchPdf(watch.buildId, 'settling');
+    if (watch && !state?.busy) {
+      awaitingDecision = false;
+      render();
+    } else updatePdfGenerationPresentation();
+  }
   function canCancelPdfGeneration() {
     return pdfGeneration?.cancellable === true && pdfGeneration.stage !== 'cancelling' &&
       typeof pdfGeneration.buildId === 'string' && pdfGeneration.buildId.length > 0;
@@ -2666,6 +2710,7 @@
   function cancelPdfGeneration() {
     if (!canCancelPdfGeneration()) return;
     const {buildId} = pdfGeneration;
+    watchPdf(buildId, 'stopping');
     setPdfGeneration({...pdfGeneration, stage: 'cancelling', cancellable: false, message: 'Cancelling PDF generation…'});
     // This action must get through while the build owns the review lock.
     post({type: 'cancelReviewPdf', buildId});
@@ -2750,14 +2795,18 @@
     const failure = pdfGenerationResult?.outcome === 'failed' ? pdfGenerationResult : null;
     const error = state?.pdfReview?.error;
     const duplicate = failure && error === failure.error;
-    const result = error && !failure ? null : pdfGenerationResult;
+    const unconfirmed = pdfGenerationResult?.outcome === 'unconfirmed';
+    const result = error && !failure && !unconfirmed ? null : pdfGenerationResult;
     if (notice) notice.hidden = active || duplicate || (Boolean(result) && !error);
     const status = bar.querySelector('.pdf-generation-status');
     status.hidden = !active && !result;
     status.classList.toggle('pdf-generation-failed', result?.outcome === 'failed');
     const text = active ? pdfGeneration.message : result?.outcome === 'created' ? 'PDF created.'
       : result?.outcome === 'cancelled' ? 'PDF generation cancelled.'
-      : failure?.error || '';
+      : result?.error || '';
+    status.querySelector('.pdf-check-status')?.remove();
+    if (unconfirmed) status.append(button('Check status', 'button button-secondary pdf-check-status',
+      retryPdfStatus, {key: 'pdf:status', title: 'Check this build without starting another one'}));
     const warnings = !active && result?.warnings;
     const message = status.querySelector('[role="status"]');
     const summary = warnings?.length ? text + ' ' + warnings[0] : text;
@@ -3178,28 +3227,57 @@
       saveViewState(); render();
       return;
     }
-    if (message.type === 'pdfGenerationProgress') {
+    if (message.type === 'pdfGenerationStatus' || message.type === 'pdfGenerationProgress') {
+      const checked = message.type === 'pdfGenerationStatus';
+      const watch = pdfWatch;
       const progress = message.progress;
+      if (checked && (!watch?.checkId || message.checkId !== watch.checkId || message.buildId !== watch.buildId)) return;
       if (progress !== null && (!progress || !['confirming', 'preparing', 'diffing', 'compiling', 'annotating', 'saving', 'cancelling'].includes(progress.stage)
         || !Number.isFinite(progress.startedAt) || typeof progress.message !== 'string')) return;
+      const buildId = progress?.buildId || message.buildId || watch?.buildId;
+      if (!checked && supersededPdfRequest(buildId)) return;
+      if (checked && state && typeof message.busy === 'boolean') state.busy = message.busy;
+      if (checked && !progress) {
+        if (message.result?.buildId === buildId) finishPdf(message.result, true);
+        else pdfNotConfirmed(watch, 'No active PDF build was found. You can try generating it again.');
+        return;
+      }
+      if (!progress) {
+        setPdfGeneration(null);
+        // The result and the refreshed review arrive in separate messages.
+        if (watch) watchPdf(buildId, 'settling');
+        return;
+      }
       // A phase update already in transit must not re-enable a cancelled build.
-      if (progress?.cancellable && pdfGeneration?.stage === 'cancelling' && progress.buildId === pdfGeneration.buildId) return;
+      const same = watch && watch.buildId === buildId;
+      if (same && watch.mode === 'stopping' && progress.cancellable) {
+        // The first Stop may have been lost. Retry once only for that exact
+        // cancellable job, with the original deadline still in force.
+        if (checked) {
+          watch.checkId = null;
+          post({type: 'cancelReviewPdf', buildId});
+        }
+        return;
+      }
+      if (progress.stage === 'cancelling') {
+        if (!same || watch.mode !== 'stopping') watchPdf(buildId, 'stopping');
+      } else {
+        // Status replies prove the host is reachable, not that a phase is advancing.
+        const unchanged = same && watch.mode === 'active' && progress.stage === pdfGeneration?.stage &&
+          progress.message === pdfGeneration.message;
+        const since = unchanged ? watch.since : Date.now();
+        if (Date.now() - since >= pdfStallMs) {
+          pdfNotConfirmed(watch, 'No new progress for 3 minutes. The build may still be running.');
+          return;
+        }
+        watchPdf(buildId, 'active', since);
+      }
       setPdfGeneration(progress);
-      if (progress) lockReviewControls();
+      lockReviewControls();
       return;
     }
     if (message.type === 'pdfGenerationResult') {
-      if (!['created', 'cancelled', 'failed'].includes(message.outcome)) return;
-      setPdfGeneration(null);
-      if (message.outcome === 'failed') {
-        const error = typeof message.error === 'string' && message.error || 'PDF generation failed.';
-        pdfGenerationResult = {outcome: 'failed', stage: message.stage, error, buildId: typeof message.buildId === 'string' ? message.buildId : '',
-          log: typeof message.log === 'string' && message.log || error};
-      } else {
-        pdfGenerationResult = {outcome: message.outcome, warnings: message.outcome === 'created' && Array.isArray(message.warnings)
-          ? message.warnings.filter(warning => typeof warning === 'string' && warning.length) : []};
-      }
-      updatePdfGenerationPresentation();
+      if (!supersededPdfRequest(message.buildId)) finishPdf(message);
       return;
     }
     if (message.type === 'pdfBuildLogCopied') {
@@ -3323,7 +3401,8 @@
       }
     }
     state = message;
-    if ((state.pdfReview?.error && pdfGenerationResult?.outcome !== 'failed') ||
+    if (pdfWatch?.mode === 'settling' && !state.busy) clearPdfWatch();
+    if ((state.pdfReview?.error && !['failed','unconfirmed'].includes(pdfGenerationResult?.outcome)) ||
         (!state.pdfReview?.available && pdfGenerationResult?.outcome === 'created')) pdfGenerationResult = null;
     awaitingDecision = false;
     render();
@@ -3436,8 +3515,14 @@
     if (control && !control.disabled) decide({type:'decide',filePath:quickSelection.filePath,hunkId:quickSelection.hunkId,decision:quickSelection.decision});
   });
   window.addEventListener('blur', () => endSplitDrag(true, false));
-  window.addEventListener('pagehide', () => { if (pdfGenerationTimer !== null) clearInterval(pdfGenerationTimer); endSplitDrag(false, false); suspendLayout(); });
-  window.addEventListener('pageshow', () => { if (state) recoverLayout(); });
+  window.addEventListener('pagehide', () => { clearPdfWatch(); if (pdfGenerationTimer !== null) clearInterval(pdfGenerationTimer); endSplitDrag(false, false); suspendLayout(); });
+  window.addEventListener('pageshow', () => {
+    if (pdfGeneration && !pdfWatch) {
+      watchPdf(pdfGeneration.buildId, 'checking');
+      setPdfGeneration(pdfGeneration);
+    }
+    if (state) recoverLayout();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) suspendLayout(); else recoverLayout();
   });

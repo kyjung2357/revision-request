@@ -412,34 +412,58 @@ export function patchRequestStatuses(text: string, updates: Record<number, Decis
   }
   return replaceTokens(text, replacements);
 }
-/** Update one pending original block and the original line numbers after it. */
-export function patchRequestOriginalBlock(text: string, index: number, oldLines: number, newLines: number,
-  before: string, after: string | null): string {
-  const request = parseSavedRequestDocument(text);
-  const selected = request.request[index];
-  if (selected?.status !== 'pending' || selected.before === null) throw new Error('Only an original block of a pending change can be refreshed.');
+export interface OriginalRefresh {
+  oldLines: number;
+  newLines: number;
+  before: string;
+  after: string | null;
+}
+
+/** Patch one snapshot, keeping the raw JSON order and the old index of each survivor. */
+export function patchRequestOriginalBlocks(text: string, updates: ReadonlyMap<number, OriginalRefresh>) {
+  const {request} = parseSavedRequestDocument(text);
   const entries = requestEntries(text);
-  const replacements: (Range & {value: string})[] = [];
-  const replace = (entryIndex: number, key: 'line' | 'before' | 'after', value: string | number | null) => {
-    if (request.request[entryIndex]![key] === value) return;
-    const token = property(text, entries[entryIndex]!.start, key);
+  const replacements: Replacement[] = [];
+  const replace = (index: number, key: 'line' | 'before' | 'after', value: string | number | null) => {
+    if (request[index]![key] === value) return;
+    const token = property(text, entries[index]!.start, key);
     if (!token) throw new Error('The request entry has no ' + key + ' field.');
     replacements.push({...token, value: JSON.stringify(value)});
   };
-  const shift = newLines - oldLines;
-  if (shift) request.request.forEach((entry, entryIndex) => {
-    if (entry.line >= selected.line + oldLines) replace(entryIndex, 'line', entry.line + shift);
-  });
-  if (before !== after) {
-    checkTagLimit({...selected, before, after}, index, selected);
-    replace(index, 'before', before);
-    replace(index, 'after', after);
-    return replaceTokens(text, replacements);
+  const removed = new Set<number>();
+  const shifts: {line: number; delta: number}[] = [];
+  for (const [index, update] of updates) {
+    const selected = request[index];
+    if (selected?.status !== 'pending' || selected.before === null) throw new Error('Only an original block of a pending change can be refreshed.');
+    const {before, after, oldLines, newLines} = update;
+    if (newLines !== oldLines) shifts.push({line: selected.line + oldLines, delta: newLines - oldLines});
+    if (before === after) removed.add(index);
+    else {
+      checkTagLimit({...selected, before, after}, index, selected);
+      replace(index, 'before', before);
+      replace(index, 'after', after);
+    }
   }
-  const shifted = replaceTokens(text, replacements);
-  const updated = removeRequestEntry(shifted, requestEntries(shifted), index);
-  parseSavedRequestDocument(updated);
-  return updated;
+  const indices: number[] = [];
+  for (let i = 0; i < entries.length;) {
+    if (!removed.has(i)) { indices.push(i++); continue; }
+    // Remove consecutive matches together so that two edits never own the same comma.
+    const first = i;
+    while (removed.has(i)) i++;
+    const start = i === entries.length && first ? entries[first - 1]!.end : entries[first]!.start;
+    const end = i < entries.length ? entries[i]!.start : entries[i - 1]!.end;
+    replacements.push({start, end, value: ''});
+  }
+  if (shifts.length) {
+    shifts.sort((a, b) => a.line - b.line);
+    let offset = 0, next = 0;
+    for (const index of [...indices].sort((a, b) => request[a]!.line - request[b]!.line)) {
+      const line = request[index]!.line;
+      while (next < shifts.length && shifts[next]!.line <= line) offset += shifts[next++]!.delta;
+      if (offset) replace(index, 'line', line + offset);
+    }
+  }
+  return {text: replaceTokens(text, replacements), indices};
 }
 
 /** Add the creation timestamp after the effective path without rewriting the JSON. */

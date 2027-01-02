@@ -3,7 +3,7 @@ import test from 'node:test';
 import schema from '../schemas/revision-request.schema.json';
 import {DEFAULT_TAG_TYPES, MAX_TAGS, TAG_PATTERN, TAG_TYPE_PATTERN, tagBase, validateTagType} from '../src/reviewTags';
 import { computeHunks, renderAccepted, type Decision } from '../src/core';
-import { parseRequestDocument, parseSavedRequestDocument, replacePendingDrafts, patchRequestOriginalBlock, proposalIdentity, resolveRequest, patchRequestStatuses,
+import { parseRequestDocument, parseSavedRequestDocument, replacePendingDrafts, patchRequestOriginalBlocks, proposalIdentity, resolveRequest, patchRequestStatuses,
   patchPendingTags, keepPendingEntries, editPendingRequest, ensureRequestTime, minimalLineReplacement, type RevisionRequest, type RequestEntry } from '../src/request';
 const entry = (line: number, before: string | null, after: string | null, status: Decision = 'pending', reason?: string): RequestEntry => ({line, before, after, status, ...(reason === undefined ? {} : {reason})});
 const request = (...entries: RequestEntry[]): RevisionRequest => ({path: 'src/sample.tex', request: entries});
@@ -185,7 +185,7 @@ test('shrinking a tagged block to one line is rejected before writing a draft, r
   const savedText = raw(doc), review = resolveRequest(doc, 'old'), hunkId = review.hunks[0]!.id;
   assert.throws(() => editPendingRequest(savedText, 'old', hunkId, 'new'), /at most one tag/);
   assert.throws(() => replacePendingDrafts({savedText, resolved: {request: doc, review}}, [{hunkId, draft:'new'}]), /at most one tag/);
-  assert.throws(() => patchRequestOriginalBlock(savedText, 0, 1, 1, 'old', 'new'), /at most one tag/);
+  assert.throws(() => patchRequestOriginalBlocks(savedText, new Map([[0, {oldLines: 1, newLines: 1, before: 'old', after: 'new'}]])), /at most one tag/);
 });
 
 test('tag-only edits preserve source JSON, unrelated metadata, escapes, BOM, EOLs and reviewed entries', () => {

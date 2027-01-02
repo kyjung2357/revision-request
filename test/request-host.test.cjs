@@ -1874,6 +1874,40 @@ test('external pending overlap blocks only that Accept while unrelated decisions
   await api.undo(item.request,item.relative,ids[1],state.revision);assert.equal(await read(item.target),manual);
 });
 
+test('file refresh reads the latest saved source and updates 131 proposals in one request write', async () => {
+  const rows = Array.from({length:131}, (_,i) => 'row ' + i);
+  const source = lines => lines.map((value,i) => value + '\nseparator ' + i + '\n').join('');
+  const entries = rows.map((value, i) => ({line:2*i+1, before:value, after:'new '+i, reason:'why '+i, status:'pending'}));
+  const item = await fixture(source(rows), entries);
+  const state = context();
+  let writes = 0;
+  const api = new ReviewService(state, async (uri, bytes) => { writes++; await fs.writeFile(uri.fsPath, bytes); });
+  const old = await ready(api, item);
+  const manual = rows.map((value,i) => value + ' saved' + (i === 0 ? '\nextra' : ''));
+  await fs.writeFile(item.target.fsPath, source(manual));
+  const count = sourceWrites.length;
+  assert.equal(await api.refreshOriginal(item.request, item.relative, undefined, old.rawRevision), 0);
+  assert.equal(writes, 1);
+  assert.equal(sourceWrites.length, count);
+  assert.equal(await read(item.target), source(manual));
+  assert.equal(journals(state).length, 0);
+  assert.deepEqual(JSON.parse(await read(item.request)).request, entries.map((entry,i) => ({
+    ...entry, before:manual[i], line:entry.line + Number(i>0)
+  })));
+  const refreshed = await ready(api, item);
+  assert.ok(refreshed.files[0].hunks.every(hunk => !hunk.conflict));
+  await api.refreshOriginal(item.request, item.relative, undefined, refreshed.rawRevision);
+  assert.equal(writes, 1, 'an unchanged second click does not rewrite the request');
+  await assert.rejects(api.refreshOriginal(item.request, item.relative, undefined, old.rawRevision), /request changed/);
+  const reopened = service(state).api;
+  const current = await ready(reopened, item);
+  const id = current.files[0].hunks[130].id;
+  await reopened.decide(item.request, item.relative, id, 'accepted', current.revision);
+  assert.equal(await read(item.target), source(manual).replace('row 130 saved', 'new 130'));
+  await reopened.undo(item.request, item.relative, id, (await ready(reopened, item)).revision);
+  assert.equal(await read(item.target), source(manual));
+});
+
 test('refresh original updates only the selected .rr entry and Undo restores the saved manual source', async () => {
   const proposed = 'const rate = 2;';
   const item = await fixture('header\nkeep\nconst rate = 1;\ncontext\nthree\nlast\n', [
@@ -2746,7 +2780,7 @@ async function automaticPdfFixture(t, hooks = {}, confirm = async () => 'Allow f
   t.after(() => {vscode.window.showWarningMessage = warning; vscode.workspace.findFiles = find; created.api.dispose();});
   const call = (method, args = {}) => host.handler(method, args, Uri.file(scratch).toString());
   const {requestId, revision} = (await call('list_requests')).requests[0];
-  return {item, created, host, call, args: {requestId, revision}, calls: fake.calls};
+  return {item, created, host, call, args: {requestId, revision}, calls: fake.calls, tools: fake.tools};
 }
 
 async function waitForPdf(call, {buildId}, done = result => result.status !== 'running') {
@@ -2758,6 +2792,23 @@ async function waitForPdf(call, {buildId}, done = result => result.status !== 'r
   }
   assert.fail('PDF job did not settle');
 }
+
+test('MCP PDF omissions report original zero-based indices and the visible change number', async t => {
+  const {item, call, args, tools} = await automaticPdfFixture(t);
+  const compile = tools.compile, original = await read(item.request);
+  tools.compile = async (...input) => {
+    const result = await compile(...input);
+    return {...result, anchors: result.anchors.slice(0, 1), omittedEntryIds: [result.anchors[1].entryId]};
+  };
+  const result = await waitForPdf(call, await call('generate_pdf', args));
+  assert.equal(result.status, 'created', result.error);
+  assert.equal(result.anchorCount, 1);
+  assert.equal(result.omittedCount, 1);
+  assert.deepEqual(result.omittedEntryIndexes, [1]);
+  assert.match(result.warnings[0], /Skipped change 2\b.*\.rr.*pending/i);
+  assert.equal(await read(item.request), original);
+  assert.equal(await read(item.target), item.before);
+});
 
 test('MCP PDF returns immediately, asks once, deduplicates and opens only its own unchanged PDF', async t => {
   let resolve, prompts = 0;
@@ -2781,6 +2832,8 @@ test('MCP PDF returns immediately, asks once, deduplicates and opens only its ow
   assert.equal(result.status, 'created', result.error);
   assert.equal(result.pdfPath, item.relative + '.rr.pdf');
   assert.equal(result.anchorCount, 2);
+  assert.equal(result.omittedCount, 0);
+  assert.deepEqual(result.omittedEntryIndexes, []);
   assert.equal((await call('capabilities')).automaticPdfBuilds, 'allowed');
   assert.equal((await call('open_pdf_review', {buildId: start.buildId})).opened, true);
   assert.equal(pdfCommands.at(-1).command, 'vscode.openWith');
@@ -3076,6 +3129,89 @@ test('PDF export preserves source and local statuses without implicitly importin
   assert.equal((await fs.readdir(path.join(created.state.globalStorageUri.fsPath, '.codex-pdf-review'))).length, 0, 'owned compiler scratch is removed');
 });
 
+test('invalid or complete PDF omissions preserve the previous PDF and local review', async () => {
+  const item = await pdfFixture(), filename = item.request.fsPath + '.pdf';
+  const prior = await fs.readFile(filename), original = await read(item.request), compile = item.tools.compile;
+  for (const omitted of [ids => ids, ids => [ids[0], ids[0]], () => ['missing']]) {
+    item.tools.compile = async (...args) => {
+      const result = await compile(...args);
+      const omittedEntryIds = omitted(result.anchors.map(a => a.entryId));
+      return {...result, omittedEntryIds, anchors: result.anchors.filter(a => !omittedEntryIds.includes(a.entryId))};
+    };
+    await assert.rejects(item.api.generateReviewPdf(item.request, (await ready(item.api, item)).revision),
+      /No changes could be included|Unknown or duplicate omitted/i);
+    assert.deepEqual(await fs.readFile(filename), prior);
+    assert.equal(await read(item.request), original);
+    assert.equal(await read(item.target), item.before);
+  }
+});
+
+for (const completed of [false, true]) test('PDF omissions stay pending after accepting every exported change and importing ' +
+  (completed ? 'with prior decisions' : 'from an all-pending request'), async () => {
+  const {PDFDocument} = require('pdf-lib');
+  const {createPortableReviewPdf, readPortableReviewPdf, updatePortableReviewPdfDecision} = require('../src/portableReviewPdf.ts');
+  // The omitted second source line is the first change in the .rr.
+  const local = [
+    {line: 2, before: 'two', after: 'omitted proposal', status: 'pending', reason: 'omitted explanation'},
+    {line: 3, before: 'three', after: 'THREE', status: 'pending', reason: 'public three'},
+    {line: 1, before: 'one', after: 'ONE', status: 'pending', reason: 'public one'}
+  ];
+  if (completed) local.push(
+    {line: 4, before: 'private old', after: 'FOUR', status: 'accepted', reason: 'private accepted'},
+    {line: 5, before: 'five', after: 'private alternative', status: 'ignored', reason: 'private ignored'});
+  const tail = completed ? 'FOUR\nfive\n' : '';
+  const item = await fixture('one\ntwo\nthree\n' + tail, local, true, 'tex');
+  const original = await read(item.request), warning = 'Host test compiler';
+  let ids;
+  // Replace only TeX compilation. Exercise the host, real PDF worker, bulk choice and disk-backed import.
+  const tools = {
+    create: createPortableReviewPdf, read: readPortableReviewPdf,
+    async compile({entries}) {
+      assert.deepEqual(entries.map(entry => entry.index), [2, 0, 1]);
+      ids = entries.map(entry => entry.id);
+      const pdf = await PDFDocument.create();
+      pdf.addPage([400, 500]);
+      const anchors = [ids[0], ids[2]].map((entryId, i) => ({entryId, page: 0, x: 40, y: 400 - i * 45}));
+      return {pdf: await pdf.save(), anchors, omittedEntryIds: [ids[1]], warnings: [warning]};
+    }
+  };
+  const created = service(undefined, undefined, tools), finished = [];
+  created.api.onDidFinishPdfGeneration(event => finished.push(event));
+  await created.api.generateReviewPdf(item.request, (await ready(created.api, item)).revision);
+  assert.equal(finished.at(-1).outcome, 'created');
+  assert.match(finished.at(-1).warnings[0], /Skipped change 1\b.*\.rr.*pending/i);
+  assert.ok(finished.at(-1).warnings.includes(warning));
+  assert.equal(await read(item.request), original);
+  assert.equal(await read(item.target), item.before);
+  const filename = item.request.fsPath + '.pdf', bytes = await fs.readFile(filename);
+  const {manifest, decisions, overview} = await readPortableReviewPdf(bytes);
+  assert.equal(manifest.formatVersion, 2);
+  assert.deepEqual(manifest.entries.map(e => [e.id, e.index]), [[ids[0], 2], [ids[2], 1]]);
+  assert.deepEqual(manifest.request.request, [local[2], local[1]]);
+  assert.doesNotMatch(JSON.stringify(manifest), /omitted|private/);
+  assert.deepEqual(overview.markers.map(m => m.entryId), [ids[0], ids[2]]);
+  assert.deepEqual(Object.keys(decisions).sort(), [ids[0], ids[2]].sort());
+  const pdf = await PDFDocument.load(bytes);
+  const names = pdf.getForm().getFields().map(field => field.getName());
+  assert.equal(names.length, 4);
+  assert.ok(names.every(name => !name.includes(ids[1])));
+  const accepted = await updatePortableReviewPdfDecision(bytes, ids[2], 'accepted', true);
+  assert.deepEqual(Object.values(accepted.review.decisions), ['accepted', 'accepted']);
+  await fs.writeFile(filename, accepted.bytes);
+  const api = service(created.state, undefined, tools).api, count = sourceWrites.length;
+  assert.equal(await api.importPdfReview(item.request, (await ready(api, item)).revision), undefined);
+  assert.equal(await read(item.target), 'ONE\ntwo\nTHREE\n' + tail);
+  const saved = await read(item.request);
+  assert.deepEqual(JSON.parse(saved).request, local.map((entry, i) =>
+    i === 1 || i === 2 ? {...entry, status: 'accepted'} : entry));
+  const state = await ready(api, item);
+  assert.equal(state.closed, false);
+  assert.equal(state.pdfReview.applied, true);
+  assert.equal(await api.importPdfReview(item.request, state.revision), undefined);
+  assert.equal(await read(item.request), saved);
+  assert.equal(sourceWrites.length, count + 1);
+});
+
 test('a pending-only PDF preserves original change numbers and imports sparse choices after restart', async () => {
   const {PDFDocument} = require('pdf-lib');
   const {createPortableReviewPdf, readPortableReviewPdf} = require('../src/portableReviewPdf.ts');
@@ -3363,6 +3499,27 @@ test('preview and watcher only inspect PDF metadata; explicit Import alone refre
   } finally {fs.open = originalOpen;}
 });
 
+
+test('real compiler skips the middle change and bulk PDF import leaves it pending',
+  {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
+    const {readPortableReviewPdf, updatePortableReviewPdfDecision} = require('../src/portableReviewPdf.ts');
+    const lines = ['\\documentclass{article}', '\\begin{document}', 'First.', 'Middle.', 'Last.', '\\end{document}', ''];
+    const changes = ['First revision.', 'Bad \\undefinedRRCommand{} text.', 'Last revision.'].map((after, i) =>
+      ({line: i + 3, before: lines[i+2], after, status: 'pending', reason: 'Reason ' + (i+1)}));
+    const item = await fixture(lines.join('\n'), changes, true, 'tex'), created = service();
+    await created.api.generateReviewPdf(item.request, (await ready(created.api, item)).revision);
+    const filename = item.request.fsPath + '.pdf', bytes = await fs.readFile(filename);
+    const {manifest} = await readPortableReviewPdf(bytes);
+    assert.deepEqual(manifest.entries.map(e => e.index), [0, 2]);
+    assert.deepEqual(manifest.request.request, [changes[0], changes[2]]);
+    const accepted = await updatePortableReviewPdfDecision(bytes, manifest.entries[1].id, 'accepted', true);
+    await fs.writeFile(filename, accepted.bytes);
+    const api = service(created.state).api;
+    await api.importPdfReview(item.request, (await ready(api, item)).revision);
+    assert.deepEqual(await statuses(item), ['accepted', 'pending', 'accepted']);
+    assert.equal(await read(item.target), lines.join('\n').replace('First.', changes[0].after).replace('Last.', changes[2].after));
+    assert.equal((await ready(api, item)).closed, false);
+  });
 
 test('real compiler, portable PDF, reopen import and host Apply round-trip a grouped math example', {skip: process.env.RR_TEST_LATEX !== '1'}, async () => {
   const {PDFDocument} = require('pdf-lib'), {readPortableReviewPdf} = require('../src/portableReviewPdf.ts');

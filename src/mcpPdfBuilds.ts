@@ -136,6 +136,7 @@ export class McpPdfBuilds {
       cancellable: progress?.buildId === buildId && progress.cancellable,
       canRetry, retriesLeft: maxAttempts - attempt, diagnostic,
       ...(result?.outcome === 'created' ? {pdfPath: job.path + '.pdf', anchorCount: result.anchorCount,
+        omittedCount: result.omittedEntryIndexes?.length ?? 0, omittedEntryIndexes: result.omittedEntryIndexes ?? [],
         warnings: result.warnings} : {}),
       ...(diagnostic ? {error: result?.error, log: result?.log} : {}),
       ...(job.next ? {nextBuildId: job.next} : {}),

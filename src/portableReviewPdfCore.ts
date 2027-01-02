@@ -1,6 +1,7 @@
 import {isMainThread} from 'node:worker_threads';
 import {pdfReviewMenuScript} from './pdfReviewMenu';
 import {pendingPdfManifest, pdfChangeAt} from './pdfReviewManifest';
+import {PdfEntryFailure} from './pdfReviewTypes';
 import {assertSafeReviewPdf, assertSafeSourcePdf} from './pdfReviewSecurity';
 import {isStructureOnlyChange} from './latexReviewRules';
 import {createHash} from 'node:crypto';
@@ -559,5 +560,8 @@ export async function readPortableReviewAnchorsCore(bytes:Uint8Array,ids:string[
     if(kids)for(let i=0;i<kids.size();i++)visit(kids.lookup(i,PDFDict),depth+1);
   };
   const names=pdf.catalog.lookupMaybe(name('Names'),PDFDict),dests=names?.lookupMaybe(name('Dests'),PDFDict);if(dests)visit(dests,0);
-  return ids.map(id=>{const matches=found.get(id);if(matches?.length!==1)throw new Error('The rendered PDF could not uniquely locate change '+id+'. Review this change in the source preview.');return matches[0]!;});
+  const missing = ids.filter(id => found.get(id)?.length !== 1);
+  if (missing.length) throw new PdfEntryFailure('The rendered PDF could not uniquely locate change ' +
+    missing[0] + '. Review this change in the source preview.', missing);
+  return ids.map(id => found.get(id)![0]!);
 }

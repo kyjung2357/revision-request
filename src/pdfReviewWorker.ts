@@ -1,5 +1,6 @@
 import {parentPort,workerData} from 'node:worker_threads';
 import {installPdfDecodeBudget} from './pdfReviewLimits';
+import {PdfEntryFailure} from './pdfReviewTypes';
 import {checkSourcePdfCore,createPortableReviewPdfCore,readPortableReviewPdfCore,readPortableReviewAnchorsCore,updatePortableReviewPdfDecisionCore} from './portableReviewPdfCore';
 
 async function main(){
@@ -15,6 +16,7 @@ async function main(){
     if(value===undefined)throw new Error('Unknown PDF worker operation.');
     const bytes=value instanceof Uint8Array?value:typeof value==='object'&&'bytes' in value?value.bytes:undefined;
     parentPort.postMessage({ok:true,value},bytes instanceof Uint8Array?[bytes.buffer as ArrayBuffer]:[]);
-  }catch(error){parentPort.postMessage({ok:false,error:error instanceof Error?error.message:'PDF validation failed.'});}
+  }catch(error){parentPort.postMessage({ok:false,error:error instanceof Error?error.message:'PDF validation failed.',
+    entryIds:error instanceof PdfEntryFailure ? error.entryIds : undefined});}
 }
 void main();

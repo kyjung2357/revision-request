@@ -51,12 +51,19 @@ export interface PdfGenerationResult {
   error?: string;
   warnings?: string[];
   anchorCount?: number;
+  /** Zero-based indices in the original .rr, never positions in the compact PDF. */
+  omittedEntryIndexes?: number[];
   pdfHash?: string;
 }
 
 /** Only generated comparison diagnostics are shared between retries of one revision. */
-export type FailedComparisons = Map<string, {indices: number[]; message: string}>;
+export type FailedComparisons = Map<string, {indices: number[]; entryIndex?: number; message: string}>;
 export const comparisonExhausted = 'No distinct safe comparison remains. ';
+
+/** Only diagnostics mapped to specific review IDs can trigger a partial rebuild. */
+export class PdfEntryFailure extends Error {
+  constructor(message: string, readonly entryIds: string[]) { super(message); }
+}
 
 export interface LatexReviewPdfInput {
   workspaceRoot: string;
@@ -73,6 +80,8 @@ export interface LatexReviewPdfInput {
 export interface CompiledReviewPdf {
   pdf: Uint8Array;
   anchors: PdfReviewAnchor[];
+  /** Explicit omissions from a successful rebuild, never inferred from missing controls. */
+  omittedEntryIds?: string[];
   /** Extra PDF points before the control panel, indexed by zero-based page. */
   rightPadding?: Record<number, number>;
   warnings: string[];
